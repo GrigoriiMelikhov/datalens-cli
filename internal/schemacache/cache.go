@@ -23,22 +23,45 @@ const UpdateTimeout = 30 * time.Second
 
 type schemaLocation struct {
 	sources       []string
-	cachePrefix   string
+	directPath    string
+	mountedPath   string
 	uiFallbackURL string
 }
 
-func (l schemaLocation) path(source string) string {
-	if l.uiFallbackURL != "" {
-		isolated := l.cachePrefix + "-ui-root.json"
-		if source == l.uiFallbackURL {
-			return isolated
-		}
-		// After a UI-only fallback, keep subsequent refreshes separate from dedicated API profiles.
-		if _, err := os.Lstat(isolated); !errors.Is(err, os.ErrNotExist) {
-			return isolated
+func (l schemaLocation) selectedPath() string {
+	if l.mountedPath != "" {
+		if _, err := os.Lstat(l.directPath + ".mounted"); err == nil {
+			return l.mountedPath
 		}
 	}
-	return l.cachePrefix + ".json"
+	return l.directPath
+}
+
+func (l schemaLocation) commit(staged, source string) error {
+	mounted := source == l.uiFallbackURL
+	destination := l.directPath
+	if mounted {
+		destination = l.mountedPath
+	}
+	if err := os.Rename(staged, destination); err != nil {
+		return errors.New("Cannot replace the local API schema.")
+	}
+	if l.mountedPath == "" {
+		return nil
+	}
+	marker := l.directPath + ".mounted"
+	if mounted {
+		f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err == nil {
+			err = f.Close()
+		}
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return errors.New("Cannot select the mounted API schema.")
+		}
+	} else if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("Cannot select the direct API schema.")
+	}
+	return nil
 }
 
 func location(dir string, profile config.Profile) (schemaLocation, error) {
@@ -48,6 +71,10 @@ func location(dir string, profile config.Profile) (schemaLocation, error) {
 	profile, err := config.NormalizeProfile(profile)
 	if err != nil {
 		return schemaLocation{}, err
+	}
+	cachePath := func(base string) string {
+		name := fmt.Sprintf("schema-%s-v%s-%x.json", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
+		return filepath.Join(dir, name)
 	}
 	base := profile.APIEndpoint
 	suffix := "/" + buildinfo.APIVersion + "/json/"
@@ -61,12 +88,12 @@ func location(dir string, profile config.Profile) (schemaLocation, error) {
 			loc.sources = append(loc.sources, base+"/docs/swagger"+suffix)
 			if base == profile.Endpoint {
 				loc.uiFallbackURL = mounted + suffix
+				loc.mountedPath = cachePath(mounted)
 				loc.sources = append(loc.sources, loc.uiFallbackURL)
 			}
 		}
 	}
-	name := fmt.Sprintf("schema-%s-v%s-%x", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
-	loc.cachePrefix = filepath.Join(dir, name)
+	loc.directPath = cachePath(base)
 	return loc, nil
 }
 
@@ -75,7 +102,7 @@ func NeedsUpdate(dir string, profile config.Profile) bool {
 	if err != nil {
 		return false
 	}
-	info, err := os.Lstat(loc.path(""))
+	info, err := os.Lstat(loc.selectedPath())
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
@@ -87,7 +114,7 @@ func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := loc.path("")
+	path := loc.selectedPath()
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("No local API schema is available for this profile.")
@@ -187,8 +214,5 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	if err := os.Rename(staged.Name(), loc.path(source)); err != nil {
-		return errors.New("Cannot replace the local API schema.")
-	}
-	return nil
+	return loc.commit(staged.Name(), source)
 }

@@ -36,7 +36,7 @@ func TestNeedsUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := loc.path("")
+	path := loc.selectedPath()
 	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestUpdateAndLoad(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(loc.path("")); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		if info, err := os.Stat(loc.selectedPath()); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 			t.Fatal("expected private cache file", err)
 		}
 		profile.APIEndpoint = "https://schemas.example/other"
@@ -150,11 +150,12 @@ func TestExplicitUIRootSchemaFallback(t *testing.T) {
 	}
 }
 
-func TestUIRootFallbackKeepsDedicatedSchema(t *testing.T) {
+func TestUIRootSharesLastSuccessfulSchemaSource(t *testing.T) {
 	const api = "https://api.example/site"
 	dir := t.TempDir()
 	dedicated := config.Profile{Installation: "on-premises", Endpoint: "https://ui.example", APIEndpoint: api}
 	sameRoot := config.Profile{Installation: "on-premises", Endpoint: api, APIEndpoint: api}
+	defaultRoot := config.Profile{Installation: "on-premises", Endpoint: api}
 	update := func(p config.Profile, route, description string) error {
 		return Update(t.Context(), dir, p, roundTrip(func(req *http.Request) (*http.Response, error) {
 			if req.URL.String() != api+route {
@@ -167,8 +168,14 @@ func TestUIRootFallbackKeepsDedicatedSchema(t *testing.T) {
 		t.Helper()
 		got, err := Load(dir, p)
 		if err != nil || got.Actions["testAction"].Description != want {
-			t.Fatalf("schema for UI %s: got %v, %v; want %s", p.Endpoint, got, err, want)
+			t.Errorf("schema for UI %s, API %s: got %v, %v; want %s", p.Endpoint, p.APIEndpoint, got, err, want)
 		}
+	}
+	if err := update(defaultRoot, "/api/docs/swagger/3/json/", "initial mounted"); err != nil {
+		t.Fatal(err)
+	}
+	if !NeedsUpdate(dir, sameRoot) {
+		t.Fatal("a same-root override must discover its source before using the mounted schema")
 	}
 	if err := update(dedicated, "/3/json/", "direct"); err != nil {
 		t.Fatal(err)
@@ -182,13 +189,14 @@ func TestUIRootFallbackKeepsDedicatedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	schema(sameRoot, "mounted")
+	schema(defaultRoot, "mounted")
 	schema(dedicated, "shared")
 	loc, err := location(dir, sameRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stale := time.Now().Add(-25 * time.Hour)
-	if err := os.Chtimes(loc.path(""), stale, stale); err != nil {
+	if err := os.Chtimes(loc.selectedPath(), stale, stale); err != nil {
 		t.Fatal(err)
 	}
 	if !NeedsUpdate(dir, sameRoot) || NeedsUpdate(dir, dedicated) {
@@ -206,7 +214,8 @@ func TestUIRootFallbackKeepsDedicatedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	schema(sameRoot, "restored")
-	schema(dedicated, "refreshed direct")
+	schema(dedicated, "restored")
+	schema(defaultRoot, "mounted")
 }
 
 func TestSchemaRouteFallback(t *testing.T) {
@@ -263,7 +272,7 @@ func TestFailedUpdatePreservesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := loc.path("")
+	path := loc.selectedPath()
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
