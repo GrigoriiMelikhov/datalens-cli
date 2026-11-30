@@ -139,15 +139,20 @@ func (a *app) listProfilesCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var selected string
+			var selected, warning string
 			var text strings.Builder
-			if len(document.Profiles) == 0 {
-				text.WriteString(config.NoProfilesMessage + "\n")
-			} else {
-				selected, err = document.SelectedName(a.profile, a.options.LookupEnv("DATALENS_PROFILE"))
+			envName := a.options.LookupEnv("DATALENS_PROFILE")
+			if _, exists := document.Profiles[envName]; a.profile == "" && envName != "" && !exists {
+				warning = "DATALENS_PROFILE does not name a saved profile. Unset it or select an existing profile."
+				text.WriteString(warning + "\n")
+			} else if len(document.Profiles) > 0 {
+				selected, err = document.SelectedName(a.profile, envName)
 				if err != nil {
 					return err
 				}
+			}
+			if len(document.Profiles) == 0 {
+				text.WriteString(config.NoProfilesMessage + "\n")
 			}
 			profiles := make([]profileSummary, 0, len(document.Profiles))
 			for _, name := range slices.Sorted(maps.Keys(document.Profiles)) {
@@ -174,10 +179,11 @@ func (a *app) listProfilesCommand() *cobra.Command {
 				}
 			}
 			return a.writer.Result(struct {
-				Profiles        []profileSummary `json:"profiles"`
-				DefaultProfile  string           `json:"defaultProfile"`
-				SelectedProfile string           `json:"selectedProfile"`
-			}{profiles, document.CurrentProfile, selected}, text.String())
+				Profiles         []profileSummary `json:"profiles"`
+				DefaultProfile   string           `json:"defaultProfile"`
+				SelectedProfile  string           `json:"selectedProfile"`
+				SelectionWarning string           `json:"selectionWarning,omitempty"`
+			}{profiles, document.CurrentProfile, selected, warning}, text.String())
 		},
 	}
 }

@@ -183,28 +183,38 @@ func summarize(schema *jsonschema.Schema, visiting map[*jsonschema.Schema]bool) 
 }
 
 func (c *Catalog) argumentSchema(op operation) (json.RawMessage, error) {
-	schema := op.Schema
-	if len(op.Definitions) != 0 {
-		defs := make(map[string]json.RawMessage, len(op.Definitions))
-		for _, name := range op.Definitions {
-			def, ok := c.Schemas[name]
-			if !ok {
-				return nil, fmt.Errorf("missing RPC schema definition %q", name)
-			}
-			defs[name] = def
-		}
-		root, ok := bytes.CutSuffix(bytes.TrimSpace(schema), []byte("}"))
-		if !ok {
-			return nil, fmt.Errorf("RPC schema with definitions must be an object")
-		}
-		var bundle bytes.Buffer
-		bundle.Write(root)
-		bundle.WriteString(`,"$defs":`)
-		if err := json.NewEncoder(&bundle).Encode(defs); err != nil {
-			return nil, err
-		}
-		bundle.WriteByte('}')
-		schema = bundle.Bytes()
+	if len(op.Definitions) == 0 {
+		return op.Schema, nil
 	}
-	return schema, nil
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(op.Schema, &fields); err != nil || fields == nil {
+		return nil, fmt.Errorf("RPC schema with definitions must be an object")
+	}
+	defs := make(map[string]json.RawMessage, len(op.Definitions))
+	if local, ok := fields["$defs"]; ok {
+		if err := json.Unmarshal(local, &defs); err != nil || defs == nil {
+			return nil, fmt.Errorf("RPC schema $defs must be an object")
+		}
+		delete(fields, "$defs")
+	}
+	for _, name := range op.Definitions {
+		def, ok := c.Schemas[name]
+		if !ok {
+			return nil, fmt.Errorf("missing RPC schema definition %q", name)
+		}
+		if _, exists := defs[name]; exists {
+			return nil, fmt.Errorf("conflicting RPC schema definition %q", name)
+		}
+		defs[name] = def
+	}
+	bundle, err := json.Marshal(map[string]any{"$defs": defs})
+	if err != nil || len(fields) == 0 {
+		return bundle, err
+	}
+	root, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	root[len(root)-1] = ','
+	return append(root, bundle[1:]...), nil
 }

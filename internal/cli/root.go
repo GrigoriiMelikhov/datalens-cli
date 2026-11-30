@@ -15,6 +15,7 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/buildinfo"
 	"github.com/datalens-tech/datalens-cli/internal/config"
 	"github.com/datalens-tech/datalens-cli/internal/output"
+	"github.com/datalens-tech/datalens-cli/internal/schemacache"
 	"github.com/datalens-tech/datalens-cli/internal/updatenotice"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -34,14 +35,15 @@ type Options struct {
 }
 
 type app struct {
-	options        Options
-	profile        string
-	authToken      string
-	format         string
-	timeout        time.Duration
-	nonInteractive bool
-	debug          bool
-	writer         output.Writer
+	options               Options
+	profile               string
+	authToken             string
+	format                string
+	timeout               time.Duration
+	nonInteractive        bool
+	debug                 bool
+	writer                output.Writer
+	withSchemaRefreshTime func(*cobra.Command, func(context.Context) error) error
 }
 
 func Execute(ctx context.Context, args []string, options Options) int {
@@ -82,13 +84,35 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	interactiveDelete := cmd.CommandPath() == "datalens profiles delete" &&
 		isTerminal && !a.nonInteractive && a.format == "text" && cmd.Flag("confirm").Value.String() == ""
 	commandContext := ctx
+	var cancelCommand context.CancelFunc
 	if hasTimeout || (cmd.Name() != "setup" && !interactiveDelete) {
-		var cancel context.CancelFunc
-		commandContext, cancel = context.WithTimeout(ctx, commandTimeout)
-		defer cancel()
+		commandContext, cancelCommand = context.WithTimeout(ctx, commandTimeout)
+		defer func() { cancelCommand() }()
 	}
 	stdout := &commandStream{ctx: ctx, dest: options.Out}
 	stderr := &commandStream{ctx: commandContext, dest: options.Err}
+	a.withSchemaRefreshTime = func(cmd *cobra.Command, refresh func(context.Context) error) error {
+		if err := context.Cause(commandContext); err != nil {
+			return err
+		}
+		parent := ctx
+		if hasTimeout {
+			parent = commandContext
+		}
+		statusCtx, stop := context.WithTimeout(parent, schemacache.UpdateTimeout+time.Second)
+		defer stop()
+		stderr.ctx = statusCtx
+		started := time.Now()
+		err := refresh(parent)
+		if !hasTimeout {
+			deadline, _ := commandContext.Deadline()
+			cancelCommand()
+			commandContext, cancelCommand = context.WithDeadline(ctx, deadline.Add(time.Since(started)))
+			cmd.SetContext(commandContext)
+		}
+		stderr.ctx = commandContext
+		return err
+	}
 	a.options.Err = stderr
 	root.SetIn(options.In)
 	root.SetOut(stdout)

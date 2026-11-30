@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/config"
@@ -166,7 +167,7 @@ func (a *app) tenantCommand() *cobra.Command {
 					ExitCode: 2,
 				}
 			}
-			return a.call(cmd, profile, "getTenantDetails", json.RawMessage("{}"), true)
+			return a.call(cmd, profile, "getTenantDetails", json.RawMessage("{}"), false)
 		},
 	})
 	tenant.AddCommand(settings)
@@ -220,7 +221,57 @@ func (a *app) selectedProfile() (profileContext, error) {
 	return profileContext{Profile: profile, name: name, dir: store.Dir}, err
 }
 
+func (a *app) refreshRPCSchema(ctx context.Context, stderr io.Writer, p profileContext) error {
+	download, cancel := context.WithTimeout(ctx, schemacache.UpdateTimeout)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		schemacache.Update(download, p.dir, p.Profile, a.options.Transport)
+	}()
+
+	notice := time.NewTimer(5 * time.Second)
+	defer notice.Stop()
+	for {
+		select {
+		case <-notice.C:
+			message := fmt.Sprintf("Downloading the RPC schema for profile %s...", p.name)
+			var err error
+			if a.format == "json" {
+				err = json.NewEncoder(stderr).Encode(map[string]string{"status": message})
+			} else {
+				_, err = fmt.Fprintln(stderr, message)
+			}
+			if err != nil {
+				return err
+			}
+		case <-done:
+			if download.Err() == nil {
+				return nil
+			}
+		case <-download.Done():
+		}
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if download.Err() == context.DeadlineExceeded {
+			writer := output.Writer{Format: a.format, Err: stderr}
+			return writer.Failure(&output.Error{
+				Code:    "SCHEMA_UPDATE_TIMEOUT",
+				Message: fmt.Sprintf("RPC schema download for profile %s timed out after %s. Continuing with the local cache.", p.name, schemacache.UpdateTimeout),
+			})
+		}
+	}
+}
+
 func (a *app) call(cmd *cobra.Command, profile profileContext, action string, args json.RawMessage, validate bool) error {
+	if schemacache.NeedsUpdate(profile.dir, profile.Profile) {
+		if err := a.withSchemaRefreshTime(cmd, func(ctx context.Context) error {
+			return a.refreshRPCSchema(ctx, cmd.ErrOrStderr(), profile)
+		}); err != nil {
+			return err
+		}
+	}
 	if validate {
 		catalog, err := profile.catalog()
 		if err != nil {

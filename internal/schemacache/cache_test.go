@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/config"
 )
@@ -22,6 +24,42 @@ const spec = `{"openapi":"3.1.0","info":{"title":"API","version":"3"},"paths":{"
 
 func response(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestNeedsUpdate(t *testing.T) {
+	dir := t.TempDir()
+	profile := config.Profile{Installation: "cloud", APIEndpoint: "https://api.example/"}
+	if !NeedsUpdate(dir, profile) {
+		t.Fatal("missing cache should be refreshed")
+	}
+	_, path, err := location(dir, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sameEndpoint := config.Profile{Installation: "cloud", APIEndpoint: "https://api.example"}
+	if NeedsUpdate(dir, sameEndpoint) {
+		t.Fatal("new cache should be fresh")
+	}
+	other := config.Profile{Installation: "cloud", APIEndpoint: "https://other.example"}
+	if !NeedsUpdate(dir, other) {
+		t.Fatal("another endpoint needs its own cache")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		cutoff := time.Now().Add(-24 * time.Hour)
+		if err := os.Chtimes(path, cutoff, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		if NeedsUpdate(dir, sameEndpoint) {
+			t.Fatal("the same endpoint's cache is still fresh at exactly 24 hours")
+		}
+		time.Sleep(time.Nanosecond)
+		if !NeedsUpdate(dir, sameEndpoint) {
+			t.Fatal("cache older than 24 hours should be refreshed")
+		}
+	})
 }
 
 func TestUpdateAndLoad(t *testing.T) {
@@ -159,6 +197,7 @@ func TestFailedUpdatePreservesCache(t *testing.T) {
 	}{
 		{"http error", 403, "server-private-value"},
 		{"invalid JSON", 200, "server-private-value"},
+		{"all actions unsupported", 200, strings.Replace(spec, `"responses":{}`, `"requestBody":{"$ref":"#/components/requestBodies/Missing"}`, 1)},
 		{"wrong API version", 200, strings.Replace(spec, `"version":"3"`, `"version":"4"`, 1)},
 		{"oversized", 200, strings.Repeat(" ", maxSchemaSize+1)},
 		{"redirect", 302, ""},

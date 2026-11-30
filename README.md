@@ -44,7 +44,9 @@ Your installation’s API specification lists the available RPC actions. For Yan
 datalens schema update --profile=work
 ```
 
-Profiles with the same installation type, schema URL, and API version share a local copy. The CLI checks the document’s `info.version` against the API version shown by `datalens version` before saving it. A failed update preserves the previous copy. Without one, you can still call an RPC with `--no-validate`.
+Profiles with the same installation type, schema URL, and API version share a local copy. The CLI checks the document’s `info.version` against the API version shown by `datalens version` before saving it. Before an RPC call, the CLI downloads the schema if it is missing or its last successful update was more than 24 hours ago. This includes calls with `--no-validate` and `tenant settings show`. Help and `schema show` continue to use the local copy offline.
+
+A fast refresh is silent. After 5 seconds the CLI prints a progress message to stderr. After 30 seconds it reports a download timeout and continues with the cached schema. A failed update preserves the previous copy. Without one, you can still call an RPC with `--no-validate`. On Cloud profiles, `datalens tenant settings show` works without a cached schema.
 
 ```sh
 datalens rpc getWorkbook --help
@@ -60,7 +62,7 @@ Read up to 16 MiB of JSON with `datalens rpc getWorkbook @request.json` (in Powe
 printf '%s' '{"workbookId":"your-workbook-id"}' | datalens rpc getWorkbook -
 ```
 
-Before sending a request, the CLI checks the arguments against the selected profile’s schema. On error it shows what to fix and, when available, a minimal example with values you can replace. Actions missing from a loaded catalog can still be called. If your server accepts a field the local schema rejects, pass `--no-validate` for that RPC call. The input must still be a UTF-8 JSON object.
+Before sending a request, the CLI checks the arguments against the selected profile’s schema. On error it shows what to fix and, when available, a minimal example with values you can replace. If the CLI cannot read one action’s schema, it skips that action and keeps the rest of the catalog. You can still call any action missing from a loaded catalog. If your server accepts a field the local schema rejects, pass `--no-validate` for that RPC call. The input must still be a UTF-8 JSON object.
 
 ### Profiles and authentication
 
@@ -80,7 +82,7 @@ datalens profiles create work --installation-type=cloud --organization=your-orga
 datalens profiles activate work
 ```
 
-Profile selection order is `--profile`, `DATALENS_PROFILE`, then the active profile. Cloud and Stackland use the organization saved with `--organization`, or `DATALENS_ORG_ID` if none was saved.
+Profile selection order is `--profile`, `DATALENS_PROFILE`, then the active profile. If the configuration omits the active profile, the CLI uses the alphabetically first saved profile. If `DATALENS_PROFILE` names a missing profile, `datalens profiles list` shows the saved profiles with a warning and leaves the selection empty. Cloud and Stackland use the organization saved with `--organization`, or `DATALENS_ORG_ID` if none was saved.
 
 The CLI uses the first configured token source. A profile with a token command or service account uses it even when a token is set in the environment.
 
@@ -96,7 +98,7 @@ Use `profiles list` to find a profile with invalid settings. You can delete that
 
 ### Scripting
 
-RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`.
+RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. The automatic schema refresh has a separate 30-second allowance. An explicit `--timeout` limits the entire command, including the refresh. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`.
 
 On an HTTP failure, the structured error includes `httpStatus` and, when available, the API’s code, message, and request ID. For example:
 

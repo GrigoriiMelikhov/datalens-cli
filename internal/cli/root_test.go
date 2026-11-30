@@ -166,7 +166,15 @@ func TestProfileLifecycleAndSelection(t *testing.T) {
 		assertFailure(t, execute(context.Background(), options, args...), 2, "PROFILE_NOT_FOUND")
 	}
 	env["DATALENS_PROFILE"] = "missing"
-	assertFailure(t, execute(context.Background(), options, "profiles", "list", "--format", "json"), 2, "PROFILE_NOT_FOUND")
+	listed = run("profiles", "list")
+	warning, _ := listed["selectionWarning"].(string)
+	if listed["selectedProfile"] != "" || listed["defaultProfile"] != "saved" || len(listed["profiles"].([]any)) != 3 || !strings.Contains(warning, "DATALENS_PROFILE") {
+		t.Fatalf("missing environment profile: %#v", listed)
+	}
+	result := execute(t.Context(), options, "profiles", "list")
+	if result.code != 0 || !strings.Contains(result.stdout, warning) || !strings.Contains(result.stdout, "saved\tyateam") || strings.Contains(result.stdout, "* ") {
+		t.Fatalf("missing environment profile in text listing: %#v", result)
+	}
 	if selected := run("profiles", "list", "--profile", "explicit")["selectedProfile"]; selected != "explicit" {
 		t.Fatalf("explicit profile did not override missing environment profile: %v", selected)
 	}

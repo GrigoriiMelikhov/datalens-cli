@@ -53,3 +53,20 @@ func TestValidateActionWithoutSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestValidateArgsWithInvalidCachedSchema(t *testing.T) {
+	c := Catalog{Actions: map[string]operation{"getWorkbook": {Schema: json.RawMessage(`{"type":"unknown"}`)}}}
+	err := c.ValidateArgs("getWorkbook", "work", json.RawMessage(`{"token":"private-user-value"}`))
+	var failure *output.Error
+	if !errors.As(err, &failure) || failure.Code != "SCHEMA_INVALID" || failure.ExitCode != 2 {
+		t.Fatalf("expected a schema error, got %v", err)
+	}
+	for _, hint := range []string{"getWorkbook", "datalens schema update --profile=work", "--no-validate"} {
+		if !strings.Contains(failure.Message, hint) {
+			t.Errorf("missing %q in %q", hint, failure.Message)
+		}
+	}
+	if strings.Contains(failure.Message, "private-user-value") {
+		t.Fatal("error echoed the argument value")
+	}
+}

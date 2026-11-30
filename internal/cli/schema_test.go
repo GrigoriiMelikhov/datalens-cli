@@ -6,9 +6,12 @@ import (
 	"flag"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 //go:embed testdata/cloud-api.json
@@ -43,22 +46,21 @@ func TestSchemaUpdateRecoversProfileAndPreservesWorkingCopy(t *testing.T) {
 	options := testOptions(env)
 	schemaStatus := http.StatusServiceUnavailable
 	spec := cloudSpec
-	schemaRequests, rpcRequests := 0, 0
+	var paths []string
 	options.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		paths = append(paths, req.URL.Path)
 		switch req.Method {
 		case http.MethodGet:
 			if req.URL.String() != "https://api.datalens.tech/3/json/" || req.Header.Get("Authorization") != "" {
 				t.Fatalf("unexpected schema request: %s", req.URL)
 			}
-			schemaRequests++
 			resp := schemaResponse(spec)
 			resp.StatusCode = schemaStatus
 			return resp, nil
 		case http.MethodPost:
-			if req.URL.String() != "https://api.datalens.tech/rpc/getWorkbook" || req.Header.Get("Authorization") != "Bearer test-token" {
+			if req.URL.Host != "api.datalens.tech" || req.Header.Get("Authorization") != "Bearer test-token" {
 				t.Fatalf("unexpected RPC request: %s", req.URL)
 			}
-			rpcRequests++
 			return schemaResponse(`{"ok":true}`), nil
 		default:
 			t.Fatalf("unexpected method %s", req.Method)
@@ -78,10 +80,8 @@ func TestSchemaUpdateRecoversProfileAndPreservesWorkingCopy(t *testing.T) {
 		t.Fatalf("missing recovery instructions: %q", warning)
 	}
 	assertFailure(t, run("rpc", "getWorkbook"), 2, "SCHEMA_UNAVAILABLE")
-	tenant := run("tenant", "settings", "show")
-	assertFailure(t, tenant, 2, "SCHEMA_UNAVAILABLE")
-	if !strings.Contains(tenant.stderr, "datalens schema update --profile=work") {
-		t.Fatalf("missing schema recovery hint for tenant settings: %s", tenant.stderr)
+	if r := run("tenant", "settings", "show", "--profile=work"); r.code != 0 || r.stdout != "{\"ok\":true}\n" {
+		t.Fatalf("tenant settings without a schema: %#v", r)
 	}
 	assertFailure(t, run("rpc", "getWorkbook", "--help"), 2, "SCHEMA_UNAVAILABLE")
 	assertFailure(t, run("schema", "show", "getWorkbook"), 2, "SCHEMA_UNAVAILABLE")
@@ -106,7 +106,14 @@ func TestSchemaUpdateRecoversProfileAndPreservesWorkingCopy(t *testing.T) {
 	if !strings.Contains(original, "workbookId") {
 		t.Fatal(original)
 	}
-	spec = strings.ReplaceAll(cloudSpec, "workbookId", "bookId")
+	spec = `{"openapi":"3.1.0","info":{"version":"3"},"paths":{
+		"/rpc/getWorkbook":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+			"type":"object","properties":{"bookId":{"type":"string"}},"required":["bookId"]
+		}}}}}},
+		"/rpc/checkName":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+			"type":"object","properties":{"name":{"type":"string","pattern":"^(?!x)"}}
+		}}}}}}
+	}}`
 	if r := run("schema", "update"); r.code != 0 {
 		t.Fatalf("refresh: %#v", r)
 	}
@@ -114,10 +121,91 @@ func TestSchemaUpdateRecoversProfileAndPreservesWorkingCopy(t *testing.T) {
 	if refreshed == original || !strings.Contains(refreshed, "bookId") {
 		t.Fatal(refreshed)
 	}
+	if r := run("rpc", "getWorkbook", "--help"); r.code != 0 || !strings.Contains(r.stdout, "Required: bookId") {
+		t.Fatalf("help after partial schema update: %#v", r)
+	}
+	invalid := run("rpc", "getWorkbook", "--profile=work")
+	assertFailure(t, invalid, 2, "INVALID_USAGE")
+	if !strings.Contains(invalid.stderr, "bookId") || !strings.Contains(invalid.stderr, "--profile=work") {
+		t.Fatal(invalid.stderr)
+	}
+	assertFailure(t, run("schema", "show", "checkName"), 2, "RPC_ACTION_UNDOCUMENTED")
+	if r := run("rpc", "checkName", `{"name":"example"}`); r.code != 0 || r.stdout != "{\"ok\":true}\n" {
+		t.Fatalf("RPC with an unsupported schema: %#v", r)
+	}
 	spec = `{"openapi":"3.1.0","info":{"version":"4"},"paths":{}}`
 	assertFailure(t, run("schema", "update"), 1, "SCHEMA_UPDATE_FAILED")
-	if read() != refreshed || schemaRequests != 4 || rpcRequests != 1 {
-		t.Fatalf("last cached schema was lost or commands made unexpected network calls: %d downloads, %d RPCs", schemaRequests, rpcRequests)
+	const download = "/3/json/"
+	wantPaths := []string{download, download, download, "/rpc/getTenantDetails", download, "/rpc/getWorkbook", download, download, "/rpc/checkName", download}
+	if read() != refreshed || !slices.Equal(paths, wantPaths) {
+		t.Fatalf("last cached schema was lost or commands made unexpected network calls: %v", paths)
+	}
+}
+
+func TestRPCRefreshesStaleSchemaForSelectedProfile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "config")
+	options := testOptions(map[string]string{"DATALENS_CONFIG_DIR": dir, "DATALENS_TOKEN": "token"})
+	createCloudProfile(t, options)
+	if r := execute(t.Context(), options, "profiles", "create", "work", "--installation-type=on-premises", "--endpoint=https://bi.example/work"); r.code != 0 {
+		t.Fatal(r)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "schema-on-premises-*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one on-premises cache file, got %v (%v)", files, err)
+	}
+	stale := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(files[0], stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	var methods []string
+	status := http.StatusServiceUnavailable
+	options.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		methods = append(methods, req.Method)
+		switch req.Method {
+		case http.MethodGet:
+			if req.URL.String() != "https://bi.example/work/api/docs/swagger/3/json/" || req.Header.Get("Authorization") != "" {
+				t.Errorf("unexpected schema request: %s", req.URL)
+			}
+			res := schemaResponse(strings.ReplaceAll(cloudSpec, "workbookId", "newBookId"))
+			res.StatusCode = status
+			return res, nil
+		case http.MethodPost:
+			if req.URL.String() != "https://bi.example/work/api/rpc/getWorkbook" {
+				t.Errorf("unexpected RPC request: %s", req.URL)
+			}
+			return schemaResponse(`{"ok":true}`), nil
+		default:
+			return nil, errors.New("unexpected request method")
+		}
+	})
+	run := func(args ...string) execution {
+		return execute(t.Context(), options, append(args, "--profile=work", "--format=json")...)
+	}
+	for _, args := range [][]string{{"rpc", "getWorkbook", "--help"}, {"schema", "show", "getWorkbook"}} {
+		if r := run(args...); r.code != 0 || !strings.Contains(r.stdout, "workbookId") || len(methods) != 0 {
+			t.Fatalf("offline lookup %v: %#v, requests %v", args, r, methods)
+		}
+	}
+	invalid := run("rpc", "getWorkbook", `{"newBookId":"new"}`)
+	assertFailure(t, invalid, 2, "INVALID_USAGE")
+	if !strings.Contains(invalid.stderr, "workbookId") || !slices.Equal(methods, []string{"GET"}) {
+		t.Fatalf("failed refresh should validate against the cached schema: %#v, requests %v", invalid, methods)
+	}
+	for _, tc := range []struct {
+		status  int
+		args    string
+		methods []string
+	}{
+		{http.StatusServiceUnavailable, `{"workbookId":"old"}`, []string{"GET", "POST"}},
+		{http.StatusOK, `{"newBookId":"new"}`, []string{"GET", "POST"}},
+		{http.StatusOK, `{"newBookId":"fresh"}`, []string{"POST"}},
+	} {
+		status = tc.status
+		methods = nil
+		r := run("rpc", "getWorkbook", tc.args)
+		if r.code != 0 || r.stderr != "" || r.stdout != "{\"ok\":true}\n" || !slices.Equal(methods, tc.methods) {
+			t.Fatalf("%s: %#v, requests %v (want %v)", tc.args, r, methods, tc.methods)
+		}
 	}
 }
 

@@ -39,11 +39,11 @@ type apiOperation struct {
 type openAPIDocument struct {
 	OpenAPI    string
 	Info       struct{ Version string }
-	Paths      map[string]struct{ Post *apiOperation }
+	Paths      map[string]json.RawMessage
 	Components struct {
 		Schemas       map[string]json.RawMessage
-		RequestBodies map[string]apiRequestBody
-		Examples      map[string]apiExample
+		RequestBodies map[string]json.RawMessage
+		Examples      map[string]json.RawMessage
 	}
 }
 
@@ -57,39 +57,49 @@ func ParseOpenAPI(data []byte, version string) (*Catalog, error) {
 	}
 	c := &Catalog{Actions: make(map[string]operation), Schemas: make(map[string]json.RawMessage)}
 	deps := make(map[string][]string)
-	for path, route := range doc.Paths {
+	usedSchemas := make(map[string]json.RawMessage)
+	for path, raw := range doc.Paths {
 		action, rpc := strings.CutPrefix(path, "/rpc/")
-		if !rpc || route.Post == nil || action == "" || strings.Contains(action, "/") {
+		if !rpc || action == "" || strings.Contains(action, "/") {
+			continue
+		}
+		var route struct{ Post *apiOperation }
+		if json.Unmarshal(raw, &route) != nil || route.Post == nil {
 			continue
 		}
 		op, err := doc.operation(route.Post, c.Schemas, deps)
 		if err != nil {
-			return nil, fmt.Errorf("invalid OpenAPI operation %s: %w", action, err)
+			continue
 		}
 		if len(op.Schema) > 0 {
 			if _, err := c.compileOperation(op); err != nil {
-				return nil, fmt.Errorf("invalid schema for %s: %w", action, err)
+				continue
 			}
 		}
 		c.Actions[action] = op
+		for _, name := range op.Definitions {
+			usedSchemas[name] = c.Schemas[name]
+		}
 	}
 	if len(c.Actions) == 0 {
-		return nil, errors.New("OpenAPI document has no DataLens RPC actions")
+		return nil, errors.New("OpenAPI document has no supported DataLens RPC actions")
 	}
+	c.Schemas = usedSchemas
 	return c, nil
 }
 
 var unescapePointerToken = strings.NewReplacer("~1", "/", "~0", "~")
 
-func localComponent[T any](items map[string]T, section, ref string) (T, error) {
+func localComponent[T any](items map[string]json.RawMessage, section, ref string) (T, error) {
+	var value T
 	name, ok := strings.CutPrefix(ref, "#/components/"+section+"/")
 	name = unescapePointerToken.Replace(name)
 	item, found := items[name]
 	if !ok || !found {
-		var zero T
-		return zero, fmt.Errorf("unresolved %s reference %q", section, ref)
+		return value, fmt.Errorf("unresolved %s reference %q", section, ref)
 	}
-	return item, nil
+	err := json.Unmarshal(item, &value)
+	return value, err
 }
 
 func (doc *openAPIDocument) operation(post *apiOperation, schemas map[string]json.RawMessage, deps map[string][]string) (operation, error) {
@@ -100,7 +110,7 @@ func (doc *openAPIDocument) operation(post *apiOperation, schemas map[string]jso
 	body := post.RequestBody
 	if body.Ref != "" {
 		var err error
-		body, err = localComponent(doc.Components.RequestBodies, "requestBodies", body.Ref)
+		body, err = localComponent[apiRequestBody](doc.Components.RequestBodies, "requestBodies", body.Ref)
 		if err != nil {
 			return op, err
 		}
@@ -118,7 +128,7 @@ func (doc *openAPIDocument) operation(post *apiOperation, schemas map[string]jso
 				return op, err
 			}
 			var err error
-			schema, err = localComponent(doc.Components.Schemas, "schemas", ref)
+			schema, err = localComponent[json.RawMessage](doc.Components.Schemas, "schemas", ref)
 			if err != nil {
 				return op, err
 			}
@@ -174,7 +184,7 @@ func (doc *openAPIDocument) example(media apiMedia, root map[string]json.RawMess
 		example := media.Examples[name]
 		if example.Ref != "" {
 			var err error
-			example, err = localComponent(doc.Components.Examples, "examples", example.Ref)
+			example, err = localComponent[apiExample](doc.Components.Examples, "examples", example.Ref)
 			if err != nil {
 				return nil, err
 			}

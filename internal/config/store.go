@@ -158,18 +158,10 @@ func (s Store) Load() (Document, error) {
 	if err := decoder.Decode(&doc); err != nil || doc.Profiles == nil {
 		return Document{}, failure("CONFIG_INVALID", "Configuration file has an invalid structure.")
 	}
-	if doc.CurrentProfile == "" && len(doc.Profiles) == 0 {
-		return doc, nil
-	}
 	if doc.CurrentProfile == "" {
-		doc.CurrentProfile = defaultName
-	}
-	if _, ok := doc.Profiles[doc.CurrentProfile]; !ok {
-		if doc.CurrentProfile != defaultName {
-			return Document{}, failure("CONFIG_INVALID", "Set currentProfile in config.json to the name of an existing profile.")
-		}
-		// Older configurations could select the built-in Cloud profile without saving it.
-		doc.Profiles[defaultName] = SavedProfile{Profile: Profile{Installation: "cloud", Endpoint: cloudUI, APIEndpoint: cloudAPI}}
+		doc.CurrentProfile = doc.ActiveName()
+	} else if _, ok := doc.Profiles[doc.CurrentProfile]; !ok {
+		return Document{}, failure("CONFIG_INVALID", "Set currentProfile in config.json to the name of an existing profile, or remove it.")
 	}
 	return doc, nil
 }

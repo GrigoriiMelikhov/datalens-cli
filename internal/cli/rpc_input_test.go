@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/datalens-tech/datalens-cli/internal/config"
 )
 
 func TestRPCReadsExternalJSON(t *testing.T) {
@@ -99,4 +102,41 @@ func TestRPCExternalInputFailures(t *testing.T) {
 	defer cancel()
 	result := execute(ctx, options, "rpc", "getWorkbook", "-", "--timeout=20ms", "--format=json")
 	assertFailure(t, result, 1, "TIMEOUT")
+}
+
+func TestRPCDefaultTimeoutExcludesOnlySchemaRefresh(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "config")
+	store := config.Store{Dir: dir}
+	if err := store.Create(t.Context(), "work", config.Profile{Installation: "cloud", OrganizationID: "org"}); err != nil {
+		t.Fatal(err)
+	}
+	options := testOptions(map[string]string{"DATALENS_CONFIG_DIR": dir, "DATALENS_TOKEN": "token"})
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		options.In = reader
+		go func() {
+			time.Sleep(10 * time.Second)
+			io.WriteString(writer, "{}")
+			writer.Close()
+		}()
+		var refreshed, called bool
+		options.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				refreshed = true
+				time.Sleep(25 * time.Second)
+				return serveSchema(req)
+			}
+			called = true
+			deadline, ok := req.Context().Deadline()
+			if !ok || time.Until(deadline) != 20*time.Second {
+				t.Errorf("RPC has %v remaining after 10s of input and 25s of refresh", time.Until(deadline))
+			}
+			return schemaResponse("{}"), nil
+		})
+		result := execute(t.Context(), options, "rpc", "getTenantDetails", "-", "--format=json")
+		if result.code != 0 || !refreshed || !called {
+			t.Fatalf("RPC with slow input and refresh: %#v, refreshed=%t, called=%t", result, refreshed, called)
+		}
+	})
 }

@@ -71,6 +71,48 @@ func TestOpenAPIDiscriminatorWrapper(t *testing.T) {
 	}
 }
 
+func TestOpenAPISkipsUnsupportedOperations(t *testing.T) {
+	const doc = `{
+		"openapi":"3.1.0","info":{"version":"3"},
+		"paths":{
+			"/rpc/brokenRoute":{"post":{"requestBody":"bad"}},
+			"/rpc/missingRef":{"post":{"requestBody":{"$ref":"#/components/requestBodies/Missing"}}},
+			"/rpc/badBody":{"post":{"requestBody":{"$ref":"#/components/requestBodies/Bad"}}},
+			"/rpc/badPattern":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+				"properties":{"name":{"$ref":"#/components/schemas/BadPattern"}}
+			}}}}}},
+			"/rpc/conflict":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+				"$defs":{"Id":{"type":"number"}},"properties":{"id":{"$ref":"#/components/schemas/Id"}}
+			}}}}}},
+			"/rpc/good":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+				"$defs":{"Local":{"type":"number"}},"properties":{"id":{"$ref":"#/components/schemas/Id"}},"required":["id"]
+			}}}}}}
+		},
+		"components":{"requestBodies":{"Bad":"bad"},"schemas":{"BadPattern":{"type":"string","pattern":"^(?!x)"},"Id":{"type":"string"}}}
+	}`
+	c, err := ParseOpenAPI([]byte(doc), "3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Actions) != 1 || len(c.Schemas) != 1 || c.Schemas["Id"] == nil {
+		t.Fatalf("unexpected catalog: %+v", c)
+	}
+	schema, err := c.Schema("good", "cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var docSchema struct {
+		Defs map[string]json.RawMessage `json:"$defs"`
+	}
+	if err := json.Unmarshal(schema, &docSchema); err != nil || bytes.Count(schema, []byte(`"$defs":`)) != 1 ||
+		string(docSchema.Defs["Local"]) != `{"type":"number"}` || string(docSchema.Defs["Id"]) != `{"type":"string"}` {
+		t.Fatalf("incorrectly bundled definitions: %s, %v", schema, err)
+	}
+	if err := c.ValidateArgs("good", "", json.RawMessage(`{"id":42}`)); err == nil {
+		t.Fatal("invalid id accepted")
+	}
+}
+
 func TestInvalidOpenAPI(t *testing.T) {
 	const doc = `{"openapi":"3.1.0","info":{"version":"3"},"paths":{"/rpc/test":{"post":{
 		"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}}

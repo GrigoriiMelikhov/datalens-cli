@@ -254,6 +254,13 @@ func TestFirstRequestWithCloudProfile(t *testing.T) {
 func TestRPCWithLegacyProfileVersion(t *testing.T) {
 	const payload = `{"limit":9007199254740993, "name":"two words"}`
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet {
+			if req.URL.Path != "/team/api/3/json/" || req.Header.Get("Authorization") != "" {
+				t.Errorf("unexpected schema request: %s", req.URL)
+			}
+			_, _ = io.WriteString(w, teamSpec)
+			return
+		}
 		body, err := io.ReadAll(req.Body)
 		if err != nil || req.Method != "POST" || req.URL.Path != "/team/api/rpc/exampleAction" || string(body) != payload {
 			t.Errorf("unexpected RPC request: %s %s %s (%v)", req.Method, req.URL.Path, body, err)
@@ -276,16 +283,6 @@ func TestRPCWithLegacyProfileVersion(t *testing.T) {
 	options := testOptions(map[string]string{
 		"DATALENS_CONFIG_DIR": dir, "DATALENS_OAUTH_TOKEN": "session-token", "DATALENS_TOKEN": "unused-token", "DATALENS_ORG_ID": "unused-org",
 	})
-	assertFailure(t, execute(t.Context(), options, "rpc", "exampleAction", payload, "--profile=team", "--format=json"), 2, "SCHEMA_UNAVAILABLE")
-	options.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.Method != http.MethodGet || req.URL.String() != server.URL+"/team/api/3/json/" {
-			t.Fatalf("unexpected schema request: %s %s", req.Method, req.URL)
-		}
-		return schemaResponse(teamSpec), nil
-	})
-	if r := execute(t.Context(), options, "schema", "update", "--profile=team"); r.code != 0 {
-		t.Fatalf("update legacy profile: %#v", r)
-	}
 	options.Transport = server.Client().Transport
 	for _, args := range [][]string{
 		{"rpc", "exampleAction", payload, "--profile=team"},

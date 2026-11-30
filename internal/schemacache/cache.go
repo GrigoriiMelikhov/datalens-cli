@@ -19,6 +19,7 @@ import (
 )
 
 const maxSchemaSize = 16 << 20
+const UpdateTimeout = 30 * time.Second
 
 func location(dir string, profile config.Profile) (sources []string, path string, err error) {
 	if dir == "" {
@@ -42,6 +43,18 @@ func location(dir string, profile config.Profile) (sources []string, path string
 	}
 	name := fmt.Sprintf("schema-%s-v%s-%x.json", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
 	return sources, filepath.Join(dir, name), nil
+}
+
+func NeedsUpdate(dir string, profile config.Profile) bool {
+	_, path, err := location(dir, profile)
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return info.Mode().IsRegular() && time.Since(info.ModTime()) > 24*time.Hour
 }
 
 func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
@@ -81,7 +94,7 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, UpdateTimeout)
 	defer cancel()
 	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	get := func(url string) (*http.Response, error) {

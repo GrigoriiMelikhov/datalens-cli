@@ -22,7 +22,7 @@ func (c *Catalog) ValidateArgs(action, explicitProfile string, args json.RawMess
 	}
 	schema, err := c.compileOperation(op)
 	if err != nil {
-		return fmt.Errorf("invalid schema for %s: %w", action, err)
+		return invalidValidationSchema(action, explicitProfile)
 	}
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(args))
 	if err != nil {
@@ -44,7 +44,7 @@ func (c *Catalog) ValidateArgs(action, explicitProfile string, args json.RawMess
 	if err := schema.Validate(value); err != nil {
 		var problem *jsonschema.ValidationError
 		if !errors.As(err, &problem) {
-			return err
+			return invalidValidationSchema(action, explicitProfile)
 		}
 		profileFlag := profileOption(explicitProfile)
 		message := fmt.Sprintf("Invalid arguments for %s: %s.", action, validationProblem(problem))
@@ -63,6 +63,14 @@ func (c *Catalog) ValidateArgs(action, explicitProfile string, args json.RawMess
 		return &output.Error{Code: "INVALID_USAGE", Message: message, ExitCode: 2}
 	}
 	return nil
+}
+
+func invalidValidationSchema(action, profile string) *output.Error {
+	return &output.Error{
+		Code:     "SCHEMA_INVALID",
+		Message:  fmt.Sprintf("Cannot validate arguments for %s using the cached RPC schema. Run 'datalens schema update%s' or retry the RPC with --no-validate.", action, profileOption(profile)),
+		ExitCode: 2,
+	}
 }
 
 func (c *Catalog) compileOperation(op operation) (*jsonschema.Schema, error) {

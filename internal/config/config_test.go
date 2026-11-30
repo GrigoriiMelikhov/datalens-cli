@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const defaultName = "default"
+
 func requireCode(t *testing.T, err error, code string) {
 	t.Helper()
 	var e *Error
@@ -188,46 +190,34 @@ func TestDeleteActiveProfile(t *testing.T) {
 	requireCode(t, err, "NO_PROFILES")
 }
 
-func TestLoadLegacyActiveProfile(t *testing.T) {
-	for _, tc := range []struct {
-		current, profiles, want string
-	}{
-		{"", "{}", ""},
-		{"default", "{}", "default"},
-		{"default", `{"z":{"installationType":"cloud"},"a":{"installationType":"yateam"}}`, "default"},
-		{"", `{"a":{"installationType":"yateam"}}`, "default"},
-		{"", `{"a":{"installationType":"yateam"},"default":{"installationType":"cloud"}}`, "default"},
-	} {
-		s := testStore(t)
-		if err := os.Mkdir(s.Dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		file := filepath.Join(s.Dir, "config.json")
-		raw := fmt.Sprintf(`{"version":2,"currentProfile":%q,"profiles":%s}`, tc.current, tc.profiles)
-		if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
-			t.Fatal(err)
-		}
-		doc, err := s.Load()
-		if err != nil || doc.CurrentProfile != tc.want {
-			t.Fatalf("load %s: active = %q, error = %v", raw, doc.CurrentProfile, err)
-		}
-		content, err := os.ReadFile(file)
-		if err != nil || string(content) != raw {
-			t.Fatalf("loading legacy configuration modified it: %v", err)
-		}
-		if tc.want == "default" {
-			_, p, err := Resolve(doc, "", "")
-			if err != nil || p.Installation != "cloud" || p.Endpoint != cloudUI || p.APIEndpoint != cloudAPI {
-				t.Fatalf("legacy default = %+v, %v", p, err)
-			}
-			if _, err := s.Delete(t.Context(), "default", nil); err != nil {
-				t.Fatal(err)
-			}
-			doc, err = s.Load()
-			if _, exists := doc.Profiles["default"]; err != nil || exists {
-				t.Fatalf("deleted default returned: %+v, %v", doc, err)
-			}
-		}
+func TestLoadWithoutCurrentProfile(t *testing.T) {
+	s := testStore(t)
+	if err := os.Mkdir(s.Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Dir, "config.json")
+	const raw = `{"version":2,"profiles":{"work":{"installationType":"yateam"},"corp":{"installationType":"on-premises","endpoint":"https://bi.example.com"}}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, profile, err := Resolve(doc, "", "")
+	if err != nil || name != "corp" || profile.APIEndpoint != "https://bi.example.com/api" || len(doc.Profiles) != 2 {
+		t.Fatalf("loaded profiles = %+v, resolved = %q, %+v, %v", doc, name, profile, err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil || string(content) != raw {
+		t.Fatalf("loading configuration modified it: %v", err)
+	}
+	if err := s.Use(t.Context(), "work"); err != nil {
+		t.Fatal(err)
+	}
+	doc, err = s.Load()
+	if err != nil || doc.CurrentProfile != "work" || len(doc.Profiles) != 2 {
+		t.Fatalf("saved profiles = %+v, %v", doc, err)
 	}
 }
 
@@ -328,6 +318,7 @@ func TestInvalidDocumentsArePreserved(t *testing.T) {
 		{`{"version":2,"profiles":null}`, "CONFIG_INVALID", ""},
 		{`{"version":2,"profiles":{},"unknown":true}`, "CONFIG_INVALID", ""},
 		{`{"version":2,"profiles":{},"currentProfile":"missing"}`, "CONFIG_INVALID", "Set currentProfile"},
+		{`{"version":2,"profiles":{"work":{"installationType":"yateam"}},"currentProfile":"default"}`, "CONFIG_INVALID", "Set currentProfile"},
 	} {
 		t.Run(tc.content, func(t *testing.T) {
 			s := testStore(t)

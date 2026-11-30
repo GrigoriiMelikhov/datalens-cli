@@ -15,11 +15,10 @@ const SchemaVersion = 2
 const NoProfilesMessage = "No profiles configured. Run 'datalens setup' or 'datalens profiles create work --installation-type=cloud'."
 
 const (
-	defaultName = "default"
-	cloudUI     = "https://datalens.ru"
-	cloudAPI    = "https://api.datalens.tech"
-	teamUI      = "https://datalens.yandex-team.ru"
-	teamAPI     = "https://api.datalens.yandex.net"
+	cloudUI  = "https://datalens.ru"
+	cloudAPI = "https://api.datalens.tech"
+	teamUI   = "https://datalens.yandex-team.ru"
+	teamAPI  = "https://api.datalens.yandex.net"
 )
 
 type Profile struct {
