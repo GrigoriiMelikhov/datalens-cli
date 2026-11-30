@@ -222,7 +222,7 @@ func (a *app) selectedProfile() (profileContext, error) {
 }
 
 func (a *app) refreshRPCSchema(ctx context.Context, stderr io.Writer, p profileContext) error {
-	download, cancel := context.WithTimeout(ctx, schemacache.UpdateTimeout)
+	download, cancel := schemacache.WithUpdateTimeout(ctx)
 	defer cancel()
 	done := make(chan struct{})
 	go func() {

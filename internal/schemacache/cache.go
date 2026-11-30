@@ -142,12 +142,20 @@ func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
 	return &catalog, nil
 }
 
+func WithUpdateTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(UpdateTimeout)
+	if parent, ok := ctx.Deadline(); ok && !parent.After(deadline) {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
 func Update(ctx context.Context, dir string, profile config.Profile, transport http.RoundTripper) error {
 	loc, err := location(dir, profile)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, UpdateTimeout)
+	ctx, cancel := WithUpdateTimeout(ctx)
 	defer cancel()
 	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	get := func(url string) (*http.Response, error) {
