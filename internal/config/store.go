@@ -183,6 +183,18 @@ func (p Profile) HasRelativeTokenCommand() bool {
 	return filepath.Base(name) != name && !filepath.IsAbs(name)
 }
 
+func absoluteTokenExecutable(name string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(name)
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	// Cleaning a Unix path would collapse symlink/.. before the filesystem resolves it.
+	return strings.TrimSuffix(dir, "/") + "/" + strings.TrimPrefix(name, "./"), nil
+}
+
 func (s Store) create(ctx context.Context, name string, profile Profile, activate bool) error {
 	if !ValidProfileName(name) {
 		return failure("PROFILE_INVALID", "Profile names may contain only letters, digits, dots, underscores, and hyphens.")
@@ -192,9 +204,12 @@ func (s Store) create(ctx context.Context, name string, profile Profile, activat
 		return err
 	}
 	if p.HasRelativeTokenCommand() {
-		path, err := filepath.Abs(p.TokenCommand[0])
+		path, err := absoluteTokenExecutable(p.TokenCommand[0])
 		if err != nil {
 			return failure("PROFILE_INVALID", "Cannot resolve the token command executable path.")
+		}
+		if err := validateTokenArgument(path); err != nil {
+			return err
 		}
 		p.TokenCommand = slices.Clone(p.TokenCommand)
 		p.TokenCommand[0] = path

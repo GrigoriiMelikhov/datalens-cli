@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -37,10 +38,7 @@ type ServiceAccount struct {
 }
 
 func (p Profile) RPCBaseURL() string {
-	if p.APIEndpoint == "" {
-		return p.Endpoint
-	}
-	return p.APIEndpoint
+	return cmp.Or(p.APIEndpoint, p.Endpoint)
 }
 
 func (p Profile) RequiresOrganization() bool {
@@ -70,13 +68,20 @@ func ValidProfileName(name string) bool {
 	return profileName.MatchString(name) && name != "." && name != ".."
 }
 
+func validateTokenArgument(arg string) error {
+	if !utf8.ValidString(arg) || strings.ContainsFunc(arg, unicode.IsControl) {
+		return failure("PROFILE_INVALID", "Token command arguments must be valid UTF-8 without control characters.")
+	}
+	return nil
+}
+
 func NormalizeProfile(p Profile) (Profile, error) {
 	if p.TokenCommand != nil && (len(p.TokenCommand) == 0 || strings.TrimSpace(p.TokenCommand[0]) == "") {
 		return Profile{}, failure("PROFILE_INVALID", "The token command requires an executable.")
 	}
 	for _, arg := range p.TokenCommand {
-		if !utf8.ValidString(arg) || strings.ContainsFunc(arg, unicode.IsControl) {
-			return Profile{}, failure("PROFILE_INVALID", "Token command arguments must be valid UTF-8 without control characters.")
+		if err := validateTokenArgument(arg); err != nil {
+			return Profile{}, err
 		}
 	}
 	if strings.ContainsFunc(p.OrganizationID, func(r rune) bool { return r < 32 || r == 127 }) {

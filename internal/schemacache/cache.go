@@ -21,39 +21,61 @@ import (
 const maxSchemaSize = 16 << 20
 const UpdateTimeout = 30 * time.Second
 
-func location(dir string, profile config.Profile) (sources []string, path string, err error) {
-	if dir == "" {
-		return nil, "", errors.New("The schema cache requires a configuration directory.")
+type schemaLocation struct {
+	sources       []string
+	cachePrefix   string
+	uiFallbackURL string
+}
+
+func (l schemaLocation) path(source string) string {
+	if l.uiFallbackURL != "" {
+		isolated := l.cachePrefix + "-ui-root.json"
+		if source == l.uiFallbackURL {
+			return isolated
+		}
+		// After a UI-only fallback, keep subsequent refreshes separate from dedicated API profiles.
+		if _, err := os.Lstat(isolated); !errors.Is(err, os.ErrNotExist) {
+			return isolated
+		}
 	}
-	profile, err = config.NormalizeProfile(profile)
+	return l.cachePrefix + ".json"
+}
+
+func location(dir string, profile config.Profile) (schemaLocation, error) {
+	if dir == "" {
+		return schemaLocation{}, errors.New("The schema cache requires a configuration directory.")
+	}
+	profile, err := config.NormalizeProfile(profile)
 	if err != nil {
-		return nil, "", err
+		return schemaLocation{}, err
 	}
 	base := profile.APIEndpoint
 	suffix := "/" + buildinfo.APIVersion + "/json/"
-	sources = []string{base + suffix}
+	loc := schemaLocation{sources: []string{base + suffix}}
 	if profile.Installation == "on-premises" || profile.Installation == "stackland" {
 		mounted := profile.Endpoint + "/api/docs/swagger"
 		if base == "" || base == profile.Endpoint+"/api" {
 			base = mounted
-			sources[0] = mounted + suffix
+			loc.sources[0] = mounted + suffix
 		} else {
-			sources = append(sources, base+"/docs/swagger"+suffix)
+			loc.sources = append(loc.sources, base+"/docs/swagger"+suffix)
 			if base == profile.Endpoint {
-				sources = append(sources, mounted+suffix)
+				loc.uiFallbackURL = mounted + suffix
+				loc.sources = append(loc.sources, loc.uiFallbackURL)
 			}
 		}
 	}
-	name := fmt.Sprintf("schema-%s-v%s-%x.json", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
-	return sources, filepath.Join(dir, name), nil
+	name := fmt.Sprintf("schema-%s-v%s-%x", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
+	loc.cachePrefix = filepath.Join(dir, name)
+	return loc, nil
 }
 
 func NeedsUpdate(dir string, profile config.Profile) bool {
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		return false
 	}
-	info, err := os.Lstat(path)
+	info, err := os.Lstat(loc.path(""))
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
@@ -61,10 +83,11 @@ func NeedsUpdate(dir string, profile config.Profile) bool {
 }
 
 func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		return nil, err
 	}
+	path := loc.path("")
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("No local API schema is available for this profile.")
@@ -93,7 +116,7 @@ func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
 }
 
 func Update(ctx context.Context, dir string, profile config.Profile, transport http.RoundTripper) error {
-	sources, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		return err
 	}
@@ -110,13 +133,15 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 		req.Header.Set("x-dl-api-version", buildinfo.APIVersion)
 		return client.Do(req)
 	}
-	resp, err := get(sources[0])
-	for _, next := range sources[1:] {
+	source := loc.sources[0]
+	resp, err := get(source)
+	for _, next := range loc.sources[1:] {
 		if err != nil || resp.StatusCode != http.StatusNotFound {
 			break
 		}
 		resp.Body.Close()
-		resp, err = get(next)
+		source = next
+		resp, err = get(source)
 	}
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
@@ -162,7 +187,7 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	if err := os.Rename(staged.Name(), path); err != nil {
+	if err := os.Rename(staged.Name(), loc.path(source)); err != nil {
 		return errors.New("Cannot replace the local API schema.")
 	}
 	return nil

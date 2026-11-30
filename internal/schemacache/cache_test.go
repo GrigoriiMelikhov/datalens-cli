@@ -32,10 +32,11 @@ func TestNeedsUpdate(t *testing.T) {
 	if !NeedsUpdate(dir, profile) {
 		t.Fatal("missing cache should be refreshed")
 	}
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := loc.path("")
 	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +85,11 @@ func TestUpdateAndLoad(t *testing.T) {
 		if err != nil || catalog.Actions["testAction"].Description != "Test action" {
 			t.Fatalf("load %s schema: %v", installation, err)
 		}
-		_, path, err := location(dir, profile)
+		loc, err := location(dir, profile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		if info, err := os.Stat(loc.path("")); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 			t.Fatal("expected private cache file", err)
 		}
 		profile.APIEndpoint = "https://schemas.example/other"
@@ -124,9 +125,9 @@ func TestOnPremisesSchemaRoutes(t *testing.T) {
 			if _, err := Load(dir, profile); err == nil {
 				t.Fatal("reused UI-mounted schema for a dedicated API endpoint")
 			}
-			sources, _, err := location(dir, profile)
-			if err != nil || !slices.Equal(sources, []string{mounted + "/3/json/", mounted + "/docs/swagger/3/json/"}) {
-				t.Fatalf("dedicated API: %q, %v", sources, err)
+			loc, err := location(dir, profile)
+			if err != nil || !slices.Equal(loc.sources, []string{mounted + "/3/json/", mounted + "/docs/swagger/3/json/"}) {
+				t.Fatalf("dedicated API: %q, %v", loc.sources, err)
 			}
 		})
 	}
@@ -147,6 +148,65 @@ func TestExplicitUIRootSchemaFallback(t *testing.T) {
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("schema requests %q, %v; want %q", got, err, want)
 	}
+}
+
+func TestUIRootFallbackKeepsDedicatedSchema(t *testing.T) {
+	const api = "https://api.example/site"
+	dir := t.TempDir()
+	dedicated := config.Profile{Installation: "on-premises", Endpoint: "https://ui.example", APIEndpoint: api}
+	sameRoot := config.Profile{Installation: "on-premises", Endpoint: api, APIEndpoint: api}
+	update := func(p config.Profile, route, description string) error {
+		return Update(t.Context(), dir, p, roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() != api+route {
+				return response(http.StatusNotFound, ""), nil
+			}
+			return response(http.StatusOK, strings.Replace(spec, "Test action", description, 1)), nil
+		}))
+	}
+	schema := func(p config.Profile, want string) {
+		t.Helper()
+		got, err := Load(dir, p)
+		if err != nil || got.Actions["testAction"].Description != want {
+			t.Fatalf("schema for UI %s: got %v, %v; want %s", p.Endpoint, got, err, want)
+		}
+	}
+	if err := update(dedicated, "/3/json/", "direct"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "direct")
+	if err := update(sameRoot, "/docs/swagger/3/json/", "shared"); err != nil {
+		t.Fatal(err)
+	}
+	schema(dedicated, "shared")
+	if err := update(sameRoot, "/api/docs/swagger/3/json/", "mounted"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "mounted")
+	schema(dedicated, "shared")
+	loc, err := location(dir, sameRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(loc.path(""), stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if !NeedsUpdate(dir, sameRoot) || NeedsUpdate(dir, dedicated) {
+		t.Fatal("UI-mounted and direct schemas should have independent refresh times")
+	}
+	if err := update(dedicated, "/3/json/", "refreshed direct"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "mounted")
+	if err := update(sameRoot, "/missing", ""); err == nil {
+		t.Fatal("expected update to fail")
+	}
+	schema(sameRoot, "mounted")
+	if err := update(sameRoot, "/3/json/", "restored"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "restored")
+	schema(dedicated, "refreshed direct")
 }
 
 func TestSchemaRouteFallback(t *testing.T) {
@@ -199,10 +259,11 @@ func TestFailedUpdatePreservesCache(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := loc.path("")
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

@@ -147,7 +147,7 @@ For a private release, sign in with `gh` and use the same variable with the inst
 
 ### On-premises
 
-On-premises and Stackland serve RPCs at `<UI endpoint>/rpc/ACTION` and the schema at `<UI endpoint>/api/docs/swagger/3/json/` when the public API is enabled. With a separate `--api-endpoint`, the CLI requests `<API endpoint>/3/json/`. On HTTP 404 it tries `<API endpoint>/docs/swagger/3/json/`. When the API override equals the UI address, it also tries the UI’s standard schema URL.
+On-premises and Stackland serve RPCs at `<UI endpoint>/rpc/ACTION` and the schema at `<UI endpoint>/api/docs/swagger/3/json/` when the public API is enabled. An API override of `<UI endpoint>/api` uses the same mounted schema route. For other API overrides, the CLI tries `<API endpoint>/3/json/`, then `<API endpoint>/docs/swagger/3/json/` on HTTP 404. If the override equals the UI address and both routes return 404, it tries the mounted schema route.
 
 Profiles created by v0.1.0 retain their saved API address. If your existing on-premises or Stackland profile downloads its schema but RPCs return 404, check `apiEndpoint` in `config.json`. For a deployment serving `/rpc` at the UI root, remove that profile’s `apiEndpoint` field to use the corrected default. Keep an explicitly configured proxy address if it already serves your RPCs.
 
