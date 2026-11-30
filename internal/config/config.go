@@ -24,7 +24,7 @@ const (
 type Profile struct {
 	Installation   string          `json:"installationType"`
 	Endpoint       string          `json:"endpoint"`
-	APIEndpoint    string          `json:"apiEndpoint"`
+	APIEndpoint    string          `json:"apiEndpoint,omitempty"`
 	OrganizationID string          `json:"organizationId,omitempty"`
 	TokenCommand   []string        `json:"tokenCommand,omitempty"`
 	ServiceAccount *ServiceAccount `json:"serviceAccount,omitempty"`
@@ -34,6 +34,13 @@ type ServiceAccount struct {
 	ID             string `json:"id"`
 	KeyID          string `json:"keyId"`
 	PrivateKeyFile string `json:"privateKeyFile"`
+}
+
+func (p Profile) RPCBaseURL() string {
+	if p.APIEndpoint == "" {
+		return p.Endpoint
+	}
+	return p.APIEndpoint
 }
 
 func (p Profile) RequiresOrganization() bool {
@@ -108,7 +115,9 @@ func NormalizeProfile(p Profile) (Profile, error) {
 	case teamUI:
 		knownType, api = "yateam", teamAPI
 	default:
-		api = p.Endpoint + "/api"
+		if p.Installation == "cloud" || p.Installation == "yateam" {
+			api = p.Endpoint + "/api"
+		}
 	}
 	if p.Installation == "" {
 		if knownType == "" {

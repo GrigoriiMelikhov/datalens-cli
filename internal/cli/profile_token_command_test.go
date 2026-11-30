@@ -29,6 +29,32 @@ func TestProfileTokenCommandRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRelativeTokenCommandSavedFromCreationDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	helper := filepath.FromSlash("./tools/my helper")
+	command := `"` + helper + `" ./argument`
+	executable, err := filepath.Abs(helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"profiles", "create", "work", "--token-cmd=" + command}, {"setup"}} {
+		t.Run(args[0], func(t *testing.T) {
+			options, store := setupOptions(t, "2\n2\n"+command+"\nwork\nyes\n")
+			if result := execute(t.Context(), options, args...); result.code != 0 {
+				t.Fatalf("create: %#v", result)
+			}
+			t.Chdir(t.TempDir())
+			doc, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := doc.Profiles["work"].TokenCommand; !slices.Equal(got, []string{executable, "./argument"}) {
+				t.Fatalf("saved command = %#v", got)
+			}
+		})
+	}
+}
+
 func TestInvalidTokenCommandLeavesConfigUntouched(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "config")
 	options := testOptions(map[string]string{"DATALENS_CONFIG_DIR": dir})

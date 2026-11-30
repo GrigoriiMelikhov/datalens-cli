@@ -132,6 +132,23 @@ func TestOnPremisesSchemaRoutes(t *testing.T) {
 	}
 }
 
+func TestExplicitUIRootSchemaFallback(t *testing.T) {
+	const ui = "https://ui.example/site"
+	profile := config.Profile{Installation: "on-premises", Endpoint: ui, APIEndpoint: ui}
+	want := []string{ui + "/3/json/", ui + "/docs/swagger/3/json/", ui + "/api/docs/swagger/3/json/"}
+	var got []string
+	err := Update(t.Context(), t.TempDir(), profile, roundTrip(func(req *http.Request) (*http.Response, error) {
+		got = append(got, req.URL.String())
+		if req.URL.String() == want[2] {
+			return response(http.StatusOK, spec), nil
+		}
+		return response(http.StatusNotFound, ""), nil
+	}))
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("schema requests %q, %v; want %q", got, err, want)
+	}
+}
+
 func TestSchemaRouteFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, installation, endpoint string

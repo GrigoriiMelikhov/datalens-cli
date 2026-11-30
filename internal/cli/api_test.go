@@ -494,7 +494,7 @@ func TestTenantSettingsRequiresCloudProfile(t *testing.T) {
 		assertFailure(t, result, 2, "UNSUPPORTED_INSTALLATION")
 	}
 	options.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != "https://service.example/api/rpc/getTenantDetails" || req.Header.Get("x-dl-org-id") != "stack-org" {
+		if req.URL.String() != "https://service.example/rpc/getTenantDetails" || req.Header.Get("x-dl-org-id") != "stack-org" {
 			t.Errorf("unexpected Stackland request to %s with organization %q", req.URL, req.Header.Get("x-dl-org-id"))
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil

@@ -22,6 +22,9 @@ func ResolveToken(ctx context.Context, transport http.RoundTripper, explicit *st
 		return validateToken(*explicit)
 	}
 	if len(profile.TokenCommand) > 0 {
+		if profile.HasRelativeTokenCommand() {
+			return "", &output.Error{Code: "AUTH_TOKEN_COMMAND_FAILED", Message: "The saved token command has a relative executable path. Set tokenCommand[0] in this profile's config.json entry to the executable's absolute path.", ExitCode: 3}
+		}
 		return runTokenCommand(ctx, profile.TokenCommand, helperStderr)
 	}
 	if profile.ServiceAccount != nil {

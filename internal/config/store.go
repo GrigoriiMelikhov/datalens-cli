@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -174,6 +175,14 @@ func (s Store) CreateAndUse(ctx context.Context, name string, profile Profile) e
 	return s.create(ctx, name, profile, true)
 }
 
+func (p Profile) HasRelativeTokenCommand() bool {
+	if len(p.TokenCommand) == 0 {
+		return false
+	}
+	name := p.TokenCommand[0]
+	return filepath.Base(name) != name && !filepath.IsAbs(name)
+}
+
 func (s Store) create(ctx context.Context, name string, profile Profile, activate bool) error {
 	if !ValidProfileName(name) {
 		return failure("PROFILE_INVALID", "Profile names may contain only letters, digits, dots, underscores, and hyphens.")
@@ -181,6 +190,14 @@ func (s Store) create(ctx context.Context, name string, profile Profile, activat
 	p, err := NormalizeProfile(profile)
 	if err != nil {
 		return err
+	}
+	if p.HasRelativeTokenCommand() {
+		path, err := filepath.Abs(p.TokenCommand[0])
+		if err != nil {
+			return failure("PROFILE_INVALID", "Cannot resolve the token command executable path.")
+		}
+		p.TokenCommand = slices.Clone(p.TokenCommand)
+		p.TokenCommand[0] = path
 	}
 	return s.mutate(ctx, func(doc *Document) error {
 		if _, exists := doc.Profiles[name]; exists {

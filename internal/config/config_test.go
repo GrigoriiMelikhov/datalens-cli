@@ -151,13 +151,13 @@ func TestResolveEndpoints(t *testing.T) {
 		{Profile{Endpoint: "https://DATALENS.YANDEX-TEAM.RU:443/workbooks/"}, "yateam", teamUI + "/workbooks", teamAPI},
 		{Profile{Endpoint: "https://DATALENS.YANDEX-TEAM.RU:443/"}, "yateam", teamUI, teamAPI},
 		{Profile{Endpoint: cloudUI + "/workbooks", APIEndpoint: "https://override.example.com/v1/"}, "cloud", cloudUI + "/workbooks", "https://override.example.com/v1"},
-		{Profile{Installation: "stackland", Endpoint: "https://datalens.ru:8443/prefix"}, "stackland", "https://datalens.ru:8443/prefix", "https://datalens.ru:8443/prefix/api"},
-		{Profile{Installation: "on-premises", Endpoint: "https://corp.example.com:8443/prefix/"}, "on-premises", "https://corp.example.com:8443/prefix", "https://corp.example.com:8443/prefix/api"},
+		{Profile{Installation: "stackland", Endpoint: "https://datalens.ru:8443/prefix"}, "stackland", "https://datalens.ru:8443/prefix", "https://datalens.ru:8443/prefix"},
+		{Profile{Installation: "on-premises", Endpoint: "https://corp.example.com:8443/prefix/"}, "on-premises", "https://corp.example.com:8443/prefix", "https://corp.example.com:8443/prefix"},
 		{Profile{Installation: "stackland", Endpoint: "https://[FE80::A%25Eth0]:443/prefix/", APIEndpoint: "https://[FE80::B%25WiFi]:8443/"}, "stackland", "https://[fe80::a%25Eth0]/prefix", "https://[fe80::b%25WiFi]:8443"},
 		{Profile{Installation: "stackland", Endpoint: "https://corp.example.com", APIEndpoint: "https://api.corp.example.com"}, "stackland", "https://corp.example.com", "https://api.corp.example.com"},
 	} {
 		got, err := NormalizeProfile(tc.input)
-		if err != nil || got.Installation != tc.wantType || got.Endpoint != tc.wantUI || got.APIEndpoint != tc.wantAPI {
+		if err != nil || got.Installation != tc.wantType || got.Endpoint != tc.wantUI || got.RPCBaseURL() != tc.wantAPI {
 			t.Errorf("normalize %+v = %+v, %v", tc.input, got, err)
 		}
 	}
@@ -205,7 +205,7 @@ func TestLoadWithoutCurrentProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	name, profile, err := Resolve(doc, "", "")
-	if err != nil || name != "corp" || profile.APIEndpoint != "https://bi.example.com/api" || len(doc.Profiles) != 2 {
+	if err != nil || name != "corp" || profile.RPCBaseURL() != "https://bi.example.com" || len(doc.Profiles) != 2 {
 		t.Fatalf("loaded profiles = %+v, resolved = %q, %+v, %v", doc, name, profile, err)
 	}
 	content, err := os.ReadFile(path)
@@ -218,6 +218,29 @@ func TestLoadWithoutCurrentProfile(t *testing.T) {
 	doc, err = s.Load()
 	if err != nil || doc.CurrentProfile != "work" || len(doc.Profiles) != 2 {
 		t.Fatalf("saved profiles = %+v, %v", doc, err)
+	}
+}
+
+func TestSavedOnPremisesAPIEndpoint(t *testing.T) {
+	const ui = "https://bi.example.com/site"
+	for _, override := range []string{"", ui, ui + "/api", "https://api.example.com/custom"} {
+		s := testStore(t)
+		profile := Profile{Installation: "on-premises", Endpoint: ui, APIEndpoint: override}
+		if err := s.Create(t.Context(), "corp", profile); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := s.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := doc.Profiles["corp"]
+		want := override
+		if want == "" {
+			want = ui
+		}
+		if got.APIEndpoint != override || got.RPCBaseURL() != want {
+			t.Errorf("saved override %q: got %q, RPC base %q (want %q)", override, got.APIEndpoint, got.RPCBaseURL(), want)
+		}
 	}
 }
 

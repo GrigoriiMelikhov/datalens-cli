@@ -29,6 +29,16 @@ func TestProfileTokenCommand(t *testing.T) {
 	if got != explicit || err != nil {
 		t.Fatal("explicit token did not take precedence")
 	}
+	legacy := []string{filepath.FromSlash("./tools/helper"), "private-argument"}
+	got, err = resolve(t.Context(), &explicit, legacy)
+	if got != explicit || err != nil {
+		t.Fatal("explicit token did not override a saved relative token command")
+	}
+	_, err = resolve(t.Context(), nil, legacy)
+	requireCode(t, err, "AUTH_TOKEN_COMMAND_FAILED", 3)
+	if !strings.Contains(err.Error(), "absolute path") || strings.Contains(err.Error(), "private-argument") {
+		t.Fatalf("unexpected remediation for a saved relative token command: %v", err)
+	}
 	explicit = ""
 	_, err = resolve(t.Context(), &explicit, missing)
 	requireCode(t, err, "AUTH_TOKEN_INVALID", 3)

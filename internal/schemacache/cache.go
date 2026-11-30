@@ -33,12 +33,15 @@ func location(dir string, profile config.Profile) (sources []string, path string
 	suffix := "/" + buildinfo.APIVersion + "/json/"
 	sources = []string{base + suffix}
 	if profile.Installation == "on-premises" || profile.Installation == "stackland" {
-		mounted := base + "/docs/swagger"
-		if base == profile.Endpoint+"/api" {
+		mounted := profile.Endpoint + "/api/docs/swagger"
+		if base == "" || base == profile.Endpoint+"/api" {
 			base = mounted
 			sources[0] = mounted + suffix
 		} else {
-			sources = append(sources, mounted+suffix)
+			sources = append(sources, base+"/docs/swagger"+suffix)
+			if base == profile.Endpoint {
+				sources = append(sources, mounted+suffix)
+			}
 		}
 	}
 	name := fmt.Sprintf("schema-%s-v%s-%x.json", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
@@ -108,9 +111,12 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 		return client.Do(req)
 	}
 	resp, err := get(sources[0])
-	if err == nil && resp.StatusCode == http.StatusNotFound && len(sources) == 2 {
+	for _, next := range sources[1:] {
+		if err != nil || resp.StatusCode != http.StatusNotFound {
+			break
+		}
 		resp.Body.Close()
-		resp, err = get(sources[1])
+		resp, err = get(next)
 	}
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {

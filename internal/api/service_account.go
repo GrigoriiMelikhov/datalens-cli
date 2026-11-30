@@ -25,7 +25,7 @@ import (
 )
 
 func exchangeServiceAccountToken(ctx context.Context, transport http.RoundTripper, profile config.Profile) (string, error) {
-	base, err := url.Parse(profile.APIEndpoint)
+	base, err := url.Parse(profile.RPCBaseURL())
 	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil {
 		return "", &output.Error{Code: "PROFILE_INVALID", Message: "An HTTPS API endpoint is required to exchange a service account token.", ExitCode: 2}
 	}

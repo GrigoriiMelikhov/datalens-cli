@@ -51,16 +51,16 @@ func TestSetupCreatesActiveProfile(t *testing.T) {
 		},
 		{
 			name: "On-premises command", answers: "3\n2\nmissing-helper \"an argument\"\nhttps://example.org/dl\ncorp\nyes\n",
-			profile: "corp", installation: "on-premises", apiEndpoint: "https://example.org/dl/api",
+			profile: "corp", installation: "on-premises", apiEndpoint: "https://example.org/dl",
 			authentication: `missing-helper "an argument"`, command: []string{"missing-helper", "an argument"},
 		},
 		{
 			name: "Stackland with retries", answers: "9\n4\n9\n1\nhttp://example.org\nhttps://stack.example.org\nstack-org\nbad/name\nstack\nyes\n",
-			profile: "stack", installation: "stackland", apiEndpoint: "https://stack.example.org/api", org: "stack-org", authentication: "DATALENS_TOKEN or DATALENS_TOKEN_PATH",
+			profile: "stack", installation: "stackland", apiEndpoint: "https://stack.example.org", org: "stack-org", authentication: "DATALENS_TOKEN or DATALENS_TOKEN_PATH",
 		},
 		{
 			name: "Stackland organization from environment", answers: "4\n1\nhttps://stack.example.org/dl\n\n\nyes\n",
-			profile: "stackland", installation: "stackland", apiEndpoint: "https://stack.example.org/dl/api", authentication: "DATALENS_TOKEN or DATALENS_TOKEN_PATH",
+			profile: "stackland", installation: "stackland", apiEndpoint: "https://stack.example.org/dl", authentication: "DATALENS_TOKEN or DATALENS_TOKEN_PATH",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,7 +87,7 @@ func TestSetupCreatesActiveProfile(t *testing.T) {
 			}
 			profile := doc.Profiles[tc.profile]
 			if doc.ActiveName() != tc.profile || profile.Installation != tc.installation ||
-				profile.APIEndpoint != tc.apiEndpoint || profile.OrganizationID != tc.org || !slices.Equal(profile.TokenCommand, tc.command) {
+				profile.RPCBaseURL() != tc.apiEndpoint || profile.OrganizationID != tc.org || !slices.Equal(profile.TokenCommand, tc.command) {
 				t.Fatalf("unexpected profile after setup: %#v", doc)
 			}
 			preview, _, ok := strings.Cut(result.stderr, setupConfirmation)
