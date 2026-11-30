@@ -1,0 +1,219 @@
+# DataLens CLI
+
+Call DataLens RPC actions from the terminal, explore their arguments offline, and use JSON results in scripts. Switch between Yandex Cloud, Yandex Team, and on-premises installations (including Stackland) with named profiles.
+
+## Quick start
+
+Use the command for your platform after the first stable release. To try a published beta, [install a specific version](#install-a-specific-version). You can also [build from source](#build-from-source).
+
+**macOS and Linux**
+
+```sh
+curl -fsSL https://github.com/datalens-tech/datalens-cli/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+([Net.WebClient]::new()).DownloadString('https://github.com/datalens-tech/datalens-cli/releases/latest/download/install.ps1') | Invoke-Expression
+```
+
+### Set up a profile
+
+For any installation, start with the same command.
+
+```sh
+datalens setup
+```
+
+Choose your installation and how to authenticate, then confirm to save and activate the profile. If the CLI is outside your `PATH`, use the full command printed by the installer.
+
+Try `datalens rpc getWorkbook --help` to see which arguments your installation accepts.
+
+## Usage
+
+### Look up and call an action
+
+Your installation’s API specification lists the available RPC actions. For Yandex Cloud, see the [DataLens API reference](https://api.datalens.tech/).
+
+`rpc ACTION --help` shows the action description, arguments, and an example when available. `schema show ACTION` prints the full argument schema as JSON when the catalog includes one. Both read the schema for the selected profile and work offline after the first download.
+
+`setup` and `profiles create` download the OpenAPI document for the CLI’s pinned API version. The CLI fetches it from the profile’s API endpoint without a token. A download failure leaves the profile saved. If the command’s own timeout expires during the download, it exits with a timeout error and you can retry with the saved profile. Run the following to retry, refresh the schema, or initialize an existing profile after upgrading:
+
+```sh
+datalens schema update --profile=work
+```
+
+Profiles with the same installation type, schema URL, and API version share a local copy. The CLI checks the document’s `info.version` against the API version shown by `datalens version` before saving it. Before an RPC call, the CLI downloads the schema if it is missing or its last successful update was more than 24 hours ago. This includes calls with `--no-validate` and `tenant settings show`. Help and `schema show` continue to use the local copy offline.
+
+A fast refresh is silent. After 5 seconds the CLI prints a progress message to stderr. After 30 seconds it reports a download timeout and continues with the cached schema. A failed update preserves the previous copy. Without one, you can still call an RPC with `--no-validate`. On Cloud profiles, `datalens tenant settings show` works without a cached schema.
+
+```sh
+datalens rpc getWorkbook --help
+datalens schema show getWorkbook
+datalens rpc getWorkbook '{"workbookId":"your-workbook-id"}'
+```
+
+Pass the JSON object after the action name. In bash or zsh, wrap it in single quotes so spaces and double quotes reach the CLI intact. On Windows, `rpc ACTION --help` shows commands for both PowerShell and Git Bash. Copy the one for your shell. Omit the object to use `{}`. Existing scripts can still pass the object with `--args`.
+
+Read up to 16 MiB of JSON with `datalens rpc getWorkbook @request.json` (in PowerShell, quote `'@request.json'`). Use `-` to read the object from stdin:
+
+```sh
+printf '%s' '{"workbookId":"your-workbook-id"}' | datalens rpc getWorkbook -
+```
+
+Before sending a request, the CLI checks the arguments against the selected profile’s schema. On error it shows what to fix and, when available, a minimal example with values you can replace. If the CLI cannot read one action’s schema, it skips that action and keeps the rest of the catalog. You can still call any action missing from a loaded catalog. If your server accepts a field the local schema rejects, pass `--no-validate` for that RPC call. The input must still be a UTF-8 JSON object.
+
+### Profiles and authentication
+
+A profile stores the installation type and endpoints. Create your first profile with `datalens setup` or `datalens profiles create`. The first profile becomes active automatically. Use `--endpoint` for the HTTPS UI address and `--api-endpoint` to override the derived API address.
+
+| Installation type | Default UI | Default API | Credentials |
+| --- | --- | --- | --- |
+| `cloud` | `https://datalens.ru` | `https://api.datalens.tech` | IAM token and organization ID |
+| `yateam` | `https://datalens.yandex-team.ru` | `https://api.datalens.yandex.net` | OAuth token |
+| `on-premises` | Supply `--endpoint` | UI address + `/api` | Bearer token or service account key |
+| `stackland` | Supply `--endpoint` | UI address + `/api` | Bearer token and organization ID |
+
+For scripts, create the profile with flags. Use `profiles activate` to switch between saved profiles. For a custom UI address, supply the installation type. The API address defaults to the UI address plus `/api`.
+
+```sh
+datalens profiles create work --installation-type=cloud --organization=your-organization-id --token-cmd='yc iam create-token'
+datalens profiles activate work
+```
+
+Profile selection order is `--profile`, `DATALENS_PROFILE`, then the active profile. If the configuration omits the active profile, the CLI uses the alphabetically first saved profile. If `DATALENS_PROFILE` names a missing profile, `datalens profiles list` shows the saved profiles with a warning and leaves the selection empty. Cloud and Stackland use the organization saved with `--organization`, or `DATALENS_ORG_ID` if none was saved.
+
+The CLI uses the first configured token source. A profile with a token command or service account uses it even when a token is set in the environment.
+
+1. `--auth-token` for the current call.
+2. The selected profile’s token command or service account key.
+3. `DATALENS_OAUTH_TOKEN` for Yandex Team profiles only.
+4. `DATALENS_TOKEN`.
+5. The file named by `DATALENS_TOKEN_PATH`.
+
+A token command runs once per API call, directly without a shell. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
+
+Use `profiles list` to find a profile with invalid settings. You can delete that profile or continue using another one. To change a profile’s settings, delete it and create it again. Use `datalens profiles delete work --confirm=yes` in scripts. You can delete any profile, including one named `default`. When you delete the active profile, the first remaining profile in alphabetical order becomes active.
+
+### Scripting
+
+RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. The automatic schema refresh has a separate 30-second allowance. An explicit `--timeout` limits the entire command, including the refresh. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`.
+
+On an HTTP failure, the structured error includes `httpStatus` and, when available, the API’s code, message, and request ID. For example:
+
+```json
+{"error":{"code":"API_ERROR","message":"The DataLens API returned HTTP 404.","httpStatus":404,"apiCode":"NOT_FOUND","apiMessage":"Workbook not found","requestId":"req-123"}}
+```
+
+Exit codes are `0` for success, `1` for runtime failures, `2` for usage or configuration errors, `3` for authentication failures, and `130` or `143` for SIGINT or SIGTERM.
+
+### Versioning and compatibility
+
+During `0.x`, commands and behavior can change in any release, including patches and betas. Check the release notes for breaking changes and migration examples. Starting with `1.0.0`, we follow Semantic Versioning: patches fix bugs, minor releases add compatible features, and breaking changes require a major release. For example, accepting positional JSON alongside `--args` is compatible. From 1.0 onward, we announce a flag's deprecation in at least one stable release before removing it in a new major version.
+
+The CLI contract covers documented commands, arguments, flags, environment variables, profile and credential selection, exit codes, output streams, and the names, types, and meanings of documented CLI JSON fields and error codes. Scripts should accept additional fields. Help text, error wording, and formatting may change. A successful `datalens rpc` writes the server's JSON value to stdout without a wrapper and preserves numeric precision. DataLens defines the response fields.
+
+Saved profiles carry over across releases, including major upgrades. The CLI migrates settings where possible, preserving the active profile, its endpoints, and its credential source. If a profile needs manual changes, the CLI explains how to recover it.
+
+### Install locations and updates
+
+| Platform | Executable | Directory containing `config.json` |
+| --- | --- | --- |
+| macOS and Linux | `~/.local/bin/datalens` | `~/.config/datalens` |
+| Windows | `%LOCALAPPDATA%\Programs\DataLens\bin\datalens.exe` | `%APPDATA%\datalens` |
+
+On macOS and Linux, setting `XDG_CONFIG_HOME` to an absolute path puts profiles in `$XDG_CONFIG_HOME/datalens`. On all platforms, `DATALENS_CONFIG_DIR` takes precedence and points directly to the directory containing `config.json`. Set `DATALENS_INSTALL_DIR` to change where the installer puts the executable.
+
+Rerun the installer to upgrade to the latest stable release. To install a private release from a checkout, sign in with `gh` and run `sh install.sh` or `.\install.ps1` in PowerShell.
+
+Interactive release builds check for updates at most once a day and print a download link to stderr when an update is available. Stable builds check for stable versions. Beta builds also check for betas. Set `DATALENS_NO_UPDATE_CHECK=1` to disable update checks and notices.
+
+#### Install a specific version
+
+Download the installer from the release you want to test and set `DATALENS_CLI_INSTALL_VERSION` to its tag. For example, once `v0.1.0-beta.1` is published:
+
+```sh
+curl -fsSL https://github.com/datalens-tech/datalens-cli/releases/download/v0.1.0-beta.1/install.sh | DATALENS_CLI_INSTALL_VERSION=v0.1.0-beta.1 sh
+```
+
+```powershell
+$env:DATALENS_CLI_INSTALL_VERSION = 'v0.1.0-beta.1'
+([Net.WebClient]::new()).DownloadString("https://github.com/datalens-tech/datalens-cli/releases/download/$env:DATALENS_CLI_INSTALL_VERSION/install.ps1") | Invoke-Expression
+Remove-Item Env:DATALENS_CLI_INSTALL_VERSION
+```
+
+For a private release, sign in with `gh` and use the same variable with the installer from your checkout.
+
+### On-premises
+
+On-premises and Stackland serve the schema at `<UI endpoint>/api/docs/swagger/3/json/` when the public API is enabled. With a separate `--api-endpoint`, the CLI requests `<API endpoint>/3/json/`. If that route returns HTTP 404, it tries `<API endpoint>/docs/swagger/3/json/` on the same host.
+
+If you have an access token, set `DATALENS_TOKEN` and create a profile with your installation's UI address.
+
+```sh
+datalens profiles create corp --installation-type=on-premises --endpoint=https://datalens.example.com
+datalens rpc getWorkbook '{"workbookId":"your-workbook-id"}' --profile=corp
+```
+
+For an on-premises service account, provide its ID, key ID, and RSA private key file:
+
+```sh
+datalens profiles create automation --installation-type=on-premises \
+  --endpoint=https://datalens.example.com --service-account-id=my-service-account \
+  --key-id=my-key-id --private-key-file=/path/to/private-key.pem
+```
+
+The profile stores the IDs and the file path. When you call an action, the CLI reads the PEM file locally, signs a five-minute JWT, and exchanges it for a bearer token at `<API endpoint>/rpc/exchangeServiceAccountToken`. Use `--api-endpoint` if your API is served at a different address.
+
+Stackland also requires an organization ID. The CLI sends it in `x-dl-org-id` with each request to your deployment.
+
+```sh
+datalens profiles create stack --installation-type=stackland --endpoint=https://stack.example.com --organization=your-organization-id
+```
+
+### Yandex Team
+
+Export your Yandex Team OAuth token as `DATALENS_OAUTH_TOKEN`. The `yateam` profile type supplies the UI and API addresses automatically. For instructions on obtaining a token, see the [Yandex Team API authentication guide](https://nda.ya.ru/t/TAvihNYX7xMoQm).
+
+```sh
+datalens profiles create team --installation-type=yateam
+datalens rpc getWorkbook '{"workbookId":"your-workbook-id"}' --profile=team
+```
+
+## Development
+
+### Build from source
+
+On macOS or Linux, run these commands from the repository root with Make and the Go version specified in [go.mod](go.mod).
+
+```sh
+make build
+export PATH="$PWD/bin/$(go env GOOS)-$(go env GOARCH):$PATH"
+datalens version
+```
+
+Run `make check` for formatting and vet, `make test` for Go tests with the race detector, and `python3 -B scripts/test_install.py` for shell installer tests. CI runs the Go tests on Windows and uses PowerShell to install stable and beta packages and check their embedded versions.
+
+### Architecture
+
+- [cmd/datalens](cmd/datalens) is the process entry point. [internal/cli](internal/cli) defines the Cobra commands and passes the selected profile and command timeout to the API client.
+- [internal/config](internal/config) stores profiles and resolves endpoints. [internal/api](internal/api) obtains the token and sends the RPC request. Each request carries the API version pinned in [internal/buildinfo](internal/buildinfo) in the `x-dl-api-version` header. `datalens version` displays it.
+- [internal/schemacache](internal/schemacache) downloads and stores each installation’s RPC catalog. [internal/rpchelp](internal/rpchelp) uses the selected catalog for action help, schema lookup, argument validation, and minimal examples.
+
+### Release builds
+
+`make build-all` builds macOS (arm64, amd64), Linux (amd64, 386), and Windows (amd64, 386). To build one target, run e.g. `make build TARGET=darwin/amd64`. Binaries go to `bin/<os>-<arch>/`.
+
+The release maintainer chooses the CLI version and pushes its tag. Moving to a new DataLens API major always requires a new CLI major, including during `0.x`. The two version numbers are independent. For example, if CLI `1.4.2` uses API v3, the first release targeting API v4 is CLI `2.0.0` or a beta of that version.
+
+Pushing a tag such as `v0.1.0` or `v0.1.0-beta.1` builds the CLI with that version and prepares a draft GitHub Release. Beta tags mark the draft as a prerelease. Review the attached archives, installers, and `SHA256SUMS` before publishing the draft.
+
+To package and verify the same files locally, run the following with Python 3 installed. The files go to `dist/0.1.0/`.
+
+```sh
+make dist VERSION=0.1.0
+make verify-dist VERSION=0.1.0
+```
+
+[Contributing](CONTRIBUTING.md) · [Apache 2.0 license](LICENSE)
