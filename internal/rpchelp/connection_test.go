@@ -54,15 +54,40 @@ func TestDateArguments(t *testing.T) {
 			t.Errorf("accepted invalid timestamp %s", invalid)
 		}
 	}
-	schema, err := compileSchema(json.RawMessage(`{"type":"string","format":"date"}`))
+	schema, err := compileSchema(json.RawMessage(`{"properties":{"date":{"type":"string","format":"date"}},"required":["date"]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var date string
-	if err := json.Unmarshal(minimalExample(schema), &date); err != nil {
+	var example struct{ Date string }
+	if err := json.Unmarshal(minimalExample(schema), &example); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := time.Parse(time.DateOnly, date); err != nil || schema.Validate("invalid") == nil {
-		t.Errorf("date format validation failed, generated %q", date)
+	if _, err := time.Parse(time.DateOnly, example.Date); err != nil || schema.Validate(map[string]any{"date": "invalid"}) == nil {
+		t.Errorf("date format validation failed, generated %q", example.Date)
+	}
+}
+
+func TestDocumentedAuditTimestamps(t *testing.T) {
+	const action = "getAuditEntriesUpdates"
+	const example = `{"from":"2025-01-01T12:34+03:00","to":"2025-01-01T12:35Z","id":"243bafde-799e-40e8-9400-0b10f30375ce"}`
+	op := operation{Schema: json.RawMessage(`{
+		"type":"object","required":["from","to","id"],
+		"properties":{"from":{"format":"date-time"},"to":{"format":"date-time"},"id":{"type":"string","format":"uuid"}}
+	}`), Example: json.RawMessage(example)}
+	c := Catalog{Actions: map[string]operation{action: op, "other": op}}
+	if err := c.ValidateArgs(action, "work", op.Example); err != nil {
+		t.Fatal(err)
+	}
+	want := ExampleCommands(action, example, " --profile=work")
+	var help strings.Builder
+	if err := c.Write(&help, action, "cloud", "work"); err != nil || !strings.Contains(help.String(), want) {
+		t.Errorf("audit help omitted original minute-precision example: %s, %v", &help, err)
+	}
+	if err := c.ValidateArgs(action, "work", json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("validation omitted original minute-precision example: %v", err)
+	}
+	help.Reset()
+	if err := c.Write(&help, "other", "cloud", "work"); err != nil || strings.Contains(help.String(), example) {
+		t.Errorf("unexpected example for a non-audit action: %s, %v", &help, err)
 	}
 }

@@ -31,16 +31,7 @@ func (c *Catalog) ValidateArgs(action, explicitProfile string, args json.RawMess
 	if !numbersRepresentable(value) {
 		return &output.Error{Code: "INVALID_USAGE", Message: "A number in the JSON object exceeds the range supported by schema validation.", ExitCode: 2}
 	}
-	if action == "getAuditEntriesUpdates" {
-		fields, _ := value.(map[string]any)
-		for _, key := range []string{"from", "to"} {
-			timestamp, ok := fields[key].(string)
-			// The audit API also accepts minute precision; validate it as zero seconds.
-			if ok && len(timestamp) > 16 && timestamp[10] == 'T' && strings.ContainsRune("Z+-", rune(timestamp[16])) {
-				fields[key] = timestamp[:16] + ":00" + timestamp[16:]
-			}
-		}
-	}
+	normalizeAuditTimestamps(action, value)
 	if err := schema.Validate(value); err != nil {
 		var problem *jsonschema.ValidationError
 		if !errors.As(err, &problem) {
@@ -48,10 +39,17 @@ func (c *Catalog) ValidateArgs(action, explicitProfile string, args json.RawMess
 		}
 		profileFlag := profileOption(explicitProfile)
 		message := fmt.Sprintf("Invalid arguments for %s: %s.", action, validationProblem(problem))
-		if example := minimalExample(schema); len(example) != 0 {
-			message += "\nMinimal example (from the schema):\n  " + ExampleCommands(action, string(example), profileFlag)
+		documented := documentedExample(action, op.Example, schema)
+		example := generateExample(schema, documented)
+		label := "Minimal example (from the schema)"
+		if len(example) == 0 {
+			example = documented
+			label = "Example (from the API reference)"
+		}
+		if len(example) != 0 {
+			message += "\n" + label + ":\n  " + ExampleCommands(action, string(example), profileFlag)
 		} else {
-			fields := summarize(schema, map[*jsonschema.Schema]bool{})
+			fields, _ := summarize(schema, map[*jsonschema.Schema]bool{})
 			if len(fields.required) > 0 {
 				message += "\nRequired: " + strings.Join(slices.Sorted(maps.Keys(fields.required)), ", ")
 			}
@@ -63,6 +61,20 @@ func (c *Catalog) ValidateArgs(action, explicitProfile string, args json.RawMess
 		return &output.Error{Code: "INVALID_USAGE", Message: message, ExitCode: 2}
 	}
 	return nil
+}
+
+func normalizeAuditTimestamps(action string, value any) {
+	if action != "getAuditEntriesUpdates" {
+		return
+	}
+	fields, _ := value.(map[string]any)
+	for _, key := range []string{"from", "to"} {
+		timestamp, ok := fields[key].(string)
+		// The audit API also accepts minute precision; validate it as zero seconds.
+		if ok && len(timestamp) > 16 && timestamp[10] == 'T' && strings.ContainsRune("Z+-", rune(timestamp[16])) {
+			fields[key] = timestamp[:16] + ":00" + timestamp[16:]
+		}
+	}
 }
 
 func invalidValidationSchema(action, profile string) *output.Error {

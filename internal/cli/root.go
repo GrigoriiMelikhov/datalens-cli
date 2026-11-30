@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -180,7 +181,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		}
 		return 0
 	}
-	if cause := context.Cause(commandContext); cause != nil {
+	if cause := cmp.Or(context.Cause(ctx), context.Cause(commandContext)); cause != nil {
 		err = cause
 		var stop context.CancelFunc
 		// Allow the final error to reach stderr even after the command timed out.
@@ -190,7 +191,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	a.writer.Err = stderr
 	failure := classifyFailure(err)
 	if a.writer.Failure(failure) != nil {
-		if cause := context.Cause(commandContext); cause != nil {
+		if cause := cmp.Or(context.Cause(ctx), context.Cause(commandContext)); cause != nil {
 			return classifyFailure(cause).ExitCode
 		}
 		return 1

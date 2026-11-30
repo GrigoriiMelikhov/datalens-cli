@@ -80,7 +80,11 @@ func (a *app) createProfileCommand() *cobra.Command {
 
 func (a *app) profileCreated(ctx context.Context, p profileContext, message string) error {
 	result := map[string]string{"name": p.name}
-	if err := schemacache.Update(ctx, p.dir, p.Profile, a.options.Transport); err != nil {
+	err := schemacache.Update(ctx, p.dir, p.Profile, a.options.Transport)
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if err != nil {
 		warning := fmt.Sprintf("Could not download the RPC schema. %v Run 'datalens schema update --profile=%s' to retry.", err, p.name)
 		result["schemaWarning"] = warning
 		message += warning + "\n"
@@ -145,7 +149,7 @@ func (a *app) listProfilesCommand() *cobra.Command {
 			if _, exists := document.Profiles[envName]; a.profile == "" && envName != "" && !exists {
 				warning = "DATALENS_PROFILE does not name a saved profile. Unset it or select an existing profile."
 				text.WriteString(warning + "\n")
-			} else if len(document.Profiles) > 0 {
+			} else if a.profile != "" || len(document.Profiles) > 0 {
 				selected, err = document.SelectedName(a.profile, envName)
 				if err != nil {
 					return err

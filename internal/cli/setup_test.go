@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 	"github.com/datalens-tech/datalens-cli/internal/config"
@@ -265,5 +266,27 @@ func TestSetupStopsBeforeFinalAnswer(t *testing.T) {
 		if _, err := os.Stat(store.Dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("incomplete setup created configuration: %v", err)
 		}
+	}
+}
+
+func TestProfileCreationTimeoutDuringSchemaDownload(t *testing.T) {
+	for _, args := range [][]string{{"setup"}, {"profiles", "create", "work"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			options, store := setupOptions(t, "1\n2\n\nwork\nyes\n")
+			options.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})
+			synctest.Test(t, func(t *testing.T) {
+				result := execute(t.Context(), options, append(args, "--timeout=1s")...)
+				if result.code != 1 || result.stdout != "" || !strings.Contains(result.stderr, "Error: command timed out") {
+					t.Errorf("schema download timeout: %#v", result)
+				}
+			})
+			doc, err := store.Load()
+			if err != nil || doc.CurrentProfile != "work" {
+				t.Fatalf("profile after timeout: %+v, %v", doc, err)
+			}
+		})
 	}
 }

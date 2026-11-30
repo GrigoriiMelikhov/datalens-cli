@@ -117,6 +117,19 @@ func TestProfileConfigDirectory(t *testing.T) {
 	}
 }
 
+func TestListEmptyProfiles(t *testing.T) {
+	env := map[string]string{"DATALENS_CONFIG_DIR": filepath.Join(t.TempDir(), "config")}
+	options := testOptions(env)
+	if r := execute(t.Context(), options, "profiles", "list"); r.code != 0 || r.stdout != config.NoProfilesMessage+"\n" {
+		t.Fatalf("empty list: %#v", r)
+	}
+	env["DATALENS_PROFILE"] = "gone"
+	if r := execute(t.Context(), options, "profiles", "list"); r.code != 0 || !strings.Contains(r.stdout, "DATALENS_PROFILE") || !strings.Contains(r.stdout, config.NoProfilesMessage) {
+		t.Fatalf("empty list with stale environment: %#v", r)
+	}
+	assertFailure(t, execute(t.Context(), options, "profiles", "list", "--profile=work", "--format=json"), 2, "NO_PROFILES")
+}
+
 func TestProfileLifecycleAndSelection(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "config")
 	env := map[string]string{"DATALENS_CONFIG_DIR": dir}

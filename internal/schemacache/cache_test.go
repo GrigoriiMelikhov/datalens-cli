@@ -197,6 +197,7 @@ func TestFailedUpdatePreservesCache(t *testing.T) {
 	}{
 		{"http error", 403, "server-private-value"},
 		{"invalid JSON", 200, "server-private-value"},
+		{"only templated route", 200, strings.Replace(spec, "/rpc/testAction", "/rpc/{action}", 1)},
 		{"all actions unsupported", 200, strings.Replace(spec, `"responses":{}`, `"requestBody":{"$ref":"#/components/requestBodies/Missing"}`, 1)},
 		{"wrong API version", 200, strings.Replace(spec, `"version":"3"`, `"version":"4"`, 1)},
 		{"oversized", 200, strings.Repeat(" ", maxSchemaSize+1)},

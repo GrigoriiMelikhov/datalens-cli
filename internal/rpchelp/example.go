@@ -1,6 +1,7 @@
 package rpchelp
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"math/big"
@@ -11,8 +12,36 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+func documentedExample(action string, example json.RawMessage, schema *jsonschema.Schema) json.RawMessage {
+	if len(example) == 0 {
+		return nil
+	}
+	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(example))
+	fields, ok := value.(map[string]any)
+	if err != nil || !ok {
+		return nil
+	}
+	normalizeAuditTimestamps(action, fields)
+	if schema != nil && !acceptsExample(schema, fields) {
+		return nil
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, example); err != nil {
+		return nil
+	}
+	return compact.Bytes()
+}
+
+func acceptsExample(schema *jsonschema.Schema, value any) bool {
+	return numbersRepresentable(value) && schema.Validate(value) == nil
+}
+
 func minimalExample(schema *jsonschema.Schema) json.RawMessage {
-	value, ok := exampleValue(schema, "", 0)
+	return generateExample(schema, nil)
+}
+
+func generateExample(schema *jsonschema.Schema, documented json.RawMessage) json.RawMessage {
+	value, ok := exampleValue(schema, "", 0, exampleScope{objectOnly: true, preferDocumented: len(documented) != 0})
 	if !ok {
 		return nil
 	}
@@ -20,20 +49,55 @@ func minimalExample(schema *jsonschema.Schema) json.RawMessage {
 	return data
 }
 
-func exampleValue(s *jsonschema.Schema, name string, depth int) (any, bool) {
+type exampleScope struct {
+	properties       map[string]*jsonschema.Schema
+	required         []string
+	objectOnly       bool
+	preferDocumented bool
+}
+
+func exampleValue(s *jsonschema.Schema, name string, depth int, scope exampleScope) (any, bool) {
 	if depth > 32 || s == nil {
 		return nil, false
 	}
+	if len(scope.properties) == 0 {
+		scope.properties = s.Properties
+	} else if len(s.Properties) > 0 {
+		scope.properties = maps.Clone(scope.properties)
+		maps.Copy(scope.properties, s.Properties)
+	}
+	required := append(slices.Clip(s.Required), scope.required...)
+	object := make(map[string]any)
 	if s.Ref != nil {
-		value, ok := exampleValue(s.Ref, name, depth+1)
-		return value, ok && s.Validate(value) == nil
+		scope.required = required
+		value, ok := exampleValue(s.Ref, name, depth+1, scope)
+		if ok && s.Validate(value) == nil {
+			return value, true
+		}
+		if len(s.OneOf) == 0 && len(s.AnyOf) == 0 {
+			return nil, false
+		}
+		if fields, isObject := value.(map[string]any); ok && isObject {
+			maps.Copy(object, fields)
+		}
+		required = append(slices.Clip(required), s.Ref.Required...)
+		if len(s.Ref.Properties) > 0 {
+			properties := maps.Clone(s.Ref.Properties)
+			maps.Copy(properties, scope.properties)
+			scope.properties = properties
+		}
+	}
+	scope.required = nil
+	usable := func(value any) bool {
+		_, object := value.(map[string]any)
+		return (!scope.objectOnly || object) && acceptsExample(s, value)
 	}
 	if s.Const != nil {
-		return *s.Const, s.Validate(*s.Const) == nil
+		return *s.Const, usable(*s.Const)
 	}
 	if s.Enum != nil {
 		for _, value := range s.Enum.Values {
-			if s.Validate(value) == nil {
+			if usable(value) {
 				return value, true
 			}
 		}
@@ -42,22 +106,14 @@ func exampleValue(s *jsonschema.Schema, name string, depth int) (any, bool) {
 	if s.Default != nil {
 		switch value := (*s.Default).(type) {
 		case bool, string, json.Number:
-			if s.Validate(value) == nil {
+			if usable(value) {
 				return value, true
 			}
 		}
 	}
 
-	object := make(map[string]any, len(s.Required))
-	for _, key := range s.Required {
-		value, ok := exampleValue(s.Properties[key], key, depth+1)
-		if !ok {
-			return nil, false
-		}
-		object[key] = value
-	}
 	for _, part := range s.AllOf {
-		value, ok := exampleValue(part, name, depth+1)
+		value, ok := exampleValue(part, name, depth+1, scope)
 		fields, obj := value.(map[string]any)
 		if !ok || !obj {
 			return nil, false
@@ -69,10 +125,11 @@ func exampleValue(s *jsonschema.Schema, name string, depth int) (any, bool) {
 		variants = s.OneOf
 	}
 	if len(variants) > 0 {
+		scope.required = required
 		var best any
 		bestFields, bestSize := 0, 0
 		for _, variant := range variants {
-			value, ok := exampleValue(variant, name, depth+1)
+			value, ok := exampleValue(variant, name, depth+1, scope)
 			if !ok {
 				continue
 			}
@@ -90,21 +147,44 @@ func exampleValue(s *jsonschema.Schema, name string, depth int) (any, bool) {
 		return best, bestSize != 0
 	}
 
+	for _, key := range required {
+		if _, exists := object[key]; exists {
+			continue
+		}
+		property := scope.properties[key]
+		if property == nil {
+			property, _ = s.AdditionalProperties.(*jsonschema.Schema)
+		}
+		if property == nil {
+			object[key] = placeholder(key)
+			continue
+		}
+		value, ok := exampleValue(property, key, depth+1, exampleScope{preferDocumented: scope.preferDocumented})
+		if !ok {
+			return nil, false
+		}
+		object[key] = value
+	}
+
 	if s.Types == nil || slices.Contains(s.Types.ToStrings(), "object") {
 		if s.Validate(object) == nil {
 			return object, true
 		}
 	}
-	if s.Types == nil {
+	if scope.objectOnly || s.Types == nil {
 		return nil, false
 	}
 	for _, typ := range s.Types.ToStrings() {
 		var candidates []any
 		switch typ {
 		case "string":
-			label := "your-" + strings.ReplaceAll(splitCamelCase(name), "_", "-")
+			label := placeholder(name)
 			if s.Format != nil {
 				switch s.Format.Name {
+				case "uuid":
+					if !scope.preferDocumented {
+						label = "00000000-0000-4000-8000-000000000000"
+					}
 				case "date":
 					label = "2025-01-01"
 				case "date-time":
@@ -133,7 +213,7 @@ func exampleValue(s *jsonschema.Schema, name string, depth int) (any, bool) {
 					if i < len(s.PrefixItems) {
 						itemSchema = s.PrefixItems[i]
 					}
-					item, ok := exampleValue(itemSchema, strings.TrimSuffix(name, "s"), depth+1)
+					item, ok := exampleValue(itemSchema, strings.TrimSuffix(name, "s"), depth+1, exampleScope{preferDocumented: scope.preferDocumented})
 					if !ok {
 						break
 					}
@@ -177,10 +257,11 @@ func exampleFieldCount(value any) int {
 	return total
 }
 
-func splitCamelCase(s string) string {
+func placeholder(s string) string {
 	var b strings.Builder
-	for _, r := range s {
-		if unicode.IsUpper(r) && b.Len() > 0 {
+	b.WriteString("your-")
+	for i, r := range strings.ReplaceAll(s, "_", "-") {
+		if unicode.IsUpper(r) && i > 0 {
 			b.WriteByte('-')
 		}
 		b.WriteRune(unicode.ToLower(r))

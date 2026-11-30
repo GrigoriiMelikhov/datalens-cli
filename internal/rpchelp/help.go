@@ -1,7 +1,6 @@
 package rpchelp
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -77,10 +76,10 @@ func (c *Catalog) format(action, edition, profileFlag string, op operation) (str
 		if err != nil {
 			return "", err
 		}
-		fields = summarize(schema, map[*jsonschema.Schema]bool{})
+		fields, _ = summarize(schema, map[*jsonschema.Schema]bool{})
 	}
 	args := "[JSON]"
-	if len(fields.required) > 0 {
+	if schema != nil && schema.Validate(map[string]any{}) != nil {
 		args = "JSON"
 	}
 	fmt.Fprintf(&text, "Usage:\n  datalens rpc %s %s%s\n\n%s API reference\n", action, args, profileFlag, edition)
@@ -100,18 +99,14 @@ func (c *Catalog) format(action, edition, profileFlag string, op operation) (str
 			fmt.Fprintf(&text, "Optional: %s\n", strings.Join(slices.Sorted(maps.Keys(fields.properties)), ", "))
 		}
 	}
-	example := op.Example
+	example := documentedExample(action, op.Example, schema)
 	if len(example) == 0 && schema != nil {
 		example = minimalExample(schema)
 	} else if len(example) == 0 && action == "getTenantDetails" {
 		example = json.RawMessage(`{}`)
 	}
 	if len(example) != 0 {
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, example); err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&text, "\nExample:\n  %s\n", ExampleCommands(action, compact.String(), profileFlag))
+		fmt.Fprintf(&text, "\nExample:\n  %s\n", ExampleCommands(action, string(example), profileFlag))
 	}
 	if len(op.Schema) != 0 {
 		fmt.Fprintf(&text, "\nFull argument schema (JSON):\n  datalens schema show %s%s\n", action, profileFlag)
@@ -143,10 +138,28 @@ type arguments struct {
 	variants             bool
 }
 
-func summarize(schema *jsonschema.Schema, visiting map[*jsonschema.Schema]bool) arguments {
+func permitsObjectType(schema *jsonschema.Schema) bool {
+	if schema.Bool != nil {
+		return *schema.Bool
+	}
+	if schema.Types != nil && !slices.Contains(schema.Types.ToStrings(), "object") {
+		return false
+	}
+	isObject := func(value any) bool {
+		_, ok := value.(map[string]any)
+		return ok
+	}
+	return (schema.Const == nil || isObject(*schema.Const)) &&
+		(schema.Enum == nil || slices.ContainsFunc(schema.Enum.Values, isObject))
+}
+
+func summarize(schema *jsonschema.Schema, visiting map[*jsonschema.Schema]bool) (arguments, bool) {
+	if !permitsObjectType(schema) {
+		return arguments{}, false
+	}
 	fields := arguments{required: map[string]bool{}, properties: map[string]bool{}}
 	if visiting[schema] {
-		return fields
+		return fields, true
 	}
 	visiting[schema] = true
 	defer delete(visiting, schema)
@@ -161,7 +174,10 @@ func summarize(schema *jsonschema.Schema, visiting map[*jsonschema.Schema]bool) 
 		parts = append(slices.Clip(parts), schema.Ref)
 	}
 	for _, part := range parts {
-		child := summarize(part, visiting)
+		child, ok := summarize(part, visiting)
+		if !ok {
+			return arguments{}, false
+		}
 		maps.Copy(fields.required, child.required)
 		maps.Copy(fields.properties, child.properties)
 		fields.variants = fields.variants || child.variants
@@ -169,17 +185,24 @@ func summarize(schema *jsonschema.Schema, visiting map[*jsonschema.Schema]bool) 
 	for _, variants := range [][]*jsonschema.Schema{schema.OneOf, schema.AnyOf} {
 		var common map[string]bool
 		for _, variant := range variants {
-			fields.variants = true
-			child := summarize(variant, visiting)
+			child, ok := summarize(variant, visiting)
+			if !ok {
+				continue
+			}
+			maps.Copy(fields.properties, child.properties)
+			fields.variants = fields.variants || child.variants || common != nil
 			if common == nil {
 				common = child.required
 			} else {
 				maps.DeleteFunc(common, func(key string, _ bool) bool { return !child.required[key] })
 			}
 		}
+		if len(variants) > 0 && common == nil {
+			return arguments{}, false
+		}
 		maps.Copy(fields.required, common)
 	}
-	return fields
+	return fields, true
 }
 
 func (c *Catalog) argumentSchema(op operation) (json.RawMessage, error) {

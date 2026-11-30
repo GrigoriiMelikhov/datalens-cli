@@ -38,7 +38,7 @@ Your installation’s API specification lists the available RPC actions. For Yan
 
 `rpc ACTION --help` shows the action description, arguments, and an example when available. `schema show ACTION` prints the full argument schema as JSON when the catalog includes one. Both read the schema for the selected profile and work offline after the first download.
 
-`setup` and `profiles create` download the OpenAPI document for the CLI’s pinned API version. The CLI fetches it from the profile’s API endpoint without a token. If the download fails, the profile is still saved. Run the following to retry, refresh the schema, or initialize an existing profile after upgrading:
+`setup` and `profiles create` download the OpenAPI document for the CLI’s pinned API version. The CLI fetches it from the profile’s API endpoint without a token. A download failure leaves the profile saved. If the command’s own timeout expires during the download, it exits with a timeout error and you can retry with the saved profile. Run the following to retry, refresh the schema, or initialize an existing profile after upgrading:
 
 ```sh
 datalens schema update --profile=work

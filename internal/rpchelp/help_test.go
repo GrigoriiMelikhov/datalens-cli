@@ -42,17 +42,17 @@ func TestEditionSpecificDescriptions(t *testing.T) {
 }
 
 func TestExamplePreservesJSONInShell(t *testing.T) {
-	op := operation{Example: json.RawMessage(`{"id": 9007199254740993, "name": "O'Brien"}`)}
+	op := operation{Example: json.RawMessage(`{"id": 9007199254740993, "name": "O'Brien", "limit": 1e9999999999999999999}`)}
 	text, err := (&Catalog{}).format("test", "Cloud", "", op)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `datalens rpc test '{"id":9007199254740993,"name":"O'\''Brien"}'`
+	want := `datalens rpc test '{"id":9007199254740993,"name":"O'\''Brien","limit":1e9999999999999999999}'`
 	if !strings.Contains(text, want) {
 		t.Fatalf("missing POSIX example: %s", text)
 	}
 	if runtime.GOOS == "windows" {
-		want = `datalens rpc test --% "{\"id\":9007199254740993,\"name\":\"O'Brien\"}"`
+		want = `datalens rpc test --% "{\"id\":9007199254740993,\"name\":\"O'Brien\",\"limit\":1e9999999999999999999}"`
 	}
 	if !strings.Contains(text, want) {
 		t.Fatalf("example: %s", text)
@@ -138,5 +138,20 @@ func TestCachedCatalogPreservesMissingSchemaAndExample(t *testing.T) {
 	}
 	if op := restored.Actions["getTenantDetails"]; len(op.Schema) != 0 || len(op.Example) != 0 {
 		t.Fatalf("absent schema or example became a JSON value after restoring the catalog: %s", data)
+	}
+}
+
+func TestHelpSummarizesObjectAlternatives(t *testing.T) {
+	const object = `{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id"]}`
+	for _, excluded := range []string{`{"type":"null"}`, `{"$ref":"#/$defs/scalar"}`, `{"enum":[false,null]}`} {
+		raw := `{"$defs":{"scalar":{"type":"integer"}},"oneOf":[` + excluded + `,` + object + `]}`
+		c := Catalog{Actions: map[string]operation{"lookup": {Schema: json.RawMessage(raw)}}}
+		var text strings.Builder
+		if err := c.Write(&text, "lookup", "cloud", "work"); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(text.String(), "Required: id\nOptional: name\n") || strings.Contains(text.String(), "depend on the variant") {
+			t.Errorf("help for %s: %s", excluded, &text)
+		}
 	}
 }
