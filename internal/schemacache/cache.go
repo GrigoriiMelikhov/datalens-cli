@@ -26,42 +26,7 @@ type schemaLocation struct {
 	directPath    string
 	mountedPath   string
 	uiFallbackURL string
-}
-
-func (l schemaLocation) selectedPath() string {
-	if l.mountedPath != "" {
-		if _, err := os.Lstat(l.directPath + ".mounted"); err == nil {
-			return l.mountedPath
-		}
-	}
-	return l.directPath
-}
-
-func (l schemaLocation) commit(staged, source string) error {
-	mounted := source == l.uiFallbackURL
-	destination := l.directPath
-	if mounted {
-		destination = l.mountedPath
-	}
-	if err := os.Rename(staged, destination); err != nil {
-		return errors.New("Cannot replace the local API schema.")
-	}
-	if l.mountedPath == "" {
-		return nil
-	}
-	marker := l.directPath + ".mounted"
-	if mounted {
-		f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err == nil {
-			err = f.Close()
-		}
-		if err != nil && !errors.Is(err, os.ErrExist) {
-			return errors.New("Cannot select the mounted API schema.")
-		}
-	} else if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.New("Cannot select the direct API schema.")
-	}
-	return nil
+	versioned     bool
 }
 
 func location(dir string, profile config.Profile) (schemaLocation, error) {
@@ -80,6 +45,7 @@ func location(dir string, profile config.Profile) (schemaLocation, error) {
 	suffix := "/" + buildinfo.APIVersion + "/json/"
 	loc := schemaLocation{sources: []string{base + suffix}}
 	if profile.Installation == "on-premises" || profile.Installation == "stackland" {
+		loc.versioned = true
 		mounted := profile.Endpoint + "/api/docs/swagger"
 		if base == "" || base == profile.Endpoint+"/api" {
 			base = mounted
@@ -102,7 +68,7 @@ func NeedsUpdate(dir string, profile config.Profile) bool {
 	if err != nil {
 		return false
 	}
-	info, err := os.Lstat(loc.selectedPath())
+	info, err := readSelected(loc, os.Lstat)
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
@@ -114,15 +80,42 @@ func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := loc.selectedPath()
-	info, err := os.Lstat(path)
+	catalog, err := readSelected(loc, loadFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("No local API schema is available for this profile.")
+	}
+	return catalog, err
+}
+
+func readSelected[T any](loc schemaLocation, read func(string) (T, error)) (T, error) {
+	var zero T
+	path, err := loc.selectedPath()
+	for err == nil {
+		value, readErr := read(path)
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return value, readErr
+		}
+		previous := path
+		path, err = loc.selectedPath()
+		if err == nil && path == previous {
+			return zero, readErr
+		}
+	}
+	return zero, err
+}
+
+func loadFile(path string) (*rpchelp.Catalog, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSchemaSize || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 		return nil, errors.New("Cannot read the local API schema. Expected a private, regular file of at most 16 MiB.")
 	}
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
 	if err != nil {
 		return nil, errors.New("Cannot open the local API schema.")
 	}
@@ -219,8 +212,5 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 	if writeErr != nil || closeErr != nil {
 		return errors.New("Cannot write the local API schema.")
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	return loc.commit(staged.Name(), source)
+	return loc.commit(ctx, staged.Name(), source)
 }
