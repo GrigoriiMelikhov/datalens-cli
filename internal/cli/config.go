@@ -164,7 +164,7 @@ func (a *app) listProfilesCommand() *cobra.Command {
 				problem := profile.Problem(name)
 				summary := profileSummary{Name: name, Problem: problem}
 				if problem == "" {
-					summary.Installation, summary.Endpoint, summary.APIEndpoint = profile.Installation, profile.Endpoint, profile.APIEndpoint
+					summary.Installation, summary.Endpoint, summary.APIEndpoint = profile.Installation, profile.Endpoint, profile.RPCBaseURL()
 					summary.OrganizationID = profile.OrganizationID
 					summary.HasTokenCommand = len(profile.TokenCommand) > 0
 					if sa := profile.ServiceAccount; sa != nil {

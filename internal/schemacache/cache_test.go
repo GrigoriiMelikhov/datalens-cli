@@ -6,9 +6,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,16 +28,26 @@ func response(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
 }
 
+func currentPath(t *testing.T, loc schemaLocation) string {
+	t.Helper()
+	path, err := loc.selectedPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestNeedsUpdate(t *testing.T) {
 	dir := t.TempDir()
 	profile := config.Profile{Installation: "cloud", APIEndpoint: "https://api.example/"}
 	if !NeedsUpdate(dir, profile) {
 		t.Fatal("missing cache should be refreshed")
 	}
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := currentPath(t, loc)
 	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +96,11 @@ func TestUpdateAndLoad(t *testing.T) {
 		if err != nil || catalog.Actions["testAction"].Description != "Test action" {
 			t.Fatalf("load %s schema: %v", installation, err)
 		}
-		_, path, err := location(dir, profile)
+		loc, err := location(dir, profile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		if info, err := os.Stat(currentPath(t, loc)); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 			t.Fatal("expected private cache file", err)
 		}
 		profile.APIEndpoint = "https://schemas.example/other"
@@ -124,11 +136,220 @@ func TestOnPremisesSchemaRoutes(t *testing.T) {
 			if _, err := Load(dir, profile); err == nil {
 				t.Fatal("reused UI-mounted schema for a dedicated API endpoint")
 			}
-			sources, _, err := location(dir, profile)
-			if err != nil || !slices.Equal(sources, []string{mounted + "/3/json/", mounted + "/docs/swagger/3/json/"}) {
-				t.Fatalf("dedicated API: %q, %v", sources, err)
+			loc, err := location(dir, profile)
+			if err != nil || !slices.Equal(loc.sources, []string{mounted + "/3/json/", mounted + "/docs/swagger/3/json/"}) {
+				t.Fatalf("dedicated API: %q, %v", loc.sources, err)
 			}
 		})
+	}
+}
+
+func TestExplicitUIRootSchemaFallback(t *testing.T) {
+	const ui = "https://ui.example/site"
+	profile := config.Profile{Installation: "on-premises", Endpoint: ui, APIEndpoint: ui}
+	want := []string{ui + "/3/json/", ui + "/docs/swagger/3/json/", ui + "/api/docs/swagger/3/json/"}
+	var got []string
+	err := Update(t.Context(), t.TempDir(), profile, roundTrip(func(req *http.Request) (*http.Response, error) {
+		got = append(got, req.URL.String())
+		if req.URL.String() == want[2] {
+			return response(http.StatusOK, spec), nil
+		}
+		return response(http.StatusNotFound, ""), nil
+	}))
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("schema requests %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestUIRootSharesLastSuccessfulSchemaSource(t *testing.T) {
+	const api = "https://api.example/site"
+	dir := t.TempDir()
+	dedicated := config.Profile{Installation: "on-premises", Endpoint: "https://ui.example", APIEndpoint: api}
+	sameRoot := config.Profile{Installation: "on-premises", Endpoint: api, APIEndpoint: api}
+	defaultRoot := config.Profile{Installation: "on-premises", Endpoint: api}
+	update := func(p config.Profile, route, description string) error {
+		return Update(t.Context(), dir, p, roundTrip(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() != api+route {
+				return response(http.StatusNotFound, ""), nil
+			}
+			return response(http.StatusOK, strings.Replace(spec, "Test action", description, 1)), nil
+		}))
+	}
+	schema := func(p config.Profile, want string) {
+		t.Helper()
+		got, err := Load(dir, p)
+		if err != nil || got.Actions["testAction"].Description != want {
+			t.Errorf("schema for UI %s, API %s: got %v, %v; want %s", p.Endpoint, p.APIEndpoint, got, err, want)
+		}
+	}
+	if err := update(defaultRoot, "/api/docs/swagger/3/json/", "initial mounted"); err != nil {
+		t.Fatal(err)
+	}
+	if !NeedsUpdate(dir, sameRoot) {
+		t.Fatal("a same-root override must discover its source before using the mounted schema")
+	}
+	if err := update(dedicated, "/3/json/", "direct"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "direct")
+	if err := update(sameRoot, "/docs/swagger/3/json/", "shared"); err != nil {
+		t.Fatal(err)
+	}
+	schema(dedicated, "shared")
+	if err := update(sameRoot, "/api/docs/swagger/3/json/", "mounted"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "mounted")
+	schema(defaultRoot, "mounted")
+	schema(dedicated, "shared")
+	loc, err := location(dir, sameRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(currentPath(t, loc), stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if !NeedsUpdate(dir, sameRoot) || NeedsUpdate(dir, dedicated) {
+		t.Fatal("UI-mounted and direct schemas should have independent refresh times")
+	}
+	if err := update(dedicated, "/3/json/", "refreshed direct"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "mounted")
+	if err := update(sameRoot, "/missing", ""); err == nil {
+		t.Fatal("expected update to fail")
+	}
+	schema(sameRoot, "mounted")
+	if err := update(sameRoot, "/3/json/", "restored"); err != nil {
+		t.Fatal(err)
+	}
+	schema(sameRoot, "restored")
+	schema(dedicated, "restored")
+	schema(defaultRoot, "mounted")
+}
+
+func TestUpgradeWithLockedMountedSelector(t *testing.T) {
+	const api = "https://api.example/site"
+	dir := t.TempDir()
+	dedicated := config.Profile{Installation: "on-premises", Endpoint: "https://ui.example", APIEndpoint: api}
+	sameRoot := config.Profile{Installation: "on-premises", Endpoint: api, APIEndpoint: api}
+	mounted := config.Profile{Installation: "on-premises", Endpoint: api}
+	loc, err := location(dir, sameRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, description := range map[string]string{loc.directPath: "old direct", loc.mountedPath: "mounted"} {
+		data := `{"actions":{"testAction":{"description":"` + description + `"}}}`
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := loc.directPath + ".mounted"
+	if err := os.Mkdir(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(marker, "occupied"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(directWant, sameRootWant string) {
+		t.Helper()
+		for _, tc := range []struct {
+			profile config.Profile
+			want    string
+		}{{dedicated, directWant}, {sameRoot, sameRootWant}, {mounted, "mounted"}} {
+			got, err := Load(dir, tc.profile)
+			if err != nil || got.Actions["testAction"].Description != tc.want {
+				t.Errorf("schema for %s with API %s: got %v, %v; want %s", tc.profile.Endpoint, tc.profile.APIEndpoint, got, err, tc.want)
+			}
+		}
+	}
+	check("old direct", "mounted")
+	if err := loc.commit(t.Context(), filepath.Join(dir, "missing-staged-file"), loc.sources[0]); err == nil {
+		t.Fatal("expected failed publication")
+	}
+	check("old direct", "mounted")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	staged := filepath.Join(dir, ".schema-cancelled")
+	if err := os.WriteFile(staged, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loc.commit(ctx, staged, loc.sources[0]); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled publication: %v", err)
+	}
+	check("old direct", "mounted")
+	err = Update(t.Context(), dir, sameRoot, roundTrip(func(req *http.Request) (*http.Response, error) {
+		return response(http.StatusOK, strings.Replace(spec, "Test action", "new direct", 1)), nil
+	}))
+	if err != nil {
+		check("old direct", "mounted")
+		t.Fatal(err)
+	}
+	check("new direct", "new direct")
+}
+
+func TestConcurrentSchemaPublication(t *testing.T) {
+	const api = "https://api.example/site"
+	dir := t.TempDir()
+	sameRoot := config.Profile{Installation: "on-premises", Endpoint: api, APIEndpoint: api}
+	dedicated := config.Profile{Installation: "on-premises", Endpoint: "https://ui.example", APIEndpoint: api}
+	defaultRoot := config.Profile{Installation: "on-premises", Endpoint: api}
+	refresh := func(p config.Profile, mounted bool) error {
+		return Update(t.Context(), dir, p, roundTrip(func(req *http.Request) (*http.Response, error) {
+			label := "direct"
+			if mounted {
+				label = "mounted"
+				if req.URL.Path != "/site/api/docs/swagger/3/json/" {
+					return response(http.StatusNotFound, ""), nil
+				}
+			}
+			return response(http.StatusOK, strings.Replace(spec, "Test action", label, 1)), nil
+		}))
+	}
+	for _, sameRootMounted := range []bool{false, true} {
+		if err := refresh(sameRoot, sameRootMounted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var workers sync.WaitGroup
+	for i := range 4 {
+		workers.Go(func() {
+			for range 12 {
+				if err := refresh(sameRoot, i%2 == 0); err != nil {
+					t.Error(err)
+					return
+				}
+				for _, tc := range []struct {
+					p    config.Profile
+					want string
+				}{{dedicated, "direct"}, {defaultRoot, "mounted"}} {
+					if NeedsUpdate(dir, tc.p) {
+						t.Errorf("fresh %s schema marked stale during publication", tc.want)
+						return
+					}
+					catalog, err := Load(dir, tc.p)
+					if err != nil || catalog.Actions["testAction"].Description != tc.want {
+						t.Errorf("expected %s schema during publication, got %v, %v", tc.want, catalog, err)
+						return
+					}
+				}
+			}
+		})
+	}
+	workers.Wait()
+	for _, mounted := range []bool{true, false} {
+		if err := refresh(sameRoot, mounted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loc, err := location(dir, sameRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := loc.generations()
+	if err != nil || len(files) != 2 {
+		t.Fatalf("expected one catalog per published source, got %v, %v", files, err)
 	}
 }
 
@@ -182,10 +403,11 @@ func TestFailedUpdatePreservesCache(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := currentPath(t, loc)
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

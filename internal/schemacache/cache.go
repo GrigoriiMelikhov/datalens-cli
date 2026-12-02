@@ -21,36 +21,54 @@ import (
 const maxSchemaSize = 16 << 20
 const UpdateTimeout = 30 * time.Second
 
-func location(dir string, profile config.Profile) (sources []string, path string, err error) {
+type schemaLocation struct {
+	sources       []string
+	directPath    string
+	mountedPath   string
+	uiFallbackURL string
+	versioned     bool
+}
+
+func location(dir string, profile config.Profile) (schemaLocation, error) {
 	if dir == "" {
-		return nil, "", errors.New("The schema cache requires a configuration directory.")
+		return schemaLocation{}, errors.New("The schema cache requires a configuration directory.")
 	}
-	profile, err = config.NormalizeProfile(profile)
+	profile, err := config.NormalizeProfile(profile)
 	if err != nil {
-		return nil, "", err
+		return schemaLocation{}, err
+	}
+	cachePath := func(base string) string {
+		name := fmt.Sprintf("schema-%s-v%s-%x.json", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
+		return filepath.Join(dir, name)
 	}
 	base := profile.APIEndpoint
 	suffix := "/" + buildinfo.APIVersion + "/json/"
-	sources = []string{base + suffix}
+	loc := schemaLocation{sources: []string{base + suffix}}
 	if profile.Installation == "on-premises" || profile.Installation == "stackland" {
-		mounted := base + "/docs/swagger"
-		if base == profile.Endpoint+"/api" {
+		loc.versioned = true
+		mounted := profile.Endpoint + "/api/docs/swagger"
+		if base == "" || base == profile.Endpoint+"/api" {
 			base = mounted
-			sources[0] = mounted + suffix
+			loc.sources[0] = mounted + suffix
 		} else {
-			sources = append(sources, mounted+suffix)
+			loc.sources = append(loc.sources, base+"/docs/swagger"+suffix)
+			if base == profile.Endpoint {
+				loc.uiFallbackURL = mounted + suffix
+				loc.mountedPath = cachePath(mounted)
+				loc.sources = append(loc.sources, loc.uiFallbackURL)
+			}
 		}
 	}
-	name := fmt.Sprintf("schema-%s-v%s-%x.json", profile.Installation, buildinfo.APIVersion, sha256.Sum256([]byte(base)))
-	return sources, filepath.Join(dir, name), nil
+	loc.directPath = cachePath(base)
+	return loc, nil
 }
 
 func NeedsUpdate(dir string, profile config.Profile) bool {
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		return false
 	}
-	info, err := os.Lstat(path)
+	info, err := readSelected(loc, os.Lstat)
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
@@ -58,18 +76,46 @@ func NeedsUpdate(dir string, profile config.Profile) bool {
 }
 
 func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
-	_, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(path)
+	catalog, err := readSelected(loc, loadFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("No local API schema is available for this profile.")
+	}
+	return catalog, err
+}
+
+func readSelected[T any](loc schemaLocation, read func(string) (T, error)) (T, error) {
+	var zero T
+	path, err := loc.selectedPath()
+	for err == nil {
+		value, readErr := read(path)
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return value, readErr
+		}
+		previous := path
+		path, err = loc.selectedPath()
+		if err == nil && path == previous {
+			return zero, readErr
+		}
+	}
+	return zero, err
+}
+
+func loadFile(path string) (*rpchelp.Catalog, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSchemaSize || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 		return nil, errors.New("Cannot read the local API schema. Expected a private, regular file of at most 16 MiB.")
 	}
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
 	if err != nil {
 		return nil, errors.New("Cannot open the local API schema.")
 	}
@@ -89,12 +135,20 @@ func Load(dir string, profile config.Profile) (*rpchelp.Catalog, error) {
 	return &catalog, nil
 }
 
+func WithUpdateTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(UpdateTimeout)
+	if parent, ok := ctx.Deadline(); ok && !parent.After(deadline) {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
 func Update(ctx context.Context, dir string, profile config.Profile, transport http.RoundTripper) error {
-	sources, path, err := location(dir, profile)
+	loc, err := location(dir, profile)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, UpdateTimeout)
+	ctx, cancel := WithUpdateTimeout(ctx)
 	defer cancel()
 	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	get := func(url string) (*http.Response, error) {
@@ -107,10 +161,15 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 		req.Header.Set("x-dl-api-version", buildinfo.APIVersion)
 		return client.Do(req)
 	}
-	resp, err := get(sources[0])
-	if err == nil && resp.StatusCode == http.StatusNotFound && len(sources) == 2 {
+	source := loc.sources[0]
+	resp, err := get(source)
+	for _, next := range loc.sources[1:] {
+		if err != nil || resp.StatusCode != http.StatusNotFound {
+			break
+		}
 		resp.Body.Close()
-		resp, err = get(sources[1])
+		source = next
+		resp, err = get(source)
 	}
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
@@ -153,11 +212,5 @@ func Update(ctx context.Context, dir string, profile config.Profile, transport h
 	if writeErr != nil || closeErr != nil {
 		return errors.New("Cannot write the local API schema.")
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	if err := os.Rename(staged.Name(), path); err != nil {
-		return errors.New("Cannot replace the local API schema.")
-	}
-	return nil
+	return loc.commit(ctx, staged.Name(), source)
 }

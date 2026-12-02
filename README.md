@@ -4,7 +4,7 @@ Call DataLens RPC actions from the terminal, explore their arguments offline, an
 
 ## Quick start
 
-Use the command for your platform after the first stable release. To try a published beta, [install a specific version](#install-a-specific-version). You can also [build from source](#build-from-source).
+Use the command for your platform to install the latest stable release. To try a published beta, [install a specific version](#install-a-specific-version). You can also [build from source](#build-from-source).
 
 **macOS and Linux**
 
@@ -72,10 +72,10 @@ A profile stores the installation type and endpoints. Create your first profile 
 | --- | --- | --- | --- |
 | `cloud` | `https://datalens.ru` | `https://api.datalens.tech` | IAM token and organization ID |
 | `yateam` | `https://datalens.yandex-team.ru` | `https://api.datalens.yandex.net` | OAuth token |
-| `on-premises` | Supply `--endpoint` | UI address + `/api` | Bearer token or service account key |
-| `stackland` | Supply `--endpoint` | UI address + `/api` | Bearer token and organization ID |
+| `on-premises` | Supply `--endpoint` | UI address | Bearer token or service account key |
+| `stackland` | Supply `--endpoint` | UI address | Bearer token and organization ID |
 
-For scripts, create the profile with flags. Use `profiles activate` to switch between saved profiles. For a custom UI address, supply the installation type. The API address defaults to the UI address plus `/api`.
+For scripts, create the profile with flags. Use `profiles activate` to switch between saved profiles. For a custom UI address, supply the installation type. On-premises and Stackland use that address for RPCs. Custom Cloud and Yandex Team profiles default to the UI address plus `/api`.
 
 ```sh
 datalens profiles create work --installation-type=cloud --organization=your-organization-id --token-cmd='yc iam create-token'
@@ -92,7 +92,7 @@ The CLI uses the first configured token source. A profile with a token command o
 4. `DATALENS_TOKEN`.
 5. The file named by `DATALENS_TOKEN_PATH`.
 
-A token command runs once per API call, directly without a shell. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
+A token command runs once per API call, directly without a shell. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
 
 Use `profiles list` to find a profile with invalid settings. You can delete that profile or continue using another one. To change a profile’s settings, delete it and create it again. Use `datalens profiles delete work --confirm=yes` in scripts. You can delete any profile, including one named `default`. When you delete the active profile, the first remaining profile in alphabetical order becomes active.
 
@@ -131,14 +131,14 @@ Interactive release builds check for updates at most once a day and print a down
 
 #### Install a specific version
 
-Download the installer from the release you want to test and set `DATALENS_CLI_INSTALL_VERSION` to its tag. For example, once `v0.1.0-beta.1` is published:
+Download the installer from the release you want to test and set `DATALENS_CLI_INSTALL_VERSION` to its tag. To install the first stable release, pin `v0.1.0`.
 
 ```sh
-curl -fsSL https://github.com/datalens-tech/datalens-cli/releases/download/v0.1.0-beta.1/install.sh | DATALENS_CLI_INSTALL_VERSION=v0.1.0-beta.1 sh
+curl -fsSL https://github.com/datalens-tech/datalens-cli/releases/download/v0.1.0/install.sh | DATALENS_CLI_INSTALL_VERSION=v0.1.0 sh
 ```
 
 ```powershell
-$env:DATALENS_CLI_INSTALL_VERSION = 'v0.1.0-beta.1'
+$env:DATALENS_CLI_INSTALL_VERSION = 'v0.1.0'
 ([Net.WebClient]::new()).DownloadString("https://github.com/datalens-tech/datalens-cli/releases/download/$env:DATALENS_CLI_INSTALL_VERSION/install.ps1") | Invoke-Expression
 Remove-Item Env:DATALENS_CLI_INSTALL_VERSION
 ```
@@ -147,7 +147,9 @@ For a private release, sign in with `gh` and use the same variable with the inst
 
 ### On-premises
 
-On-premises and Stackland serve the schema at `<UI endpoint>/api/docs/swagger/3/json/` when the public API is enabled. With a separate `--api-endpoint`, the CLI requests `<API endpoint>/3/json/`. If that route returns HTTP 404, it tries `<API endpoint>/docs/swagger/3/json/` on the same host.
+On-premises and Stackland serve RPCs at `<UI endpoint>/rpc/ACTION` and the schema at `<UI endpoint>/api/docs/swagger/3/json/` when the public API is enabled. An API override of `<UI endpoint>/api` uses the same mounted schema route. For other API overrides, the CLI tries `<API endpoint>/3/json/`, then `<API endpoint>/docs/swagger/3/json/` on HTTP 404. If the override equals the UI address and both routes return 404, it tries the mounted schema route.
+
+Profiles created by v0.1.0 retain their saved API address. If your existing on-premises or Stackland profile downloads its schema but RPCs return 404, check `apiEndpoint` in `config.json`. For a deployment serving `/rpc` at the UI root, remove that profile’s `apiEndpoint` field to use the corrected default. Keep an explicitly configured proxy address if it already serves your RPCs.
 
 If you have an access token, set `DATALENS_TOKEN` and create a profile with your installation's UI address.
 

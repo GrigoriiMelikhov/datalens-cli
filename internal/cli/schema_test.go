@@ -170,7 +170,7 @@ func TestRPCRefreshesStaleSchemaForSelectedProfile(t *testing.T) {
 			res.StatusCode = status
 			return res, nil
 		case http.MethodPost:
-			if req.URL.String() != "https://bi.example/work/api/rpc/getWorkbook" {
+			if req.URL.String() != "https://bi.example/work/rpc/getWorkbook" {
 				t.Errorf("unexpected RPC request: %s", req.URL)
 			}
 			return schemaResponse(`{"ok":true}`), nil

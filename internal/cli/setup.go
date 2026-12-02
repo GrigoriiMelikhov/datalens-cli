@@ -241,7 +241,7 @@ func (a *app) runSetup(ctx context.Context) error {
 func (p setupPrompt) confirmProfile(name string, profile config.Profile, authentication string) (bool, error) {
 	var summary strings.Builder
 	fmt.Fprintf(&summary, "\nProfile name: %s\nInstallation type: %s\nUI endpoint: %s\nAPI endpoint: %s\n",
-		name, profile.Installation, profile.Endpoint, profile.APIEndpoint)
+		name, profile.Installation, profile.Endpoint, profile.RPCBaseURL())
 	if profile.RequiresOrganization() {
 		org := profile.OrganizationID
 		if org == "" {

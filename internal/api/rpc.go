@@ -44,7 +44,7 @@ func Call(ctx context.Context, transport http.RoundTripper, profile config.Profi
 	if err != nil {
 		return nil, err
 	}
-	target := strings.TrimRight(profile.APIEndpoint, "/") + "/rpc/" + action
+	target := strings.TrimRight(profile.RPCBaseURL(), "/") + "/rpc/" + action
 	requestCtx, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, target, bytes.NewReader(args))
