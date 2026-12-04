@@ -1,0 +1,37 @@
+package cli
+
+import (
+	"github.com/datalens-tech/datalens-cli/internal/api"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/spf13/cobra"
+)
+
+func (a *app) lakehouseCommand() *cobra.Command {
+	return lakehouse.NewCommand(a.lakehouseSession)
+}
+
+func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
+	profile, err := a.selectedProfile()
+	if err != nil {
+		return lakehouse.Session{}, err
+	}
+	client := api.LakehouseClient{
+		Profile:   profile.Profile,
+		LookupEnv: a.options.LookupEnv,
+		Transport: a.options.Transport,
+	}
+	if profile.RequiresOrganization() && profile.OrganizationID == "" {
+		client.Profile.OrganizationID = client.LookupEnv("DATALENS_ORG_ID")
+	}
+	if cmd.Flags().Changed("auth-token") {
+		client.ExplicitToken = &a.authToken
+	}
+	if a.format == "text" {
+		client.HelperStderr = cmd.ErrOrStderr()
+	}
+	return lakehouse.Session{
+		Client:      client,
+		Output:      a.writer,
+		Interactive: !a.nonInteractive && a.format == "text",
+	}, nil
+}

@@ -36,30 +36,61 @@ func ValidateRPC(action string, args json.RawMessage) error {
 	return nil
 }
 
-func Call(ctx context.Context, transport http.RoundTripper, profile config.Profile, action string, args json.RawMessage, explicitToken *string, lookupEnv func(string) string, helperStderr io.Writer) (json.RawMessage, error) {
-	if err := ValidateRPC(action, args); err != nil {
+func Call(
+	ctx context.Context,
+	transport http.RoundTripper,
+	profile config.Profile,
+	action string,
+	args json.RawMessage,
+	explicitToken *string,
+	lookupEnv func(string) string,
+	helperStderr io.Writer,
+) (json.RawMessage, error) {
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	request, token, err := newRPCRequest(requestCtx, transport, profile, action, args, explicitToken, lookupEnv, helperStderr)
+	if err != nil {
 		return nil, err
+	}
+	response, err := sendRPCRequest(transport, request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	return readRPCResponse(ctx, response, cancelRequest, token)
+}
+
+func newRPCRequest(
+	ctx context.Context,
+	transport http.RoundTripper,
+	profile config.Profile,
+	action string,
+	args json.RawMessage,
+	explicitToken *string,
+	lookupEnv func(string) string,
+	helperStderr io.Writer,
+) (*http.Request, string, error) {
+	if err := ValidateRPC(action, args); err != nil {
+		return nil, "", err
 	}
 	profile, err := config.NormalizeProfile(profile)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	target := strings.TrimRight(profile.RPCBaseURL(), "/") + "/rpc/" + action
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	defer cancelRequest()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, target, bytes.NewReader(args))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(args))
 	if err != nil {
-		return nil, &output.Error{Code: "PROFILE_INVALID", Message: "Cannot build a request with the configured API endpoint.", ExitCode: 2}
+		return nil, "", &output.Error{Code: "PROFILE_INVALID", Message: "Cannot build a request with the configured API endpoint.", ExitCode: 2}
 	}
 	if profile.RequiresOrganization() {
 		if profile.OrganizationID == "" {
-			return nil, &output.Error{Code: "ORGANIZATION_REQUIRED", Message: "Set DATALENS_ORG_ID or specify --organization=ID when creating the profile.", ExitCode: 2}
+			return nil, "", &output.Error{Code: "ORGANIZATION_REQUIRED", Message: "Set DATALENS_ORG_ID or specify --organization=ID when creating the profile.", ExitCode: 2}
 		}
 		req.Header.Set("x-dl-org-id", profile.OrganizationID)
 	}
 	token, err := ResolveToken(ctx, transport, explicitToken, profile, lookupEnv, helperStderr)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	scheme := "Bearer"
 	if profile.Installation == "yateam" {
@@ -70,17 +101,29 @@ func Call(ctx context.Context, transport http.RoundTripper, profile config.Profi
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("x-dl-api-version", buildinfo.APIVersion)
 	req.Header.Set("User-Agent", "datalens-cli/"+buildinfo.Version)
+	return req, token, nil
+}
+
+func sendRPCRequest(transport http.RoundTripper, request *http.Request) (*http.Response, error) {
 	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	response, err := client.Do(request)
 	if err != nil {
-		if cause := context.Cause(ctx); cause != nil {
+		if cause := context.Cause(request.Context()); cause != nil {
 			return nil, cause
 		}
 		return nil, &output.Error{Code: "API_UNAVAILABLE", Message: "Cannot reach the DataLens API. Check the API endpoint and network connection.", ExitCode: 1}
 	}
-	defer resp.Body.Close()
+	return response, nil
+}
+
+func readRPCResponse(
+	ctx context.Context,
+	resp *http.Response,
+	cancelRequest context.CancelFunc,
+	token string,
+) (json.RawMessage, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		failure := &output.Error{Code: "API_ERROR", Message: fmt.Sprintf("The DataLens API returned HTTP %d.", resp.StatusCode), ExitCode: 1}
+		failure := rpcHTTPError(resp.StatusCode)
 		if resp.StatusCode == http.StatusUnauthorized {
 			failure = &output.Error{Code: "AUTH_REJECTED", Message: "The DataLens API rejected the token (HTTP 401).", ExitCode: 3}
 		}
@@ -104,4 +147,8 @@ func Call(ctx context.Context, transport http.RoundTripper, profile config.Profi
 		return nil, &output.Error{Code: "API_INVALID_RESPONSE", Message: "The DataLens API response must be valid UTF-8 JSON.", ExitCode: 1}
 	}
 	return data, nil
+}
+
+func rpcHTTPError(statusCode int) *output.Error {
+	return &output.Error{Code: "API_ERROR", Message: fmt.Sprintf("The DataLens API returned HTTP %d.", statusCode), ExitCode: 1}
 }

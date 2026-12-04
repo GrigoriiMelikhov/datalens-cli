@@ -197,6 +197,24 @@ datalens version
 
 Run `make check` for formatting and vet, `make test` for Go tests with the race detector, and `python3 -B scripts/test_install.py` for shell installer tests. CI runs the Go tests on Windows and uses PowerShell to install stable and beta packages and check their embedded versions.
 
+### Create a Lakehouse Job
+
+The experimental Jobs command uses a draft HTTP contract. Select a Cloud profile configured with the HTTPS endpoint of a development API or mock.
+
+```sh
+datalens lakehouse jobs create --profile=work --config=jobs/example.yaml \
+  --collection-id=COLLECTION_ID --cloud-environment-id=CLOUD_ENVIRONMENT_ID \
+  --name="Example Job"
+```
+
+Use `--name` to name the Job and `--description` to add an optional description. The CLI resolves file paths from the YAML file's directory. It packs local Python modules into ZIP archives and uploads only the missing files requested by the API. If uploads are required, the CLI retries creation with the same automatically generated idempotency key.
+
+The command waits for the creation operation. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
+
+For interactive Cloud sign-in, the CLI runs `yc init` when it needs to obtain a new IAM token through `yc`. Complete sign-in in the browser to resume Job creation. If the token command selects a `yc` profile, sign-in uses that same profile. For CI, provide a token source and use `--non-interactive`.
+
+The mock API exposes `parseLakehouseJobConfig`, `createLakehouseJob` and `getLakehouseOperation` as RPC actions. To request uploads, the mock Create action returns HTTP 412 with code `FILE_UPLOADS_REQUIRED` and `details.fileUploads`. Each entry contains `sha256`, `presignedUrl` and `requiredHeaders`.
+
 ### Architecture
 
 - [cmd/datalens](cmd/datalens) is the process entry point. [internal/cli](internal/cli) defines the Cobra commands and passes the selected profile and command timeout to the API client.

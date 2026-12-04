@@ -78,8 +78,8 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	cmd, flagArgs, findErr := root.Find(args)
 	commandTimeout := a.timeout
 	hasTimeout := readOutputFlags(cmd, flagArgs)
-	if a.timeout > 0 {
-		commandTimeout = a.timeout
+	if timeout, err := cmd.Flags().GetDuration("timeout"); err == nil && timeout > 0 {
+		commandTimeout = timeout
 	}
 	isTerminal := options.IsTerminal(options.In)
 	interactiveDelete := cmd.CommandPath() == "datalens profiles delete" &&
@@ -153,7 +153,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		if a.format != "text" && a.format != "json" {
 			return usageError("format must be text or json")
 		}
-		if a.timeout <= 0 {
+		if timeout, _ := cmd.Flags().GetDuration("timeout"); timeout <= 0 {
 			return usageError("timeout must be greater than zero")
 		}
 		a.nonInteractive = a.nonInteractive || !isTerminal
@@ -228,7 +228,7 @@ func (a *app) root() *cobra.Command {
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, _ error) error {
 		return usageError("invalid flag or value; see " + cmd.CommandPath() + " --help")
 	})
-	root.AddCommand(a.setupCommand(), a.versionCommand(), a.profilesCommand(), a.rpcCommand(), a.schemaCommand(), a.tenantCommand(), a.cowCommand())
+	root.AddCommand(a.setupCommand(), a.versionCommand(), a.profilesCommand(), a.rpcCommand(), a.schemaCommand(), a.tenantCommand(), a.lakehouseCommand(), a.cowCommand())
 	root.InitDefaultHelpCmd()
 	help, _, _ := root.Find([]string{"help"})
 	help.Args = func(cmd *cobra.Command, args []string) error {

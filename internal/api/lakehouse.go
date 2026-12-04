@@ -1,0 +1,224 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/datalens-tech/datalens-cli/internal/config"
+	"github.com/datalens-tech/datalens-cli/internal/output"
+)
+
+type LakehouseClient struct {
+	Profile       config.Profile
+	ExplicitToken *string
+	LookupEnv     func(string) string
+	HelperStderr  io.Writer
+	Transport     http.RoundTripper
+}
+
+type FileDeclaration struct {
+	Path string `json:"path"`
+}
+
+type JobFileDeclarations struct {
+	InputFiles   []FileDeclaration `json:"inputFiles"`
+	LocalModules []FileDeclaration `json:"localModules"`
+}
+
+func (declarations JobFileDeclarations) IsEmpty() bool {
+	return len(declarations.InputFiles) == 0 && len(declarations.LocalModules) == 0
+}
+
+type JobFileMetadata struct {
+	Path      string `json:"path"`
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"sizeBytes,string"`
+}
+
+type JobFilesMetadata struct {
+	InputFiles   []JobFileMetadata `json:"inputFiles,omitempty"`
+	LocalModules []JobFileMetadata `json:"localModules,omitempty"`
+}
+
+type CreateJobRequest struct {
+	CollectionID       string            `json:"collectionId"`
+	CloudEnvironmentID string            `json:"cloudEnvironmentId"`
+	Name               string            `json:"name"`
+	Description        string            `json:"description,omitempty"`
+	YAMLConfig         string            `json:"yamlConfig"`
+	FilesMetadata      *JobFilesMetadata `json:"filesMetadata,omitempty"`
+}
+
+// RequiredFieldsAreEmpty reports whether any required flag-backed request field is blank.
+func (request CreateJobRequest) RequiredFieldsAreEmpty() bool {
+	return strings.TrimSpace(request.CollectionID) == "" ||
+		strings.TrimSpace(request.CloudEnvironmentID) == "" ||
+		strings.TrimSpace(request.Name) == ""
+}
+
+type FileUpload struct {
+	SHA256          string            `json:"sha256"`
+	PresignedURL    string            `json:"presignedUrl"`
+	RequiredHeaders map[string]string `json:"requiredHeaders"`
+}
+
+type UploadsRequired struct {
+	FileUploads []FileUpload `json:"fileUploads"`
+}
+
+func (*UploadsRequired) Error() string {
+	return "Lakehouse requires file uploads before creating the Job."
+}
+
+type JobOperation struct {
+	ID       string          `json:"id"`
+	Done     bool            `json:"done"`
+	Error    *OperationError `json:"error"`
+	Response struct {
+		ID string `json:"id"`
+	} `json:"response"`
+}
+
+type OperationError struct {
+	Message string `json:"message"`
+}
+
+// The Jobs action names and HTTP upload details are the proposed wire contract exercised by the mocks.
+func (client LakehouseClient) ParseJobConfig(ctx context.Context, yamlConfig string) (JobFileDeclarations, error) {
+	request := struct {
+		YAMLConfig string `json:"yamlConfig"`
+	}{YAMLConfig: yamlConfig}
+	var result JobFileDeclarations
+	err := client.request(ctx, "parseLakehouseJobConfig", request, &result)
+	return result, err
+}
+
+func (client LakehouseClient) CreateJob(
+	ctx context.Context,
+	request CreateJobRequest,
+	key string,
+) (JobOperation, error) {
+	raw, err := client.callCreateJob(ctx, request, key)
+	if err != nil {
+		return JobOperation{}, err
+	}
+	var result JobOperation
+	err = decodeLakehouseResponse(raw, "createLakehouseJob", &result)
+	return result, err
+}
+
+func (client LakehouseClient) callCreateJob(
+	ctx context.Context,
+	request CreateJobRequest,
+	key string,
+) (json.RawMessage, error) {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	rpcRequest, token, err := newRPCRequest(
+		requestCtx, client.Transport, client.Profile, "createLakehouseJob", payload,
+		client.ExplicitToken, client.LookupEnv, client.HelperStderr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if key != "" {
+		rpcRequest.Header.Set("Idempotency-Key", key)
+	}
+	response, err := sendRPCRequest(client.Transport, rpcRequest)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusPreconditionFailed {
+		return nil, readCreateJobPrecondition(ctx, response, token)
+	}
+	return readRPCResponse(ctx, response, cancelRequest, token)
+}
+
+func readCreateJobPrecondition(
+	ctx context.Context,
+	response *http.Response,
+	token string,
+) error {
+	const maxUploadRequirementsSize = 16 << 20
+	failure := rpcHTTPError(response.StatusCode)
+	setHTTPErrorMetadata(response, token, failure)
+	if response.ContentLength > maxUploadRequirementsSize {
+		return failure
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxUploadRequirementsSize+1))
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if err != nil || len(data) > maxUploadRequirementsSize {
+		return failure
+	}
+	if uploadError := decodeUploadRequirements(data); uploadError != nil {
+		return uploadError
+	}
+	decodeHTTPErrorDetails(data, token, failure)
+	return failure
+}
+
+func decodeUploadRequirements(data []byte) error {
+	var body struct {
+		Code    string
+		Details json.RawMessage
+	}
+	if !utf8.Valid(data) || json.Unmarshal(data, &body) != nil || body.Code != "FILE_UPLOADS_REQUIRED" {
+		return nil
+	}
+	var details UploadsRequired
+	if err := json.Unmarshal(body.Details, &details); err != nil || len(details.FileUploads) == 0 {
+		return invalidLakehouseResponse("file upload instructions")
+	}
+	return &details
+}
+
+func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
+	request := struct {
+		OperationID string `json:"operationId"`
+	}{id}
+	var result JobOperation
+	err := client.request(ctx, "getLakehouseOperation", request, &result)
+	return result, err
+}
+
+func (client LakehouseClient) request(
+	ctx context.Context,
+	action string,
+	request,
+	response any,
+) error {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	raw, err := Call(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
+	if err != nil {
+		return err
+	}
+	return decodeLakehouseResponse(raw, action, response)
+}
+
+func decodeLakehouseResponse(raw json.RawMessage, action string, response any) error {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) || json.Unmarshal(raw, response) != nil {
+		return invalidLakehouseResponse(action)
+	}
+	return nil
+}
+
+func invalidLakehouseResponse(action string) error {
+	return &output.Error{
+		Code: "API_INVALID_RESPONSE", Message: "Invalid Lakehouse API response for " + action + ".", ExitCode: 1,
+	}
+}
