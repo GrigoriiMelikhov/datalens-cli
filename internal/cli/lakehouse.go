@@ -29,6 +29,10 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 	if a.format == "text" {
 		client.HelperStderr = cmd.ErrOrStderr()
 	}
+	client, err = client.WithResolvedToken(cmd.Context())
+	if err != nil {
+		return lakehouse.Session{}, err
+	}
 	return lakehouse.Session{
 		Client: client,
 		Output: a.writer,

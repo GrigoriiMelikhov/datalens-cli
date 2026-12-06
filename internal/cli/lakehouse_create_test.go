@@ -230,6 +230,45 @@ func TestLakehouseCreateErrors(t *testing.T) {
 	}
 }
 
+func TestLakehouseCreateReusesTokenFromProfileCommand(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DATALENS_TEST_HELPER_MARKER", filepath.Join(t.TempDir(), "called"))
+	tokenCommand := []string{executable, "-test.run=^TestProfileTokenHelper$"}
+	var calls []string
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls = append(calls, request.URL.Path)
+		if request.Header.Get("Authorization") != "Bearer from-helper" {
+			t.Error("request used the wrong token source")
+		}
+		switch request.URL.Path {
+		case "/rpc/parseLakehouseJobConfig":
+			return jobHTTPResponse(http.StatusOK, `{}`), nil
+		case "/rpc/createLakehouseJob":
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false}`), nil
+		case "/rpc/getLakehouseOperation":
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+		default:
+			t.Fatalf("unexpected request %s", request.URL)
+			return nil, nil
+		}
+	})
+	options := mockJobOptions(t, "", tokenCommand, transport)
+	result := execute(t.Context(), options, jobArgs(createJobYAML(t, "cmd: date\n"))...)
+	if result.code != 0 || result.stdout != "Created Job created-job.\n" {
+		t.Fatalf("unexpected creation result: %#v", result)
+	}
+	if count := strings.Count(result.stderr, "Sign in to continue.\n"); count != 1 {
+		t.Errorf("token command ran %d times, want 1: %q", count, result.stderr)
+	}
+	wantCalls := []string{"/rpc/parseLakehouseJobConfig", "/rpc/createLakehouseJob", "/rpc/getLakehouseOperation"}
+	if !reflect.DeepEqual(calls, wantCalls) {
+		t.Errorf("API calls = %v, want %v", calls, wantCalls)
+	}
+}
+
 func TestLakehouseCreateDoesNotFallBackToYC(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a shell stub for the yc executable")

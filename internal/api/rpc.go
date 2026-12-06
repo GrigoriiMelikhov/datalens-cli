@@ -73,7 +73,7 @@ func newRPCRequest(
 	if err := ValidateRPC(action, args); err != nil {
 		return nil, "", err
 	}
-	profile, err := config.NormalizeProfile(profile)
+	profile, err := normalizeRPCProfile(profile)
 	if err != nil {
 		return nil, "", err
 	}
@@ -83,9 +83,6 @@ func newRPCRequest(
 		return nil, "", &output.Error{Code: "PROFILE_INVALID", Message: "Cannot build a request with the configured API endpoint.", ExitCode: 2}
 	}
 	if profile.RequiresOrganization() {
-		if profile.OrganizationID == "" {
-			return nil, "", &output.Error{Code: "ORGANIZATION_REQUIRED", Message: "Set DATALENS_ORG_ID or specify --organization=ID when creating the profile.", ExitCode: 2}
-		}
 		req.Header.Set("x-dl-org-id", profile.OrganizationID)
 	}
 	token, err := ResolveToken(ctx, transport, explicitToken, profile, lookupEnv, helperStderr)
@@ -102,6 +99,17 @@ func newRPCRequest(
 	req.Header.Set("x-dl-api-version", buildinfo.APIVersion)
 	req.Header.Set("User-Agent", "datalens-cli/"+buildinfo.Version)
 	return req, token, nil
+}
+
+func normalizeRPCProfile(profile config.Profile) (config.Profile, error) {
+	profile, err := config.NormalizeProfile(profile)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	if profile.RequiresOrganization() && profile.OrganizationID == "" {
+		return config.Profile{}, &output.Error{Code: "ORGANIZATION_REQUIRED", Message: "Set DATALENS_ORG_ID or specify --organization=ID when creating the profile.", ExitCode: 2}
+	}
+	return profile, nil
 }
 
 func sendRPCRequest(transport http.RoundTripper, request *http.Request) (*http.Response, error) {

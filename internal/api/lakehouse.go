@@ -21,6 +21,21 @@ type LakehouseClient struct {
 	Transport     http.RoundTripper
 }
 
+// WithResolvedToken returns a client that reuses the selected token for the current command.
+func (client LakehouseClient) WithResolvedToken(ctx context.Context) (LakehouseClient, error) {
+	profile, err := normalizeRPCProfile(client.Profile)
+	if err != nil {
+		return LakehouseClient{}, err
+	}
+	token, err := ResolveToken(ctx, client.Transport, client.ExplicitToken, profile, client.LookupEnv, client.HelperStderr)
+	if err != nil {
+		return LakehouseClient{}, err
+	}
+	client.Profile = profile
+	client.ExplicitToken = &token
+	return client, nil
+}
+
 type FileDeclaration struct {
 	Path string `json:"path"`
 }
