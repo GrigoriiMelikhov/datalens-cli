@@ -64,7 +64,18 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 }
 
 func TestLakehouseCreateUploadsPreparedBytesAndRetries(t *testing.T) {
-	const yaml = "cmd: python app.py\n"
+	const yaml = `cmd: python -c "import pkg.a, ready"
+cloud-instance-types: [c1.4]
+inputs:
+  - source.txt: left
+  - source.txt: right
+  - duplicate.txt
+env:
+  python:
+    local-paths:
+      - pkg
+      - ready.zip
+`
 	configPath := createJobYAML(t, yaml)
 	base := filepath.Dir(configPath)
 	writeJobTestFile(t, base, "source.txt", "original")
@@ -84,6 +95,7 @@ func TestLakehouseCreateUploadsPreparedBytesAndRetries(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/rpc/parseLakehouseJobConfig":
+			assertJSONRequest(t, r, map[string]any{"yamlConfig": yaml})
 			writeJobJSON(t, w, 200, map[string]any{
 				"inputFiles":   []any{map[string]any{"path": "source.txt", "aliases": []string{"left", "right"}}, map[string]any{"path": "duplicate.txt"}},
 				"localModules": []any{map[string]any{"path": "pkg"}, map[string]any{"path": "ready.zip"}},
