@@ -103,6 +103,10 @@ type OperationError struct {
 	Message string `json:"message"`
 }
 
+func (failure OperationError) DisplayMessage(credential string) string {
+	return safeErrorMessage(failure.Message, credential)
+}
+
 // The Jobs action names and HTTP upload details are the proposed wire contract exercised by the mocks.
 func (client LakehouseClient) ParseJobConfig(ctx context.Context, yamlConfig string) (JobFileDeclarations, error) {
 	request := struct {

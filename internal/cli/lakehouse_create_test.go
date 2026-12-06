@@ -233,6 +233,56 @@ func TestLakehouseCreateErrors(t *testing.T) {
 	}
 }
 
+func TestLakehouseCreateFiltersOperationError(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		apiMessage string
+		wantDetail string
+	}{
+		{name: "whitespace", apiMessage: "  Jobs storage\nfailed.\t", wantDetail: "Jobs storage failed."},
+		{name: "credential", apiMessage: "Backend error: my-iam-token"},
+		{name: "control character", apiMessage: "Backend error\x1b"},
+		{name: "long detail", apiMessage: strings.Repeat("я", 520), wantDetail: strings.Repeat("я", 512) + "…"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{
+				"id": "operation", "done": true, "error": map[string]any{"message": test.apiMessage},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				switch request.URL.Path {
+				case "/rpc/parseLakehouseJobConfig":
+					return jobHTTPResponse(http.StatusOK, `{}`), nil
+				case "/rpc/createLakehouseJob":
+					return jobHTTPResponse(http.StatusOK, string(body)), nil
+				default:
+					t.Fatalf("unexpected request %s", request.URL)
+					return nil, nil
+				}
+			}))
+			configPath := createJobYAML(t, "cmd: date\n")
+			result := execute(t.Context(), options, jobArgs(configPath, "--format=json")...)
+			assertFailure(t, result, 1, "JOB_CREATE_FAILED")
+			failure := document(t, result.stderr)["error"].(map[string]any)
+			detail, _ := failure["apiMessage"].(string)
+			if detail != test.wantDetail || failure["operationId"] != "operation" {
+				t.Fatalf("unexpected JSON error: %v", failure)
+			}
+			result = execute(t.Context(), options, jobArgs(configPath)...)
+			wantText := "Error: Job creation failed."
+			if test.wantDetail != "" {
+				wantText += " " + test.wantDetail
+			}
+			wantText += " (operation ID: \"operation\")\n"
+			if result.code != 1 || result.stdout != "" || result.stderr != wantText {
+				t.Fatalf("unexpected text error: %#v", result)
+			}
+		})
+	}
+}
+
 func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const pending = `{"id":"operation","done":false}`
