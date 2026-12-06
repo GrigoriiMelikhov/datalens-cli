@@ -30,8 +30,7 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 		client.HelperStderr = cmd.ErrOrStderr()
 	}
 	return lakehouse.Session{
-		Client:      client,
-		Output:      a.writer,
-		Interactive: !a.nonInteractive && a.format == "text",
+		Client: client,
+		Output: a.writer,
 	}, nil
 }

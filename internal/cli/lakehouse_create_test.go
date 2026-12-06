@@ -230,54 +230,62 @@ func TestLakehouseCreateErrors(t *testing.T) {
 	}
 }
 
-func TestLakehouseCreateCloudBrowserSignIn(t *testing.T) {
+func TestLakehouseCreateDoesNotFallBackToYC(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a shell stub for the yc executable")
 	}
 	dir := t.TempDir()
-	state := filepath.Join(dir, "signed-in")
-	t.Setenv("DATALENS_TEST_LOGIN_MARKER", state)
 	yc := filepath.Join(dir, "yc")
-	script := `#!/bin/sh
-case "$1" in
-    iam)
-        test "$2 $3" = "create-token --profile=cloud-work" || exit 8
-        test -f "$DATALENS_TEST_LOGIN_MARKER" || exit 9
-        printf 'my-iam-token\n'
-        ;;
-    init)
-        test "$2" = "--profile=cloud-work" || exit 10
-        printf 'Browser sign-in stub\n' >&2
-        touch "$DATALENS_TEST_LOGIN_MARKER"
-        ;;
-    *) exit 11 ;;
-esac
+	t.Setenv("PATH", dir)
+	const script = `#!/bin/sh
+if [ "$*" = "iam create-token --profile=cloud-work" ]; then
+    exit 9
+fi
+printf '%s\n' "$*" > "$DATALENS_TEST_UNEXPECTED_YC"
+exit 10
 `
 	if err := os.WriteFile(yc, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		assertJobAPIHeaders(t, r)
-		switch r.URL.Path {
-		case "/rpc/parseLakehouseJobConfig":
-			return jobHTTPResponse(200, "{}"), nil
-		case "/rpc/createLakehouseJob":
-			return jobHTTPResponse(200, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
-		}
-		t.Fatalf("unexpected request %s", r.URL)
-		return nil, nil
-	})
-	options := mockJobOptions(t, "", []string{yc, "iam", "create-token", "--profile=cloud-work"}, transport)
-	options.IsTerminal = func(io.Reader) bool { return true }
-	path := createJobYAML(t, "cmd: date\n")
-	result := execute(t.Context(), options, jobArgs(path, "--non-interactive", "--format=json")...)
-	assertFailure(t, result, 3, "AUTH_TOKEN_COMMAND_FAILED")
-	if _, err := os.Stat(state); !os.IsNotExist(err) {
-		t.Fatalf("noninteractive command triggered sign-in: %v", err)
-	}
-	result = execute(t.Context(), options, jobArgs(path)...)
-	if result.code != 0 || !strings.Contains(result.stdout, "Created Job created-job.") || !strings.Contains(result.stderr, "Browser sign-in stub") {
-		t.Fatalf("interactive sign-in did not resume creation: %#v", result)
+	for _, test := range []struct {
+		name         string
+		tokenCommand []string
+		wantError    string
+	}{
+		{
+			name:      "missing token source",
+			wantError: "Pass --auth-token, configure a profile token command, or set DATALENS_TOKEN or DATALENS_TOKEN_PATH.",
+		},
+		{
+			name:         "failed profile token command",
+			tokenCommand: []string{yc, "iam", "create-token", "--profile=cloud-work"},
+			wantError:    "The profile token command failed (exit code 9).",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			unexpectedCall := filepath.Join(t.TempDir(), "unexpected-yc-call")
+			t.Setenv("DATALENS_TEST_UNEXPECTED_YC", unexpectedCall)
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				t.Fatalf("unexpected request %s", r.URL)
+				return nil, nil
+			})
+			options := mockJobOptions(t, "", test.tokenCommand, transport)
+			lookupEnv := options.LookupEnv
+			options.LookupEnv = func(name string) string {
+				if name == "DATALENS_TOKEN" {
+					return ""
+				}
+				return lookupEnv(name)
+			}
+			options.IsTerminal = func(io.Reader) bool { return true }
+			result := execute(t.Context(), options, jobArgs(createJobYAML(t, "cmd: date\n"))...)
+			if _, err := os.Stat(unexpectedCall); !os.IsNotExist(err) {
+				t.Fatalf("command tried to fall back to yc: %v", err)
+			}
+			if result.code != 3 || result.stdout != "" || !strings.Contains(result.stderr, test.wantError) {
+				t.Fatalf("unexpected auth result: %#v", result)
+			}
+		})
 	}
 }
 

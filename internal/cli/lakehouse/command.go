@@ -7,9 +7,8 @@ import (
 )
 
 type Session struct {
-	Client      api.LakehouseClient
-	Output      output.Writer
-	Interactive bool
+	Client api.LakehouseClient
+	Output output.Writer
 }
 
 func NewCommand(openSession func(*cobra.Command) (Session, error)) *cobra.Command {

@@ -199,10 +199,11 @@ Run `make check` for formatting and vet, `make test` for Go tests with the race 
 
 ### Create a Lakehouse Job
 
-The experimental Jobs command uses a draft HTTP contract. Select a Cloud profile configured with the HTTPS endpoint of a development API or mock.
+The experimental Jobs command uses a draft HTTP contract. Select a Cloud profile configured with the HTTPS endpoint of a development API or mock. For a manual run, pass an IAM token in `--auth-token`. If you already have an authenticated `yc` profile, you can get a token with `yc iam create-token`.
 
 ```sh
-datalens lakehouse jobs create --profile=work --config=jobs/example.yaml \
+datalens lakehouse jobs create --profile=work --auth-token="$IAM_TOKEN" \
+  --config=jobs/example.yaml \
   --collection-id=COLLECTION_ID --cloud-environment-id=CLOUD_ENVIRONMENT_ID \
   --name="Example Job"
 ```
@@ -211,7 +212,7 @@ Use `--name` to name the Job and `--description` to add an optional description.
 
 The command waits for the creation operation. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
 
-For interactive Cloud sign-in, the CLI runs `yc init` when it needs to obtain a new IAM token through `yc`. Complete sign-in in the browser to resume Job creation. If the token command selects a `yc` profile, sign-in uses that same profile. For CI, provide a token source and use `--non-interactive`.
+You can also use any of the [standard token sources](#profiles-and-authentication), such as a token command configured in the selected profile.
 
 The mock API exposes `parseLakehouseJobConfig`, `createLakehouseJob` and `getLakehouseOperation` as RPC actions. To request uploads, the mock Create action returns HTTP 412 with code `FILE_UPLOADS_REQUIRED` and `details.fileUploads`. Each entry contains `sha256`, `presignedUrl` and `requiredHeaders`.
 

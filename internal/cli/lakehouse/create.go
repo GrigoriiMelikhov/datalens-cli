@@ -38,7 +38,7 @@ func createJobCommand(openSession func(*cobra.Command) (Session, error)) *cobra.
 	flags.StringVar(&request.CloudEnvironmentID, "cloud-environment-id", "", "Cloud environment ID (required)")
 	flags.StringVar(&request.Name, "name", "", "Job name (required)")
 	flags.StringVar(&request.Description, "description", "", "Optional Job description")
-	flags.Duration("timeout", 10*time.Minute, "Time limit for browser sign-in, uploads, and Job creation")
+	flags.Duration("timeout", 10*time.Minute, "Time limit for authentication, uploads, and Job creation")
 	return create
 }
 
@@ -91,11 +91,11 @@ func (s Session) createJob(
 	request api.CreateJobRequest,
 	base string,
 ) error {
-	declarations, err := s.parseJobConfig(cmd, request.YAMLConfig)
+	ctx := cmd.Context()
+	declarations, err := s.Client.ParseJobConfig(ctx, request.YAMLConfig)
 	if err != nil {
 		return err
 	}
-	ctx := cmd.Context()
 	files, err := prepareJobFiles(ctx, base, declarations)
 	if err != nil {
 		return err
