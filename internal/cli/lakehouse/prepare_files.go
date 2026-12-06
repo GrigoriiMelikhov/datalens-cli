@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,8 @@ const (
 	maxJobFileSize  = 5<<30 - 1
 	maxJobFilesSize = 10 << 30
 )
+
+var errJobFileTooLarge = errors.New("the prepared file must be smaller than 5 GiB")
 
 type preparedJobFile struct {
 	api.JobFileMetadata
@@ -120,6 +123,9 @@ func snapshotJobFile(
 	if isUnsupportedJobFileType(info, module) {
 		return preparedJobFile{}, fmt.Errorf("expected a regular file or, for a local module, a directory")
 	}
+	if isOversizedJobFile(info) {
+		return preparedJobFile{}, errJobFileTooLarge
+	}
 	file, err := os.CreateTemp(snapshotDir, "file-")
 	if err != nil {
 		return preparedJobFile{}, err
@@ -153,6 +159,10 @@ func isUnsupportedJobFileType(info fs.FileInfo, module bool) bool {
 	return !info.Mode().IsRegular() && !(module && info.IsDir())
 }
 
+func isOversizedJobFile(info fs.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() > maxJobFileSize
+}
+
 func needsModuleZip(
 	path string,
 	info fs.FileInfo,
@@ -172,7 +182,7 @@ func (w *jobFileWriter) Write(data []byte) (int, error) {
 		return 0, err
 	}
 	if w.size+int64(len(data)) > maxJobFileSize {
-		return 0, fmt.Errorf("the prepared file must be smaller than 5 GiB")
+		return 0, errJobFileTooLarge
 	}
 	n, err := w.target.Write(data)
 	w.size += int64(n)

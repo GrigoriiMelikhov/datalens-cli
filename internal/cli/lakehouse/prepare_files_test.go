@@ -2,6 +2,7 @@ package lakehouse
 
 import (
 	"archive/zip"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -129,6 +130,32 @@ func TestSnapshotJobModuleSkipsOnlyItsSnapshotDirectory(t *testing.T) {
 	want := []string{"project/data.csv", "project/other/" + snapshotName + "/keep.py"}
 	if !slices.Equal(names, want) {
 		t.Errorf("ZIP entries = %v, want %v", names, want)
+	}
+}
+
+func TestSnapshotJobFileRejectsOversizeBeforeCreatingTheCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sparse files created by os.Truncate")
+	}
+	rootPath := t.TempDir()
+	const name = "large.csv"
+	filename := filepath.Join(rootPath, name)
+	if err := os.WriteFile(filename, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filename, maxJobFileSize+1); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	snapshotDir := filepath.Join(t.TempDir(), "missing")
+	_, err = snapshotJobFile(t.Context(), root, snapshotDir, name, false)
+	if !errors.Is(err, errJobFileTooLarge) {
+		t.Fatalf("snapshot error = %v, want the size limit error before creating a copy", err)
 	}
 }
 
