@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/config"
 	"github.com/datalens-tech/datalens-cli/internal/output"
@@ -75,5 +78,28 @@ func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 				t.Fatalf("expected ordinary HTTP diagnostics, got %#v", err)
 			}
 		})
+	}
+}
+
+func TestLakehouseCreateStalledPreconditionKeepsHTTPError(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("X-Request-Id", "request-id")
+		writer.WriteHeader(http.StatusPreconditionFailed)
+		writer.(http.Flusher).Flush()
+		<-request.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := LakehouseClient{
+		Profile:       config.Profile{Installation: "cloud", OrganizationID: "org", APIEndpoint: server.URL},
+		Transport:     server.Client().Transport,
+		ExplicitToken: new("test-token"),
+	}
+	_, err := client.CreateJob(ctx, CreateJobRequest{}, "test-creation-key")
+	var failure *output.Error
+	if !errors.As(err, &failure) || failure.Code != "API_ERROR" ||
+		failure.HTTPStatus != http.StatusPreconditionFailed || failure.RequestID != "request-id" {
+		t.Fatalf("expected HTTP 412 with request ID before the command timeout, got %v", err)
 	}
 }

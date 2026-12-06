@@ -40,10 +40,7 @@ func readHTTPError(ctx context.Context, resp *http.Response, cancelRequest conte
 	if resp.ContentLength > limit {
 		return failure
 	}
-	// Once the status is known, a stalled diagnostic body should not hold up the command.
-	timer := time.AfterFunc(time.Second, cancelRequest)
-	defer timer.Stop()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	data, err := readHTTPErrorBody(resp.Body, limit, cancelRequest)
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
@@ -51,6 +48,17 @@ func readHTTPError(ctx context.Context, resp *http.Response, cancelRequest conte
 		decodeHTTPErrorDetails(data, credential, failure)
 	}
 	return failure
+}
+
+func readHTTPErrorBody(
+	body io.Reader,
+	limit int64,
+	cancelRequest context.CancelFunc,
+) ([]byte, error) {
+	// Once the status is known, a stalled error body should not hold up the command.
+	timer := time.AfterFunc(time.Second, cancelRequest)
+	defer timer.Stop()
+	return io.ReadAll(io.LimitReader(body, limit+1))
 }
 
 func setHTTPErrorMetadata(resp *http.Response, credential string, failure *output.Error) {

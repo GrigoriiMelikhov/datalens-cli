@@ -158,7 +158,7 @@ func (client LakehouseClient) callCreateJob(
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusPreconditionFailed {
-		return nil, readCreateJobPrecondition(ctx, response, token)
+		return nil, readCreateJobPrecondition(ctx, response, cancelRequest, token)
 	}
 	return readRPCResponse(ctx, response, cancelRequest, token)
 }
@@ -166,6 +166,7 @@ func (client LakehouseClient) callCreateJob(
 func readCreateJobPrecondition(
 	ctx context.Context,
 	response *http.Response,
+	cancelRequest context.CancelFunc,
 	token string,
 ) error {
 	const maxUploadRequirementsSize = 16 << 20
@@ -174,7 +175,7 @@ func readCreateJobPrecondition(
 	if response.ContentLength > maxUploadRequirementsSize {
 		return failure
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxUploadRequirementsSize+1))
+	data, err := readHTTPErrorBody(response.Body, maxUploadRequirementsSize, cancelRequest)
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
