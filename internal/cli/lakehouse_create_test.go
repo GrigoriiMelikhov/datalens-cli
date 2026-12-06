@@ -3,9 +3,11 @@ package cli_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli"
@@ -226,6 +229,94 @@ func TestLakehouseCreateErrors(t *testing.T) {
 			if result.stdout != "" || !strings.Contains(result.stderr, test.wantMessage) {
 				t.Fatalf("unexpected output: %#v", result)
 			}
+		})
+	}
+}
+
+func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const pending = `{"id":"operation","done":false}`
+		var polls []time.Duration
+		var createCalls int
+		start := time.Now()
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			switch request.URL.Path {
+			case "/rpc/parseLakehouseJobConfig":
+				return jobHTTPResponse(http.StatusOK, `{}`), nil
+			case "/rpc/createLakehouseJob":
+				createCalls++
+				return jobHTTPResponse(http.StatusOK, pending), nil
+			case "/rpc/getLakehouseOperation":
+				assertJSONRequest(t, request, map[string]any{"operationId": "operation"})
+				polls = append(polls, time.Since(start))
+				switch len(polls) {
+				case 1:
+					return nil, errors.New("network unavailable")
+				case 2:
+					return jobHTTPResponse(http.StatusTooManyRequests, `{}`), nil
+				case 3, 4, 5:
+					return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+				case 6:
+					return jobHTTPResponse(http.StatusOK, pending), nil
+				case 7:
+					return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+				}
+			}
+			t.Fatalf("unexpected request %s", request.URL)
+			return nil, nil
+		}))
+		result := execute(t.Context(), options, jobArgs(createJobYAML(t, "cmd: date\n"), "--format=json")...)
+		assertCreatedJob(t, result)
+		wantPolls := []time.Duration{time.Second, 3 * time.Second, 7 * time.Second, 15 * time.Second, 25 * time.Second, 35 * time.Second, 36 * time.Second}
+		if createCalls != 1 || !reflect.DeepEqual(polls, wantPolls) {
+			t.Errorf("Create called %d times, status polled at %v, want one Create and polls at %v", createCalls, polls, wantPolls)
+		}
+	})
+}
+
+func TestLakehouseCreateReportsOperationIDOnWaitFailure(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		status    int
+		interrupt bool
+		wantCode  string
+		exitCode  int
+		wantPolls int
+	}{
+		{name: "permanent error", status: http.StatusForbidden, wantCode: "API_ERROR", exitCode: 1, wantPolls: 1},
+		{name: "timeout during retries", status: http.StatusServiceUnavailable, wantCode: "TIMEOUT", exitCode: 1, wantPolls: 2},
+		{name: "interrupted", interrupt: true, wantCode: "INTERRUPTED", exitCode: 130, wantPolls: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				polls := 0
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+					switch request.URL.Path {
+					case "/rpc/parseLakehouseJobConfig":
+						return jobHTTPResponse(http.StatusOK, `{}`), nil
+					case "/rpc/createLakehouseJob":
+						return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false}`), nil
+					case "/rpc/getLakehouseOperation":
+						polls++
+						if test.interrupt {
+							cancel()
+							return nil, context.Canceled
+						}
+						return jobHTTPResponse(test.status, `{}`), nil
+					default:
+						t.Fatalf("unexpected request %s", request.URL)
+						return nil, nil
+					}
+				}))
+				result := execute(ctx, options, jobArgs(createJobYAML(t, "cmd: date\n"), "--format=json", "--timeout=4s")...)
+				assertFailure(t, result, test.exitCode, test.wantCode)
+				failure := document(t, result.stderr)["error"].(map[string]any)
+				if failure["operationId"] != "operation" || polls != test.wantPolls {
+					t.Errorf("error = %v, polls = %d, want operationId and %d polls", failure, polls, test.wantPolls)
+				}
+			})
 		})
 	}
 }

@@ -35,6 +35,6 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 	}
 	return lakehouse.Session{
 		Client: client,
-		Output: a.writer,
+		Output: &a.writer,
 	}, nil
 }

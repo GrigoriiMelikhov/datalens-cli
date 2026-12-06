@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,11 +109,13 @@ func (s Session) createJob(
 	if err != nil {
 		return err
 	}
-	if operation.ID != "" && !operation.Done && s.Output.Format == "text" {
-		cmd.PrintErrf("Waiting for Job creation (operation %q).\n", operation.ID)
+	operationID := strings.TrimSpace(operation.ID)
+	if operationID != "" && !operation.Done && s.Output.Format == "text" {
+		cmd.PrintErrf("Waiting for Job creation (operation %q).\n", operationID)
 	}
 	result, err := waitForJob(ctx, s.Client, operation)
 	if err != nil {
+		s.Output.ErrorOperationID = operationID
 		return err
 	}
 	return s.Output.Result(result, fmt.Sprintf("Created Job %s.\n", result.JobID))
@@ -160,26 +163,16 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 	if strings.TrimSpace(id) == "" {
 		return createdJob{}, badJobOperation()
 	}
-	for !operation.Done {
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return createdJob{}, context.Cause(ctx)
-		case <-timer.C:
-		}
+	if !operation.Done {
 		var err error
-		operation, err = client.GetOperation(ctx, id)
+		operation, err = pollJobOperation(ctx, client, id)
 		if err != nil {
 			return createdJob{}, err
-		}
-		if operation.ID != id {
-			return createdJob{}, badJobOperation()
 		}
 	}
 	if operation.Error != nil {
 		return createdJob{}, &output.Error{
-			Code: "JOB_CREATE_FAILED", Message: fmt.Sprintf("Job creation failed (operation %q).", id),
+			Code: "JOB_CREATE_FAILED", Message: "Job creation failed.",
 			APIMessage: strings.Join(strings.Fields(operation.Error.Message), " "), ExitCode: 1,
 		}
 	}
@@ -187,6 +180,56 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 		return createdJob{}, badJobOperation()
 	}
 	return createdJob{JobID: operation.Response.ID, OperationID: id}, nil
+}
+
+func pollJobOperation(
+	ctx context.Context,
+	client api.LakehouseClient,
+	operationID string,
+) (api.JobOperation, error) {
+	const pollInterval = time.Second
+	const maxRetryDelay = 10 * time.Second
+	delay := pollInterval
+	for {
+		if err := waitForJobPoll(ctx, delay); err != nil {
+			return api.JobOperation{}, err
+		}
+		operation, err := client.GetOperation(ctx, operationID)
+		if err != nil {
+			if cannotRetryJobPoll(err) {
+				return api.JobOperation{}, err
+			}
+			delay = min(delay*2, maxRetryDelay)
+			continue
+		}
+		if operation.ID != operationID {
+			return api.JobOperation{}, badJobOperation()
+		}
+		if operation.Done {
+			return operation, nil
+		}
+		delay = pollInterval
+	}
+}
+
+func waitForJobPoll(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return context.Cause(ctx)
+}
+
+func cannotRetryJobPoll(err error) bool {
+	var failure *output.Error
+	if !errors.As(err, &failure) {
+		return true
+	}
+	return !(failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
+		failure.HTTPStatus == http.StatusTooManyRequests ||
+		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600))
 }
 
 func badJobOperation() error {

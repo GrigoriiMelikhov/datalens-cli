@@ -7,18 +7,20 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 type Error struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	ExitCode   int    `json:"-"`
-	HTTPStatus int    `json:"httpStatus,omitempty"`
-	APICode    string `json:"apiCode,omitempty"`
-	APIMessage string `json:"apiMessage,omitempty"`
-	RequestID  string `json:"requestId,omitempty"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	ExitCode    int    `json:"-"`
+	HTTPStatus  int    `json:"httpStatus,omitempty"`
+	APICode     string `json:"apiCode,omitempty"`
+	APIMessage  string `json:"apiMessage,omitempty"`
+	RequestID   string `json:"requestId,omitempty"`
+	OperationID string `json:"operationId,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -28,6 +30,9 @@ func (e *Error) Error() string {
 	}
 	if e.RequestID != "" {
 		message += " (request ID: " + e.RequestID + ")"
+	}
+	if e.OperationID != "" {
+		message += " (operation ID: " + strconv.Quote(e.OperationID) + ")"
 	}
 	return message
 }
@@ -39,10 +44,11 @@ type Diagnostics struct {
 }
 
 type Writer struct {
-	Out         io.Writer
-	Err         io.Writer
-	Format      string
-	Diagnostics *Diagnostics
+	Out              io.Writer
+	Err              io.Writer
+	Format           string
+	Diagnostics      *Diagnostics
+	ErrorOperationID string
 }
 
 func (w Writer) APIResult(result json.RawMessage) error {
@@ -159,6 +165,11 @@ func (w Writer) Result(value any, text string) error {
 func (w Writer) Failure(failure *Error) error {
 	if failure == nil {
 		return errors.New("failure must not be nil")
+	}
+	if w.ErrorOperationID != "" {
+		withOperation := *failure
+		withOperation.OperationID = w.ErrorOperationID
+		failure = &withOperation
 	}
 	switch w.Format {
 	case "", "text":

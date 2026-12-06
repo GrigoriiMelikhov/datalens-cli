@@ -210,7 +210,7 @@ datalens lakehouse jobs create --profile=work --auth-token="$IAM_TOKEN" \
 
 Use `--name` to name the Job and `--description` to add an optional description. The CLI resolves file paths from the YAML file's directory. It packs local Python modules into ZIP archives and uploads only the missing files requested by the API. If uploads are required, the CLI retries creation with the same automatically generated idempotency key.
 
-The command waits for the creation operation. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
+The command waits for the creation operation and retries temporary polling failures within the command timeout. If waiting fails, the error includes the operation ID when available. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
 
 You can also use any of the [standard token sources](#profiles-and-authentication), such as a token command configured in the selected profile.
 
