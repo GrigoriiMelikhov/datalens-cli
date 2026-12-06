@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -109,15 +110,14 @@ func snapshotJobFile(
 	path string,
 	module bool,
 ) (preparedJobFile, error) {
-	if strings.TrimSpace(path) == "" || !filepath.IsLocal(path) {
+	if isInvalidJobFilePath(path) {
 		return preparedJobFile{}, fmt.Errorf("expected a path relative to the YAML directory")
 	}
-	name := filepath.Clean(path)
-	info, err := root.Stat(name)
+	info, err := root.Stat(path)
 	if err != nil {
 		return preparedJobFile{}, err
 	}
-	if !info.Mode().IsRegular() && !(module && info.IsDir()) {
+	if isUnsupportedJobFileType(info, module) {
 		return preparedJobFile{}, fmt.Errorf("expected a regular file or, for a local module, a directory")
 	}
 	file, err := os.CreateTemp(dir, "file-")
@@ -128,10 +128,10 @@ func snapshotJobFile(
 
 	hash := sha256.New()
 	writer := &jobFileWriter{ctx: ctx, target: io.MultiWriter(file, hash)}
-	if module && (info.IsDir() || !strings.EqualFold(filepath.Ext(name), ".zip")) {
-		err = writeModuleZip(root, name, writer)
+	if needsModuleZip(path, info, module) {
+		err = writeModuleZip(root, path, info.IsDir(), writer)
 	} else {
-		err = copyJobFile(root, name, writer)
+		err = copyJobFile(root, path, writer)
 	}
 	if err != nil {
 		return preparedJobFile{}, err
@@ -143,6 +143,22 @@ func snapshotJobFile(
 		JobFileMetadata: api.JobFileMetadata{Path: path, SHA256: hex.EncodeToString(hash.Sum(nil)), SizeBytes: writer.size},
 		filename:        file.Name(),
 	}, nil
+}
+
+func isInvalidJobFilePath(path string) bool {
+	return strings.TrimSpace(path) == "" || !filepath.IsLocal(path)
+}
+
+func isUnsupportedJobFileType(info fs.FileInfo, module bool) bool {
+	return !info.Mode().IsRegular() && !(module && info.IsDir())
+}
+
+func needsModuleZip(
+	path string,
+	info fs.FileInfo,
+	module bool,
+) bool {
+	return module && (info.IsDir() || !strings.EqualFold(filepath.Ext(path), ".zip"))
 }
 
 type jobFileWriter struct {
@@ -180,36 +196,69 @@ func copyJobFile(root *os.Root, name string, writer io.Writer) error {
 	return err
 }
 
-func writeModuleZip(root *os.Root, name string, target io.Writer) error {
+func writeModuleZip(
+	root *os.Root,
+	modulePath string,
+	directory bool,
+	target io.Writer,
+) error {
 	archive := zip.NewWriter(target)
-	err := fs.WalkDir(root.FS(), filepath.ToSlash(name), func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		if !entry.Type().IsRegular() {
-			return fmt.Errorf("non-regular module entry %q", path)
-		}
-		relative, err := filepath.Rel(name, filepath.FromSlash(path))
-		if err != nil {
-			return err
-		}
-		moduleName := filepath.Base(name)
-		if name == "." {
-			moduleName = filepath.Base(root.Name())
-		}
-		header := &zip.FileHeader{
-			Name: filepath.ToSlash(filepath.Join(moduleName, relative)), Method: zip.Store,
-			Modified: time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC),
-		}
-		header.SetMode(0644)
-		writer, err := archive.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-		return copyJobFile(root, filepath.FromSlash(path), writer)
-	})
+	var err error
+	if directory {
+		err = addModuleDirectoryToZip(root, modulePath, archive)
+	} else {
+		err = addModuleFileToZip(root, modulePath, filepath.Base(modulePath), archive)
+	}
 	if err != nil {
 		return err
 	}
 	return archive.Close()
+}
+
+func addModuleDirectoryToZip(
+	root *os.Root,
+	modulePath string,
+	archive *zip.Writer,
+) error {
+	moduleRoot, err := root.OpenRoot(modulePath)
+	if err != nil {
+		return err
+	}
+	defer moduleRoot.Close()
+
+	// Use the cleaned path only to name the top-level directory in the ZIP.
+	name := filepath.Clean(modulePath)
+	if name == "." {
+		name = root.Name()
+	}
+	moduleName := filepath.Base(name)
+	return fs.WalkDir(moduleRoot.FS(), ".", func(relativePath string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		entryName := path.Join(moduleName, relativePath)
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("non-regular module entry %q", entryName)
+		}
+		return addModuleFileToZip(moduleRoot, filepath.FromSlash(relativePath), entryName, archive)
+	})
+}
+
+func addModuleFileToZip(
+	root *os.Root,
+	filePath string,
+	entryName string,
+	archive *zip.Writer,
+) error {
+	header := &zip.FileHeader{
+		Name:     entryName,
+		Method:   zip.Store,
+		Modified: time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC),
+	}
+	header.SetMode(0644)
+	writer, err := archive.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	return copyJobFile(root, filePath, writer)
 }
