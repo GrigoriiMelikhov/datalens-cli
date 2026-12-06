@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
+
+	"github.com/datalens-tech/datalens-cli/internal/api"
 )
 
 func TestSnapshotJobFileUsesFilesystemPaths(t *testing.T) {
@@ -73,6 +76,60 @@ func TestSnapshotJobFileUsesFilesystemPaths(t *testing.T) {
 			t.Fatal("accepted a path that follows a symlink outside the YAML directory")
 		}
 	})
+}
+
+func TestSnapshotJobModuleSkipsOnlyItsSnapshotDirectory(t *testing.T) {
+	rootPath := filepath.Join(t.TempDir(), "project")
+	tempPath := filepath.Join(rootPath, "temp")
+	if err := os.MkdirAll(tempPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tempPath)
+	t.Setenv("TMP", tempPath)
+	if err := os.WriteFile(filepath.Join(rootPath, "data.csv"), []byte("input"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareJobFiles(t.Context(), rootPath, api.JobFileDeclarations{
+		InputFiles: []api.FileDeclaration{{Path: "data.csv"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.close()
+	if filepath.Dir(prepared.dir) != tempPath {
+		t.Fatalf("snapshot directory %q is outside the test temp directory %q", prepared.dir, tempPath)
+	}
+
+	snapshotName := filepath.Base(prepared.dir)
+	otherDir := filepath.Join(rootPath, "other", snapshotName)
+	if err := os.MkdirAll(otherDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherDir, "keep.py"), []byte("x = 1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	module, err := snapshotJobFile(t.Context(), root, prepared.dir, ".", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.OpenReader(module.filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	var names []string
+	for _, entry := range archive.File {
+		names = append(names, entry.Name)
+	}
+	want := []string{"project/data.csv", "project/other/" + snapshotName + "/keep.py"}
+	if !slices.Equal(names, want) {
+		t.Errorf("ZIP entries = %v, want %v", names, want)
+	}
 }
 
 func readJobSnapshot(t *testing.T, filename, zipEntry string) string {

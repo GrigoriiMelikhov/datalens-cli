@@ -106,7 +106,7 @@ func (preparedFiles *preparedJobFiles) prepare(
 func snapshotJobFile(
 	ctx context.Context,
 	root *os.Root,
-	dir string,
+	snapshotDir string,
 	path string,
 	module bool,
 ) (preparedJobFile, error) {
@@ -120,7 +120,7 @@ func snapshotJobFile(
 	if isUnsupportedJobFileType(info, module) {
 		return preparedJobFile{}, fmt.Errorf("expected a regular file or, for a local module, a directory")
 	}
-	file, err := os.CreateTemp(dir, "file-")
+	file, err := os.CreateTemp(snapshotDir, "file-")
 	if err != nil {
 		return preparedJobFile{}, err
 	}
@@ -129,7 +129,7 @@ func snapshotJobFile(
 	hash := sha256.New()
 	writer := &jobFileWriter{ctx: ctx, target: io.MultiWriter(file, hash)}
 	if needsModuleZip(path, info, module) {
-		err = writeModuleZip(root, path, info.IsDir(), writer)
+		err = writeModuleZip(root, path, snapshotDir, info.IsDir(), writer)
 	} else {
 		err = copyJobFile(root, path, writer)
 	}
@@ -199,13 +199,14 @@ func copyJobFile(root *os.Root, name string, writer io.Writer) error {
 func writeModuleZip(
 	root *os.Root,
 	modulePath string,
+	snapshotDir string,
 	directory bool,
 	target io.Writer,
 ) error {
 	archive := zip.NewWriter(target)
 	var err error
 	if directory {
-		err = addModuleDirectoryToZip(root, modulePath, archive)
+		err = addModuleDirectoryToZip(root, modulePath, snapshotDir, archive)
 	} else {
 		err = addModuleFileToZip(root, modulePath, filepath.Base(modulePath), archive)
 	}
@@ -218,6 +219,7 @@ func writeModuleZip(
 func addModuleDirectoryToZip(
 	root *os.Root,
 	modulePath string,
+	snapshotDir string,
 	archive *zip.Writer,
 ) error {
 	moduleRoot, err := root.OpenRoot(modulePath)
@@ -225,6 +227,10 @@ func addModuleDirectoryToZip(
 		return err
 	}
 	defer moduleRoot.Close()
+	snapshotInfo, err := os.Stat(snapshotDir)
+	if err != nil {
+		return err
+	}
 
 	// Use the cleaned path only to name the top-level directory in the ZIP.
 	name := filepath.Clean(modulePath)
@@ -233,8 +239,11 @@ func addModuleDirectoryToZip(
 	}
 	moduleName := filepath.Base(name)
 	return fs.WalkDir(moduleRoot.FS(), ".", func(relativePath string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
+		if err != nil {
 			return err
+		}
+		if entry.IsDir() {
+			return skipJobSnapshotDirectory(entry, snapshotInfo)
 		}
 		entryName := path.Join(moduleName, relativePath)
 		if !entry.Type().IsRegular() {
@@ -242,6 +251,20 @@ func addModuleDirectoryToZip(
 		}
 		return addModuleFileToZip(moduleRoot, filepath.FromSlash(relativePath), entryName, archive)
 	})
+}
+
+func skipJobSnapshotDirectory(entry fs.DirEntry, snapshotInfo fs.FileInfo) error {
+	if entry.Name() != snapshotInfo.Name() {
+		return nil
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return err
+	}
+	if os.SameFile(info, snapshotInfo) {
+		return fs.SkipDir
+	}
+	return nil
 }
 
 func addModuleFileToZip(
