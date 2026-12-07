@@ -1,4 +1,4 @@
-package jobs
+package jobinstance
 
 import (
 	"fmt"
@@ -7,13 +7,14 @@ import (
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
 var jobArgumentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func executeJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
+func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var jobID string
 	var specs, args []string
 	command := &cobra.Command{
@@ -128,13 +129,13 @@ func executeJob(
 	}
 	id := operation.ID
 	if strings.TrimSpace(id) == "" {
-		return badJobOperation()
+		return jobs.InvalidOperationResponse()
 	}
 	if shouldWaitForJobInstanceID(operation) {
 		if session.Output.Format == "text" {
 			cmd.PrintErrf("Waiting for JobInstance ID (operation %q).\n", id)
 		}
-		operation, err = pollJobOperation(ctx, session.Client, id, shouldWaitForJobInstanceID)
+		operation, err = jobs.PollOperation(ctx, session.Client, id, shouldWaitForJobInstanceID)
 		if err != nil {
 			session.Output.ErrorOperationID = id
 			return err
@@ -160,7 +161,7 @@ func reportJobExecution(session lakehouse.Session, operation api.JobOperation) e
 	instanceID := operation.Metadata.Instance.ID
 	if strings.TrimSpace(instanceID) == "" {
 		session.Output.ErrorOperationID = operation.ID
-		return badJobOperation()
+		return jobs.InvalidOperationResponse()
 	}
 	result := executedJob{JobInstanceID: instanceID, OperationID: operation.ID}
 	return session.Output.Result(result, fmt.Sprintf("Started JobInstance %s (operation ID: %s).\n", instanceID, operation.ID))

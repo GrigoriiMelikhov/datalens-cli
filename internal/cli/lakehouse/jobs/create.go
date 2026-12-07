@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,11 +18,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	maxJobYAMLSize     = 32 << 10
-	jobRequestInterval = time.Second
-	maxJobRetryDelay   = 10 * time.Second
-)
+const maxJobYAMLSize = 32 << 10
 
 func createJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var request api.CreateJobRequest
@@ -157,16 +152,16 @@ func createJobWithRetry(
 	client api.LakehouseClient,
 	request api.CreateJobRequest,
 ) (api.JobOperation, error) {
-	delay := jobRequestInterval
+	delay := RequestInterval
 	for {
 		operation, err := client.CreateJob(ctx, request)
-		if err == nil || cannotRetryJobRequest(err) {
+		if err == nil || CannotRetryRequest(err) {
 			return operation, err
 		}
-		if err := waitForJobRequest(ctx, delay); err != nil {
+		if err := WaitForRequest(ctx, delay); err != nil {
 			return api.JobOperation{}, err
 		}
-		delay = min(delay*2, maxJobRetryDelay)
+		delay = min(delay*2, MaxRequestRetryDelay)
 	}
 }
 
@@ -186,11 +181,11 @@ type createdJob struct {
 func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.JobOperation) (createdJob, error) {
 	id := operation.ID
 	if strings.TrimSpace(id) == "" {
-		return createdJob{}, badJobOperation()
+		return createdJob{}, InvalidOperationResponse()
 	}
 	if !operation.Done {
 		var err error
-		operation, err = pollJobOperation(ctx, client, id, func(operation api.JobOperation) bool {
+		operation, err = PollOperation(ctx, client, id, func(operation api.JobOperation) bool {
 			return !operation.Done
 		})
 		if err != nil {
@@ -206,61 +201,7 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 		}
 	}
 	if strings.TrimSpace(operation.Response.ID) == "" {
-		return createdJob{}, badJobOperation()
+		return createdJob{}, InvalidOperationResponse()
 	}
 	return createdJob{JobID: operation.Response.ID, OperationID: id}, nil
-}
-
-func pollJobOperation(
-	ctx context.Context,
-	client api.LakehouseClient,
-	operationID string,
-	shouldContinue func(api.JobOperation) bool,
-) (api.JobOperation, error) {
-	delay := jobRequestInterval
-	for {
-		if err := waitForJobRequest(ctx, delay); err != nil {
-			return api.JobOperation{}, err
-		}
-		operation, err := client.GetOperation(ctx, operationID)
-		if err != nil {
-			if cannotRetryJobRequest(err) {
-				return api.JobOperation{}, err
-			}
-			delay = min(delay*2, maxJobRetryDelay)
-			continue
-		}
-		if operation.ID != operationID {
-			return api.JobOperation{}, badJobOperation()
-		}
-		if shouldContinue(operation) {
-			delay = jobRequestInterval
-			continue
-		}
-		return operation, nil
-	}
-}
-
-func waitForJobRequest(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-	}
-	return context.Cause(ctx)
-}
-
-func cannotRetryJobRequest(err error) bool {
-	var failure *output.Error
-	if !errors.As(err, &failure) {
-		return true
-	}
-	return !(failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
-		failure.HTTPStatus == http.StatusTooManyRequests ||
-		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600))
-}
-
-func badJobOperation() error {
-	return &output.Error{Code: "API_INVALID_RESPONSE", Message: "Invalid Lakehouse Job operation response.", ExitCode: 1}
 }
