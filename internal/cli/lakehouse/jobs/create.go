@@ -190,7 +190,9 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 	}
 	if !operation.Done {
 		var err error
-		operation, err = pollJobOperation(ctx, client, id)
+		operation, err = pollJobOperation(ctx, client, id, func(operation api.JobOperation) bool {
+			return !operation.Done
+		})
 		if err != nil {
 			return createdJob{}, err
 		}
@@ -213,6 +215,7 @@ func pollJobOperation(
 	ctx context.Context,
 	client api.LakehouseClient,
 	operationID string,
+	shouldContinue func(api.JobOperation) bool,
 ) (api.JobOperation, error) {
 	delay := jobRequestInterval
 	for {
@@ -230,10 +233,11 @@ func pollJobOperation(
 		if operation.ID != operationID {
 			return api.JobOperation{}, badJobOperation()
 		}
-		if operation.Done {
-			return operation, nil
+		if shouldContinue(operation) {
+			delay = jobRequestInterval
+			continue
 		}
-		delay = jobRequestInterval
+		return operation, nil
 	}
 }
 

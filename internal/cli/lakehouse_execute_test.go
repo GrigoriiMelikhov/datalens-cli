@@ -1,0 +1,177 @@
+package cli_test
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestLakehouseExecuteOverrides(t *testing.T) {
+	specs := []any{"c2-m8", "c4-m16"}
+	arguments := []any{
+		map[string]any{"name": "epochs", "value": "5"},
+		map[string]any{"name": "filter", "value": "type=a,b"},
+	}
+	tests := []struct {
+		name      string
+		flags     []string
+		overrides map[string]any
+	}{
+		{name: "saved configuration"},
+		{
+			name:      "compute specs only",
+			flags:     []string{"--compute-spec=c2-m8,c4-m16"},
+			overrides: map[string]any{"computeSpecifications": specs},
+		},
+		{
+			name:      "repeated compute spec flags",
+			flags:     []string{"--compute-spec=c2-m8", "--compute-spec=c4-m16"},
+			overrides: map[string]any{"computeSpecifications": specs},
+		},
+		{
+			name:      "arguments only",
+			flags:     []string{"--arg", "epochs=5", "--arg", "filter=type=a,b"},
+			overrides: map[string]any{"arguments": arguments},
+		},
+		{
+			name:      "last argument value wins",
+			flags:     []string{"--arg", "epochs=3", "--arg", "filter=type=a,b", "--arg", "epochs=5"},
+			overrides: map[string]any{"arguments": arguments},
+		},
+		{
+			name:      "both",
+			flags:     []string{"--compute-spec=c2-m8, c4-m16", "--arg=epochs=5", "--arg", "filter=type=a,b"},
+			overrides: map[string]any{"computeSpecifications": specs, "arguments": arguments},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			want := map[string]any{"jobId": "saved-job"}
+			if test.overrides != nil {
+				want["overrides"] = test.overrides
+			}
+			calls := 0
+			options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				assertJobAPIHeaders(t, r)
+				if r.URL.Path != "/rpc/executeLakehouseJob" {
+					t.Fatalf("unexpected request %s", r.URL)
+				}
+				assertJSONRequest(t, r, want)
+				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+			}))
+
+			flags := append([]string{"--format=json"}, test.flags...)
+			result := execute(t.Context(), options, executeJobArgs(flags...)...)
+			const wantResult = "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n"
+			if result.code != 0 || result.stdout != wantResult || result.stderr != "" || calls != 1 {
+				t.Fatalf("unexpected execution result after %d calls: %#v", calls, result)
+			}
+		})
+	}
+}
+
+func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
+	var polls int
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		assertJobAPIHeaders(t, r)
+		switch r.URL.Path {
+		case "/rpc/executeLakehouseJob":
+			return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+		case "/rpc/getLakehouseOperation":
+			polls++
+			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
+			if polls == 1 {
+				return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+			}
+			return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	}))
+
+	result := execute(t.Context(), options, executeJobArgs()...)
+	const want = "Started JobInstance instance (operation ID: operation).\n"
+	if result.code != 0 || result.stdout != want || polls != 2 {
+		t.Fatalf("unexpected execution result after %d polls: %#v", polls, result)
+	}
+}
+
+func TestLakehouseExecuteHTTPFailure(t *testing.T) {
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/rpc/executeLakehouseJob" {
+			t.Fatalf("unexpected request %s", r.URL)
+		}
+		return jobHTTPResponse(http.StatusBadRequest, `{"code":"INVALID_ARGUMENT","message":"Unknown compute specification."}`), nil
+	}))
+
+	result := execute(t.Context(), options, executeJobArgs("--format=json", "--compute-spec=unknown")...)
+	assertFailure(t, result, 1, "API_ERROR")
+	failure := document(t, result.stderr)["error"].(map[string]any)
+	if failure["apiCode"] != "INVALID_ARGUMENT" || failure["apiMessage"] != "Unknown compute specification." {
+		t.Fatalf("unexpected error details: %v", failure)
+	}
+}
+
+func TestLakehouseExecuteOperationFailure(t *testing.T) {
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/executeLakehouseJob":
+			return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+		case "/rpc/getLakehouseOperation":
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false,"error":{"message":"Execution rejected."}}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	}))
+
+	result := execute(t.Context(), options, executeJobArgs("--format=json")...)
+	assertFailure(t, result, 1, "JOB_EXECUTE_FAILED")
+	failure := document(t, result.stderr)["error"].(map[string]any)
+	if failure["operationId"] != "operation" || failure["apiMessage"] != "Execution rejected." {
+		t.Fatalf("unexpected error details: %v", failure)
+	}
+}
+
+func TestLakehouseExecuteRequiresInstanceIDInMetadata(t *testing.T) {
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/rpc/executeLakehouseJob" {
+			t.Fatalf("unexpected request %s", r.URL)
+		}
+		return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"returnCode":0}}`), nil
+	}))
+
+	result := execute(t.Context(), options, executeJobArgs("--format=json")...)
+	assertFailure(t, result, 1, "API_INVALID_RESPONSE")
+	failure := document(t, result.stderr)["error"].(map[string]any)
+	if failure["operationId"] != "operation" {
+		t.Fatalf("unexpected error details: %v", failure)
+	}
+}
+
+func TestLakehouseExecuteRejectsInvalidOverrides(t *testing.T) {
+	for _, flag := range []string{
+		"--job-id=", "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
+		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
+	} {
+		t.Run(flag, func(t *testing.T) {
+			options := testOptions(nil)
+			options.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				t.Fatalf("unexpected request %s", r.URL)
+				return nil, nil
+			})
+			result := execute(t.Context(), options, executeJobArgs("--format=json", flag)...)
+			assertFailure(t, result, 2, "INVALID_USAGE")
+		})
+	}
+}
+
+const pendingJobExecution = `{"id":"operation","done":false,"metadata":{"metadata":{"jobId":"saved-job"}}}`
+const acceptedJobExecution = `{"id":"operation","done":false,"metadata":{
+  "@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.ExecuteJobMetadata",
+  "metadata":{"id":"instance","jobId":"saved-job"}}}`
+
+func executeJobArgs(flags ...string) []string {
+	return append([]string{"lakehouse", "jobs", "execute", "--job-id=saved-job"}, flags...)
+}
