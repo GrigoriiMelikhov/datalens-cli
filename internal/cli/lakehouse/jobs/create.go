@@ -162,18 +162,9 @@ type createdJob struct {
 }
 
 func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.JobOperation) (createdJob, error) {
-	id := operation.ID
-	if strings.TrimSpace(id) == "" {
-		return createdJob{}, InvalidOperationResponse()
-	}
-	if !operation.Done {
-		var err error
-		operation, err = PollOperation(ctx, client, id, func(operation api.JobOperation) bool {
-			return !operation.Done
-		})
-		if err != nil {
-			return createdJob{}, err
-		}
+	operation, err := WaitForCompletion(ctx, client, operation)
+	if err != nil {
+		return createdJob{}, err
 	}
 	if operation.Error != nil {
 		return createdJob{}, &output.Error{
@@ -187,5 +178,5 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 	if strings.TrimSpace(operation.Response.ID) == "" {
 		return createdJob{}, InvalidOperationResponse()
 	}
-	return createdJob{JobID: operation.Response.ID, OperationID: id}, nil
+	return createdJob{JobID: operation.Response.ID, OperationID: operation.ID}, nil
 }

@@ -7,6 +7,11 @@ import (
 
 func NewCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	group := lakehouse.NewCommandGroup("jobs", "Manage Lakehouse Jobs")
-	group.AddCommand(createJobCommand(openSession), getJobCommand(openSession), listJobsCommand(openSession))
+	group.AddCommand(
+		createJobCommand(openSession),
+		getJobCommand(openSession),
+		listJobsCommand(openSession),
+		deleteJobCommand(openSession),
+	)
 	return group
 }

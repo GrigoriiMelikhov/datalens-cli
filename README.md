@@ -256,6 +256,16 @@ The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any su
 
 The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
 
+### Delete a Lakehouse Job
+
+```sh
+datalens lakehouse jobs delete JOB_ID --profile=work --confirm=yes
+```
+
+Omit `--confirm=yes` to confirm interactively. The flag is required in scripts and with `--format=json`. The command waits for deletion to finish before reporting success. JSON output contains `jobId` and `operationId`. Errors during the wait include the operation ID if available. Use `--timeout` to change the 10-minute limit. A timeout or interruption stops the CLI's wait.
+
+The mock sends `POST /rpc/deleteLakehouseJob` with `{"jobId":"JOB_ID"}` and expects a Lakehouse operation. The public API v3 schema documents `getLakehouseOperation` for polling. The Delete action and its HTTP error mapping still need verification against the BFF.
+
 ### Architecture
 
 - [cmd/datalens](cmd/datalens) is the process entry point. [internal/cli](internal/cli) defines the Cobra commands and passes the selected profile and command timeout to the API client.

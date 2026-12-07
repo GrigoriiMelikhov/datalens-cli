@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -37,6 +38,22 @@ func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error
 		}
 		delay = min(delay*2, maxRequestRetryDelay)
 	}
+}
+
+func WaitForCompletion(
+	ctx context.Context,
+	client api.LakehouseClient,
+	operation api.JobOperation,
+) (api.JobOperation, error) {
+	if strings.TrimSpace(operation.ID) == "" {
+		return api.JobOperation{}, InvalidOperationResponse()
+	}
+	if operation.Done {
+		return operation, nil
+	}
+	return PollOperation(ctx, client, operation.ID, func(operation api.JobOperation) bool {
+		return !operation.Done
+	})
 }
 
 func PollOperation(
