@@ -1,4 +1,4 @@
-package lakehouse
+package job
 
 import (
 	"github.com/datalens-tech/datalens-cli/internal/api"

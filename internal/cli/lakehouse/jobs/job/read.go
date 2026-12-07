@@ -1,4 +1,4 @@
-package lakehouse
+package job
 
 import (
 	"encoding/json"
