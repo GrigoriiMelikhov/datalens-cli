@@ -92,7 +92,7 @@ The CLI uses the first configured token source. A profile with a token command o
 4. `DATALENS_TOKEN`.
 5. The file named by `DATALENS_TOKEN_PATH`.
 
-The CLI runs a token command directly without a shell. `lakehouse jobs create` runs it once per command invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
+The CLI runs a token command directly without a shell. Each `lakehouse jobs` command runs it once per invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
 
 Use `profiles list` to find a profile with invalid settings. You can delete that profile or continue using another one. To change a profile’s settings, delete it and create it again. Use `datalens profiles delete work --confirm=yes` in scripts. You can delete any profile, including one named `default`. When you delete the active profile, the first remaining profile in alphabetical order becomes active.
 
@@ -224,6 +224,23 @@ The command retries temporary failures when submitting Create or polling the ope
 You can also use any of the [standard token sources](#profiles-and-authentication), such as a token command configured in the selected profile.
 
 The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouseOperation`. It sends `idempotencyKey` in the Create JSON body. When Create returns HTTP 400 with a typed `FileUploadsRequired` detail, the CLI uploads the requested files and sends the same Create request again.
+
+### Get and list Lakehouse Jobs
+
+Use a Cloud profile configured for a development API or mock. Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
+
+```sh
+datalens lakehouse jobs get --profile=work --job-id=JOB_ID
+datalens lakehouse jobs list --profile=work --collection-id=COLLECTION_ID
+```
+
+List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page returns `"jobs":[]` and can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
+
+The read commands are tested against a draft BFF contract. Confirm the following against the published API when it becomes available.
+
+- `getLakehouseJob` takes `{"jobId":"…"}` and returns the Job object directly, with `id`, `name`, `description`, `collectionId`, `cloudEnvironmentId`, `yamlConfig`, `createdById`, `createdAt`, and `files` as applicable.
+- `listLakehouseJobs` takes `{"collectionId":"…"}` with optional numeric `pageSize` and string `pageToken`. It returns an object containing `jobs` and optional `nextPageToken`. Confirm how empty pages and the final token are encoded.
+- Confirm the HTTP status and error payload for an unknown or inaccessible Job. CPL returns `PERMISSION_DENIED` for both. The mock uses HTTP 403 with `code` and `message`, which flow through standard API error handling.
 
 ### Architecture
 

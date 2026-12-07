@@ -14,7 +14,7 @@ type Session struct {
 func NewCommand(openSession func(*cobra.Command) (Session, error)) *cobra.Command {
 	lakehouse := newCommandGroup("lakehouse", "Manage Lakehouse resources")
 	jobs := newCommandGroup("jobs", "Manage Lakehouse Jobs")
-	jobs.AddCommand(createJobCommand(openSession))
+	jobs.AddCommand(createJobCommand(openSession), getJobCommand(openSession), listJobsCommand(openSession))
 	lakehouse.AddCommand(jobs)
 	return lakehouse
 }
