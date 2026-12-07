@@ -24,8 +24,51 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
+const minimalJobYAML = "cmd: date\ncloud-instance-types: [c1.4]\n"
+
+func TestLakehouseCreateResolvesConfigAndFilesThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix symlink resolution for paths containing ..")
+	}
+	base := t.TempDir()
+	const yaml = "cmd: cat data.csv\ncloud-instance-types: [c1.4]\ninputs: [data.csv]\n"
+	const input = "nested data"
+	writeJobTestFile(t, base, "job.yaml", minimalJobYAML)
+	writeJobTestFile(t, base, "data.csv", "root data")
+	writeJobTestFile(t, base, "sub/job.yaml", yaml)
+	writeJobTestFile(t, base, "sub/data.csv", input)
+	if err := os.Mkdir(filepath.Join(base, "sub", "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/child", filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	const configPath = "link/../job.yaml"
+	t.Chdir(base)
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		switch request.URL.Path {
+		case "/rpc/parseLakehouseJobConfig":
+			assertJSONRequest(t, request, map[string]any{"yamlConfig": yaml})
+			return jobHTTPResponse(http.StatusOK, `{"inputFiles":[{"path":"data.csv"}]}`), nil
+		case "/rpc/createLakehouseJob":
+			digest := sha256.Sum256([]byte(input))
+			assertJSONRequest(t, request, map[string]any{
+				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env", "name": "Example Job",
+				"filesMetadata": map[string]any{"inputFiles": []any{map[string]any{
+					"path": "data.csv", "sha256": hex.EncodeToString(digest[:]), "sizeBytes": strconv.Itoa(len(input)),
+				}}},
+			})
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"},"metadata":{}}`), nil
+		default:
+			t.Fatalf("unexpected request %s", request.URL)
+			return nil, nil
+		}
+	}))
+	assertCreatedJob(t, execute(t.Context(), options, jobArgs(configPath, "--format=json")...))
+}
+
 func TestLakehouseCreateWithoutFiles(t *testing.T) {
-	const yaml = "cmd: echo hello\r\n"
+	const yaml = "cmd: echo hello\r\ncloud-instance-types: [c1.4]\r\n"
 	var calls []string
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.URL.Path)
@@ -42,7 +85,7 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 			if key := r.Header.Get("Idempotency-Key"); len(key) != 36 || key[14] != '4' {
 				t.Errorf("expected a generated UUIDv4, got %q", key)
 			}
-			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false})
+			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false, "metadata": map[string]any{}})
 		case "/rpc/getLakehouseOperation":
 			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
 			writeJobJSON(t, w, http.StatusOK, finishedJob())
@@ -192,12 +235,12 @@ func TestLakehouseCreateTimeout(t *testing.T) {
 			case "/rpc/parseLakehouseJobConfig":
 				return jobHTTPResponse(200, "{}"), nil
 			case "/rpc/createLakehouseJob":
-				return jobHTTPResponse(200, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+				return jobHTTPResponse(200, `{"id":"operation","done":true,"response":{"id":"created-job"},"metadata":{}}`), nil
 			}
 			t.Fatalf("unexpected request %s", r.URL)
 			return nil, nil
 		}))
-		args := jobArgs(createJobYAML(t, "cmd: date\n"), "--format=json")
+		args := jobArgs(createJobYAML(t, minimalJobYAML), "--format=json")
 		if test.flag != "" {
 			args = append(args, test.flag)
 		}
@@ -274,7 +317,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 					return nil, nil
 				}
 			}))
-			configPath := createJobYAML(t, "cmd: date\n")
+			configPath := createJobYAML(t, minimalJobYAML)
 			result := execute(t.Context(), options, jobArgs(configPath, "--format=json")...)
 			assertFailure(t, result, 1, "JOB_CREATE_FAILED")
 			failure := document(t, result.stderr)["error"].(map[string]any)
@@ -297,7 +340,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 
 func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const pending = `{"id":"operation","done":false}`
+		const pending = `{"id":"operation","done":false,"metadata":{}}`
 		var polls []time.Duration
 		var createCalls int
 		start := time.Now()
@@ -321,13 +364,13 @@ func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
 				case 6:
 					return jobHTTPResponse(http.StatusOK, pending), nil
 				case 7:
-					return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+					return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"},"metadata":{}}`), nil
 				}
 			}
 			t.Fatalf("unexpected request %s", request.URL)
 			return nil, nil
 		}))
-		result := execute(t.Context(), options, jobArgs(createJobYAML(t, "cmd: date\n"), "--format=json")...)
+		result := execute(t.Context(), options, jobArgs(createJobYAML(t, minimalJobYAML), "--format=json")...)
 		assertCreatedJob(t, result)
 		wantPolls := []time.Duration{time.Second, 3 * time.Second, 7 * time.Second, 15 * time.Second, 25 * time.Second, 35 * time.Second, 36 * time.Second}
 		if createCalls != 1 || !reflect.DeepEqual(polls, wantPolls) {
@@ -359,7 +402,7 @@ func TestLakehouseCreateReportsOperationIDOnWaitFailure(t *testing.T) {
 					case "/rpc/parseLakehouseJobConfig":
 						return jobHTTPResponse(http.StatusOK, `{}`), nil
 					case "/rpc/createLakehouseJob":
-						return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false}`), nil
+						return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false,"metadata":{}}`), nil
 					case "/rpc/getLakehouseOperation":
 						polls++
 						if test.interrupt {
@@ -372,7 +415,7 @@ func TestLakehouseCreateReportsOperationIDOnWaitFailure(t *testing.T) {
 						return nil, nil
 					}
 				}))
-				result := execute(ctx, options, jobArgs(createJobYAML(t, "cmd: date\n"), "--format=json", "--timeout=4s")...)
+				result := execute(ctx, options, jobArgs(createJobYAML(t, minimalJobYAML), "--format=json", "--timeout=4s")...)
 				assertFailure(t, result, test.exitCode, test.wantCode)
 				failure := document(t, result.stderr)["error"].(map[string]any)
 				if failure["operationId"] != "operation" || polls != test.wantPolls {
@@ -400,16 +443,16 @@ func TestLakehouseCreateReusesTokenFromProfileCommand(t *testing.T) {
 		case "/rpc/parseLakehouseJobConfig":
 			return jobHTTPResponse(http.StatusOK, `{}`), nil
 		case "/rpc/createLakehouseJob":
-			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false}`), nil
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false,"metadata":{}}`), nil
 		case "/rpc/getLakehouseOperation":
-			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"},"metadata":{}}`), nil
 		default:
 			t.Fatalf("unexpected request %s", request.URL)
 			return nil, nil
 		}
 	})
 	options := mockJobOptions(t, "", tokenCommand, transport)
-	result := execute(t.Context(), options, jobArgs(createJobYAML(t, "cmd: date\n"))...)
+	result := execute(t.Context(), options, jobArgs(createJobYAML(t, minimalJobYAML))...)
 	if result.code != 0 || result.stdout != "Created Job created-job.\n" {
 		t.Fatalf("unexpected creation result: %#v", result)
 	}
@@ -555,7 +598,9 @@ func writeJobJSON(t *testing.T, w http.ResponseWriter, status int, value any) {
 }
 
 func finishedJob() map[string]any {
-	return map[string]any{"id": "operation", "done": true, "response": map[string]any{"id": "created-job"}}
+	return map[string]any{
+		"id": "operation", "done": true, "response": map[string]any{"id": "created-job"}, "metadata": map[string]any{},
+	}
 }
 
 func assertCreatedJob(t *testing.T, result execution) {

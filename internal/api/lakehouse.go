@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/config"
@@ -175,7 +176,7 @@ func readCreateJobPrecondition(
 	if response.ContentLength > maxUploadRequirementsSize {
 		return failure
 	}
-	data, err := readHTTPErrorBody(response.Body, maxUploadRequirementsSize, cancelRequest)
+	data, err := readUploadRequirementsBody(response.Body, maxUploadRequirementsSize, cancelRequest)
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
@@ -183,10 +184,42 @@ func readCreateJobPrecondition(
 		return failure
 	}
 	if uploadError := decodeUploadRequirements(data); uploadError != nil {
+		if invalid, ok := uploadError.(*output.Error); ok {
+			decodeHTTPErrorDetails(data, token, failure)
+			invalid.HTTPStatus = failure.HTTPStatus
+			invalid.RequestID = failure.RequestID
+		}
 		return uploadError
 	}
 	decodeHTTPErrorDetails(data, token, failure)
 	return failure
+}
+
+const uploadRequirementsIdleTimeout = time.Second
+
+func readUploadRequirementsBody(
+	body io.Reader,
+	limit int64,
+	cancelRequest context.CancelFunc,
+) ([]byte, error) {
+	timer := time.AfterFunc(uploadRequirementsIdleTimeout, cancelRequest)
+	defer timer.Stop()
+	reader := uploadRequirementsReader{body: body, timer: timer}
+	return io.ReadAll(io.LimitReader(reader, limit+1))
+}
+
+type uploadRequirementsReader struct {
+	body  io.Reader
+	timer *time.Timer
+}
+
+func (reader uploadRequirementsReader) Read(buffer []byte) (int, error) {
+	count, err := reader.body.Read(buffer)
+	// Extend the read deadline on progress only while the idle timer is still active.
+	if count > 0 && reader.timer.Stop() {
+		reader.timer.Reset(uploadRequirementsIdleTimeout)
+	}
+	return count, err
 }
 
 func decodeUploadRequirements(data []byte) error {

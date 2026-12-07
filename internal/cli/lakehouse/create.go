@@ -52,11 +52,7 @@ func runCreateJob(
 	if strings.TrimSpace(configPath) == "" || request.RequiredFieldsAreEmpty() {
 		return usageError("Provide nonempty --config, --collection-id, --cloud-environment-id and --name. See 'datalens lakehouse jobs create --help'.")
 	}
-	configPath, err := filepath.Abs(configPath)
-	if err != nil {
-		return usageError("Cannot resolve the YAML configuration path.")
-	}
-	request.YAMLConfig, err = readJobYAML(configPath)
+	yamlConfig, err := readJobYAML(configPath)
 	if err != nil {
 		return err
 	}
@@ -64,7 +60,12 @@ func runCreateJob(
 	if err != nil {
 		return err
 	}
-	return session.createJob(cmd, request, filepath.Dir(configPath))
+	request.YAMLConfig = yamlConfig
+	rootPath, _ := filepath.Split(configPath)
+	if rootPath == "" {
+		rootPath = "."
+	}
+	return session.createJob(cmd, request, rootPath)
 }
 
 func readJobYAML(filename string) (string, error) {
