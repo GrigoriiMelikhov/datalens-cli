@@ -874,6 +874,9 @@ func assertModuleZip(t *testing.T, data []byte) {
 		if entry.Name != want[index] || entry.Modified.Year() != 1980 {
 			t.Errorf("unexpected ZIP entry %s %s", entry.Name, entry.Modified)
 		}
+		if entry.Method != zip.Deflate {
+			t.Errorf("ZIP entry %s compression method = %d, want DEFLATE", entry.Name, entry.Method)
+		}
 		reader, err := entry.Open()
 		if err != nil {
 			t.Fatal(err)

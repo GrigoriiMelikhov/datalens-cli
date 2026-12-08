@@ -284,7 +284,7 @@ func addModuleFileToZip(
 ) error {
 	header := &zip.FileHeader{
 		Name:     entryName,
-		Method:   zip.Store,
+		Method:   zip.Deflate,
 		Modified: time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC),
 	}
 	header.SetMode(0644)
