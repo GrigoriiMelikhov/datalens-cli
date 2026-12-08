@@ -16,13 +16,16 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
+const gatewayUploadDetail = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.FileUploadsRequired"
+
 func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 	const key = "test-creation-key"
-	const uploadDetails = `"details":{"fileUploads":[{"sha256":"file-hash","presignedUrl":"https://storage.example/file"}]}`
-	const uploadCode = `"code":"FILE_UPLOADS_REQUIRED"`
+	const uploadDetails = `"details":{"details":[{"@type":"` + gatewayUploadDetail + `","fileUploads":[{"sha256":"file-hash","presignedUrl":"https://storage.example/file"}]}]}`
+	const uploadCode = `"code":"GATEWAY_REQUEST_ERROR"`
 	profile := config.Profile{Installation: "cloud", OrganizationID: "org"}
 	for _, test := range []struct {
 		name          string
+		status        int
 		body          string
 		create        bool
 		uploads       bool
@@ -40,11 +43,11 @@ func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 			name:          "ordinary RPC returns diagnostics",
 			body:          "{" + uploadCode + "," + uploadDetails + "}",
 			wantCode:      "API_ERROR",
-			wantAPICode:   "FILE_UPLOADS_REQUIRED",
+			wantAPICode:   "GATEWAY_REQUEST_ERROR",
 			wantRequestID: "request-id",
 		},
 		{
-			name:          "other create preconditions return diagnostics",
+			name:          "ordinary bad requests return diagnostics",
 			body:          `{"code":"CLOUD_ENV_NOT_READY","message":"Cloud environment is not ready"}`,
 			create:        true,
 			wantCode:      "API_ERROR",
@@ -52,28 +55,57 @@ func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 			wantRequestID: "request-id",
 		},
 		{
+			name:          "ignores upload fields in an unrelated typed detail",
+			body:          `{"code":"GATEWAY_REQUEST_ERROR","details":{"details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fileUploads":[]}]}}`,
+			create:        true,
+			wantCode:      "API_ERROR",
+			wantAPICode:   "GATEWAY_REQUEST_ERROR",
+			wantRequestID: "request-id",
+		},
+		{
+			name:          "does not recognize upload requirements with the old HTTP status",
+			status:        http.StatusPreconditionFailed,
+			body:          "{" + uploadCode + "," + uploadDetails + "}",
+			create:        true,
+			wantCode:      "API_ERROR",
+			wantAPICode:   "GATEWAY_REQUEST_ERROR",
+			wantRequestID: "request-id",
+		},
+		{
 			name:          "empty upload instructions retain HTTP status and header request ID",
-			body:          `{"code":"FILE_UPLOADS_REQUIRED","details":{"fileUploads":[]}}`,
+			body:          `{"code":"GATEWAY_REQUEST_ERROR","details":{"details":[{"@type":"` + gatewayUploadDetail + `","fileUploads":[]}]}}`,
 			create:        true,
 			wantCode:      "API_INVALID_RESPONSE",
 			wantRequestID: "request-id",
 		},
 		{
 			name:          "malformed upload instructions retain HTTP status and body request ID",
-			body:          `{"code":"FILE_UPLOADS_REQUIRED","requestId":"body-id","details":{"fileUploads":"invalid"}}`,
+			body:          `{"code":"GATEWAY_REQUEST_ERROR","requestId":"body-id","details":{"details":[{"@type":"` + gatewayUploadDetail + `","fileUploads":"invalid"}]}}`,
 			create:        true,
 			wantCode:      "API_INVALID_RESPONSE",
 			wantRequestID: "body-id",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			status := test.status
+			if status == 0 {
+				status = http.StatusBadRequest
+			}
 			transport := exchangeTransport(func(request *http.Request) (*http.Response, error) {
-				_, present := request.Header["Idempotency-Key"]
-				if got := request.Header.Get("Idempotency-Key"); test.create != present || (present && got != key) {
+				var payload struct {
+					IdempotencyKey string `json:"idempotencyKey"`
+				}
+				if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if got := payload.IdempotencyKey; (test.create && got != key) || (!test.create && got != "") {
 					t.Errorf("unexpected idempotency key %q", got)
 				}
+				if keyHeader := request.Header.Get("Idempotency-Key"); keyHeader != "" {
+					t.Errorf("unexpected Idempotency-Key header %q", keyHeader)
+				}
 				return &http.Response{
-					StatusCode: http.StatusPreconditionFailed,
+					StatusCode: status,
 					Header:     http.Header{"X-Request-Id": {"request-id"}},
 					Body:       io.NopCloser(strings.NewReader(test.body)),
 				}, nil
@@ -82,7 +114,7 @@ func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 			var err error
 			if test.create {
 				client := LakehouseClient{Profile: profile, Transport: transport, ExplicitToken: token}
-				_, err = client.CreateJob(t.Context(), CreateJobRequest{}, key)
+				_, err = client.CreateJob(t.Context(), CreateJobRequest{IdempotencyKey: key})
 			} else {
 				_, err = Call(t.Context(), transport, profile, "createLakehouseJob", json.RawMessage("{}"), token, nil, nil)
 			}
@@ -94,7 +126,7 @@ func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 				return
 			}
 			var failure *output.Error
-			if !errors.As(err, &failure) || failure.Code != test.wantCode || failure.HTTPStatus != http.StatusPreconditionFailed ||
+			if !errors.As(err, &failure) || failure.Code != test.wantCode || failure.HTTPStatus != status ||
 				failure.APICode != test.wantAPICode || failure.RequestID != test.wantRequestID {
 				t.Fatalf("expected ordinary HTTP diagnostics, got %#v", err)
 			}
@@ -111,8 +143,8 @@ func TestLakehouseCreateKeepsReadingUploadRequirementsWhileDataArrives(t *testin
 			go func() {
 				defer writer.Close()
 				for _, chunk := range []string{
-					`{"code":"FILE_UPLOADS_REQUIRED",`,
-					`"details":{"fileUploads":[{"sha256":"file-hash","presignedUrl":"https://storage.example/file"}]}}`,
+					`{"code":"GATEWAY_REQUEST_ERROR","details":{"grpcCode":9,`,
+					`"details":[{"@type":"` + gatewayUploadDetail + `","fileUploads":[{"sha256":"file-hash","presignedUrl":"https://storage.example/file"}]}]}}`,
 				} {
 					select {
 					case <-request.Context().Done():
@@ -125,14 +157,14 @@ func TestLakehouseCreateKeepsReadingUploadRequirementsWhileDataArrives(t *testin
 					}
 				}
 			}()
-			return &http.Response{StatusCode: http.StatusPreconditionFailed, Body: body, ContentLength: -1}, nil
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: body, ContentLength: -1}, nil
 		})
 		client := LakehouseClient{
 			Profile:       config.Profile{Installation: "cloud", OrganizationID: "org"},
 			Transport:     transport,
 			ExplicitToken: new("test-token"),
 		}
-		_, err := client.CreateJob(ctx, CreateJobRequest{}, "test-creation-key")
+		_, err := client.CreateJob(ctx, CreateJobRequest{IdempotencyKey: "test-creation-key"})
 		var uploads *UploadsRequired
 		if !errors.As(err, &uploads) || len(uploads.FileUploads) != 1 || uploads.FileUploads[0].SHA256 != "file-hash" {
 			t.Fatalf("expected the complete upload instructions, got %v", err)
@@ -140,10 +172,10 @@ func TestLakehouseCreateKeepsReadingUploadRequirementsWhileDataArrives(t *testin
 	})
 }
 
-func TestLakehouseCreateStalledPreconditionKeepsHTTPError(t *testing.T) {
+func TestLakehouseCreateStalledBadRequestKeepsHTTPError(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("X-Request-Id", "request-id")
-		writer.WriteHeader(http.StatusPreconditionFailed)
+		writer.WriteHeader(http.StatusBadRequest)
 		writer.(http.Flusher).Flush()
 		<-request.Context().Done()
 	}))
@@ -155,10 +187,10 @@ func TestLakehouseCreateStalledPreconditionKeepsHTTPError(t *testing.T) {
 		Transport:     server.Client().Transport,
 		ExplicitToken: new("test-token"),
 	}
-	_, err := client.CreateJob(ctx, CreateJobRequest{}, "test-creation-key")
+	_, err := client.CreateJob(ctx, CreateJobRequest{IdempotencyKey: "test-creation-key"})
 	var failure *output.Error
 	if !errors.As(err, &failure) || failure.Code != "API_ERROR" ||
-		failure.HTTPStatus != http.StatusPreconditionFailed || failure.RequestID != "request-id" {
-		t.Fatalf("expected HTTP 412 with request ID before the command timeout, got %v", err)
+		failure.HTTPStatus != http.StatusBadRequest || failure.RequestID != "request-id" {
+		t.Fatalf("expected HTTP 400 with request ID before the command timeout, got %v", err)
 	}
 }

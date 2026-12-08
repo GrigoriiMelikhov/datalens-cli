@@ -62,6 +62,7 @@ type JobFilesMetadata struct {
 }
 
 type CreateJobRequest struct {
+	IdempotencyKey     string            `json:"idempotencyKey,omitempty"`
 	CollectionID       string            `json:"collectionId"`
 	CloudEnvironmentID string            `json:"cloudEnvironmentId"`
 	Name               string            `json:"name"`
@@ -108,7 +109,6 @@ func (failure OperationError) DisplayMessage(credential string) string {
 	return safeErrorMessage(failure.Message, credential)
 }
 
-// The Jobs action names and HTTP upload details are the proposed wire contract exercised by the mocks.
 func (client LakehouseClient) ParseJobConfig(ctx context.Context, yamlConfig string) (JobFileDeclarations, error) {
 	request := struct {
 		YAMLConfig string `json:"yamlConfig"`
@@ -121,9 +121,8 @@ func (client LakehouseClient) ParseJobConfig(ctx context.Context, yamlConfig str
 func (client LakehouseClient) CreateJob(
 	ctx context.Context,
 	request CreateJobRequest,
-	key string,
 ) (JobOperation, error) {
-	raw, err := client.callCreateJob(ctx, request, key)
+	raw, err := client.callCreateJob(ctx, request)
 	if err != nil {
 		return JobOperation{}, err
 	}
@@ -135,7 +134,6 @@ func (client LakehouseClient) CreateJob(
 func (client LakehouseClient) callCreateJob(
 	ctx context.Context,
 	request CreateJobRequest,
-	key string,
 ) (json.RawMessage, error) {
 	payload, err := json.Marshal(request)
 	if err != nil {
@@ -150,21 +148,18 @@ func (client LakehouseClient) callCreateJob(
 	if err != nil {
 		return nil, err
 	}
-	if key != "" {
-		rpcRequest.Header.Set("Idempotency-Key", key)
-	}
 	response, err := sendRPCRequest(client.Transport, rpcRequest)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusPreconditionFailed {
-		return nil, readCreateJobPrecondition(ctx, response, cancelRequest, token)
+	if response.StatusCode == http.StatusBadRequest {
+		return nil, readCreateJobBadRequest(ctx, response, cancelRequest, token)
 	}
 	return readRPCResponse(ctx, response, cancelRequest, token)
 }
 
-func readCreateJobPrecondition(
+func readCreateJobBadRequest(
 	ctx context.Context,
 	response *http.Response,
 	cancelRequest context.CancelFunc,
@@ -222,19 +217,31 @@ func (reader uploadRequirementsReader) Read(buffer []byte) (int, error) {
 	return count, err
 }
 
+const fileUploadsRequiredTypeURL = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.FileUploadsRequired"
+
 func decodeUploadRequirements(data []byte) error {
 	var body struct {
-		Code    string
-		Details json.RawMessage
+		ErrorDetails struct {
+			TypedDetails []json.RawMessage `json:"details"`
+		} `json:"details"`
 	}
-	if !utf8.Valid(data) || json.Unmarshal(data, &body) != nil || body.Code != "FILE_UPLOADS_REQUIRED" {
+	if !utf8.Valid(data) || json.Unmarshal(data, &body) != nil {
 		return nil
 	}
-	var details UploadsRequired
-	if err := json.Unmarshal(body.Details, &details); err != nil || len(details.FileUploads) == 0 {
-		return invalidLakehouseResponse("file upload instructions")
+	for _, raw := range body.ErrorDetails.TypedDetails {
+		var detail struct {
+			TypeURL string `json:"@type"`
+		}
+		if json.Unmarshal(raw, &detail) != nil || detail.TypeURL != fileUploadsRequiredTypeURL {
+			continue
+		}
+		var requirements UploadsRequired
+		if err := json.Unmarshal(raw, &requirements); err != nil || len(requirements.FileUploads) == 0 {
+			return invalidLakehouseResponse("file upload instructions")
+		}
+		return &requirements
 	}
-	return &details
+	return nil
 }
 
 func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {

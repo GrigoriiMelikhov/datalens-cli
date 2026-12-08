@@ -2,7 +2,9 @@ package lakehouse
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -127,13 +129,13 @@ func TestSnapshotJobModuleSkipsOnlyItsSnapshotDirectory(t *testing.T) {
 	for _, entry := range archive.File {
 		names = append(names, entry.Name)
 	}
-	want := []string{"project/data.csv", "project/other/" + snapshotName + "/keep.py"}
+	want := []string{"data.csv", "other/" + snapshotName + "/keep.py"}
 	if !slices.Equal(names, want) {
 		t.Errorf("ZIP entries = %v, want %v", names, want)
 	}
 }
 
-func TestSnapshotJobFileRejectsOversizeBeforeCreatingTheCopy(t *testing.T) {
+func TestJobPreparationRejectsOversizeBeforeCopying(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires sparse files created by os.Truncate")
 	}
@@ -152,11 +154,24 @@ func TestSnapshotJobFileRejectsOversizeBeforeCreatingTheCopy(t *testing.T) {
 	}
 	defer root.Close()
 
-	snapshotDir := filepath.Join(t.TempDir(), "missing")
-	_, err = snapshotJobFile(t.Context(), root, snapshotDir, name, false)
-	if !errors.Is(err, errJobFileTooLarge) {
-		t.Fatalf("snapshot error = %v, want the size limit error before creating a copy", err)
-	}
+	t.Run("direct file", func(t *testing.T) {
+		snapshotDir := filepath.Join(t.TempDir(), "missing")
+		_, err := snapshotJobFile(t.Context(), root, snapshotDir, name, false)
+		if !errors.Is(err, errJobFileTooLarge) {
+			t.Fatalf("snapshot error = %v, want the size limit error before creating a copy", err)
+		}
+	})
+
+	t.Run("module directory member", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		// If preparation starts copying the member, the writer returns a cancellation error.
+		archive := zip.NewWriter(&jobFileWriter{ctx: ctx, target: io.Discard})
+		err := addModuleDirectoryToZip(root, ".", t.TempDir(), archive)
+		if !errors.Is(err, errJobFileTooLarge) {
+			t.Fatalf("archive error = %v, want the size limit error before copying the member", err)
+		}
+	})
 }
 
 func readJobSnapshot(t *testing.T, filename, zipEntry string) string {

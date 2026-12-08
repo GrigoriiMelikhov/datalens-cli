@@ -18,7 +18,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const maxJobYAMLSize = 32 << 10
+const (
+	maxJobYAMLSize     = 32 << 10
+	jobRequestInterval = time.Second
+	maxJobRetryDelay   = 10 * time.Second
+)
 
 func createJobCommand(openSession func(*cobra.Command) (Session, error)) *cobra.Command {
 	var request api.CreateJobRequest
@@ -128,8 +132,8 @@ func submitJob(
 	request api.CreateJobRequest,
 	files *preparedJobFiles,
 ) (api.JobOperation, error) {
-	key := newJobCreationKey()
-	operation, err := client.CreateJob(ctx, request, key)
+	request.IdempotencyKey = newJobCreationKey()
+	operation, err := createJobWithRetry(ctx, client, request)
 	var pending *api.UploadsRequired
 	if !errors.As(err, &pending) {
 		return operation, err
@@ -137,13 +141,31 @@ func submitJob(
 	if err := files.upload(ctx, client.Transport, pending.FileUploads); err != nil {
 		return api.JobOperation{}, err
 	}
-	operation, err = client.CreateJob(ctx, request, key)
+	operation, err = createJobWithRetry(ctx, client, request)
 	if errors.As(err, &pending) {
 		return api.JobOperation{}, &output.Error{
 			Code: "JOB_UPLOADS_STILL_REQUIRED", Message: "Lakehouse still requires files after upload. Retry Job creation.", ExitCode: 1,
 		}
 	}
 	return operation, err
+}
+
+func createJobWithRetry(
+	ctx context.Context,
+	client api.LakehouseClient,
+	request api.CreateJobRequest,
+) (api.JobOperation, error) {
+	delay := jobRequestInterval
+	for {
+		operation, err := client.CreateJob(ctx, request)
+		if err == nil || cannotRetryJobRequest(err) {
+			return operation, err
+		}
+		if err := waitForJobRequest(ctx, delay); err != nil {
+			return api.JobOperation{}, err
+		}
+		delay = min(delay*2, maxJobRetryDelay)
+	}
 }
 
 func newJobCreationKey() string {
@@ -190,19 +212,17 @@ func pollJobOperation(
 	client api.LakehouseClient,
 	operationID string,
 ) (api.JobOperation, error) {
-	const pollInterval = time.Second
-	const maxRetryDelay = 10 * time.Second
-	delay := pollInterval
+	delay := jobRequestInterval
 	for {
-		if err := waitForJobPoll(ctx, delay); err != nil {
+		if err := waitForJobRequest(ctx, delay); err != nil {
 			return api.JobOperation{}, err
 		}
 		operation, err := client.GetOperation(ctx, operationID)
 		if err != nil {
-			if cannotRetryJobPoll(err) {
+			if cannotRetryJobRequest(err) {
 				return api.JobOperation{}, err
 			}
-			delay = min(delay*2, maxRetryDelay)
+			delay = min(delay*2, maxJobRetryDelay)
 			continue
 		}
 		if operation.ID != operationID {
@@ -211,11 +231,11 @@ func pollJobOperation(
 		if operation.Done {
 			return operation, nil
 		}
-		delay = pollInterval
+		delay = jobRequestInterval
 	}
 }
 
-func waitForJobPoll(ctx context.Context, delay time.Duration) error {
+func waitForJobRequest(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -225,7 +245,7 @@ func waitForJobPoll(ctx context.Context, delay time.Duration) error {
 	return context.Cause(ctx)
 }
 
-func cannotRetryJobPoll(err error) bool {
+func cannotRetryJobRequest(err error) bool {
 	var failure *output.Error
 	if !errors.As(err, &failure) {
 		return true

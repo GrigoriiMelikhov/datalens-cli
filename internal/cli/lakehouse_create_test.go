@@ -21,10 +21,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
 const minimalJobYAML = "cmd: date\ncloud-instance-types: [c1.4]\n"
+const emptyJobFileDeclarations = `{"inputFiles":[],"localModules":[]}`
+const gatewayFileUploadsRequiredType = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.FileUploadsRequired"
 
 func TestLakehouseCreateResolvesConfigAndFilesThroughSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -49,10 +52,10 @@ func TestLakehouseCreateResolvesConfigAndFilesThroughSymlink(t *testing.T) {
 		switch request.URL.Path {
 		case "/rpc/parseLakehouseJobConfig":
 			assertJSONRequest(t, request, map[string]any{"yamlConfig": yaml})
-			return jobHTTPResponse(http.StatusOK, `{"inputFiles":[{"path":"data.csv"}]}`), nil
+			return jobHTTPResponse(http.StatusOK, `{"inputFiles":[{"path":"data.csv","aliases":[]}],"localModules":[]}`), nil
 		case "/rpc/createLakehouseJob":
 			digest := sha256.Sum256([]byte(input))
-			assertJSONRequest(t, request, map[string]any{
+			assertCreateJobJSONRequest(t, request, map[string]any{
 				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env", "name": "Example Job",
 				"filesMetadata": map[string]any{"inputFiles": []any{map[string]any{
 					"path": "data.csv", "sha256": hex.EncodeToString(digest[:]), "sizeBytes": strconv.Itoa(len(input)),
@@ -67,6 +70,64 @@ func TestLakehouseCreateResolvesConfigAndFilesThroughSymlink(t *testing.T) {
 	assertCreatedJob(t, execute(t.Context(), options, jobArgs(configPath, "--format=json")...))
 }
 
+func TestLakehouseCreateUsesSameRootModuleHashForEachConfigPath(t *testing.T) {
+	base := t.TempDir()
+	project := filepath.Join(base, "proj")
+	subdirectory := filepath.Join(project, "sub")
+	if err := os.MkdirAll(subdirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const yaml = "cmd: python a.py\ncloud-instance-types: [c1.4]\nenv:\n  python:\n    local-paths: [.]\n"
+	writeJobTestFile(t, project, "job.yaml", yaml)
+	writeJobTestFile(t, project, "a.py", "print('hello')\n")
+
+	var firstHash string
+	for _, test := range []struct {
+		name       string
+		workingDir string
+		configPath string
+	}{
+		{name: "relative path", workingDir: project, configPath: "job.yaml"},
+		{name: "absolute path", workingDir: base, configPath: filepath.Join(project, "job.yaml")},
+		{name: "relative path from a subdirectory", workingDir: subdirectory, configPath: filepath.Join("..", "job.yaml")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Chdir(test.workingDir)
+			var hash string
+			options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				switch request.URL.Path {
+				case "/rpc/parseLakehouseJobConfig":
+					assertJSONRequest(t, request, map[string]any{"yamlConfig": yaml})
+					return jobHTTPResponse(http.StatusOK, `{"inputFiles":[],"localModules":[{"path":".","aliases":[]}]}`), nil
+				case "/rpc/createLakehouseJob":
+					var body api.CreateJobRequest
+					if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+						t.Fatal(err)
+					}
+					if body.FilesMetadata == nil || len(body.FilesMetadata.LocalModules) != 1 {
+						t.Fatalf("unexpected module metadata: %+v", body.FilesMetadata)
+					}
+					hash = body.FilesMetadata.LocalModules[0].SHA256
+					return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"},"metadata":{}}`), nil
+				default:
+					t.Fatalf("unexpected request %s", request.URL)
+					return nil, nil
+				}
+			}))
+			assertCreatedJob(t, execute(t.Context(), options, jobArgs(test.configPath, "--format=json")...))
+			if len(hash) != 64 {
+				t.Fatalf("invalid module SHA-256: %q", hash)
+			}
+			if firstHash == "" {
+				firstHash = hash
+			}
+			if hash != firstHash {
+				t.Errorf("module SHA-256 = %s, want %s", hash, firstHash)
+			}
+		})
+	}
+}
+
 func TestLakehouseCreateWithoutFiles(t *testing.T) {
 	const yaml = "cmd: echo hello\r\ncloud-instance-types: [c1.4]\r\n"
 	var calls []string
@@ -76,15 +137,12 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 		switch r.URL.Path {
 		case "/rpc/parseLakehouseJobConfig":
 			assertJSONRequest(t, r, map[string]any{"yamlConfig": yaml})
-			writeJobJSON(t, w, http.StatusOK, map[string]any{})
+			writeJobJSON(t, w, http.StatusOK, json.RawMessage(emptyJobFileDeclarations))
 		case "/rpc/createLakehouseJob":
-			assertJSONRequest(t, r, map[string]any{
+			assertCreateJobJSONRequest(t, r, map[string]any{
 				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env",
 				"name": "Example Job", "description": "Example description",
 			})
-			if key := r.Header.Get("Idempotency-Key"); len(key) != 36 || key[14] != '4' {
-				t.Errorf("expected a generated UUIDv4, got %q", key)
-			}
 			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false, "metadata": map[string]any{}})
 		case "/rpc/getLakehouseOperation":
 			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
@@ -129,7 +187,6 @@ env:
 	writeJobTestFile(t, base, "ready.zip", string(readyZip))
 	uploads := make(map[string]string)
 	var firstRequest []byte
-	var firstKey string
 	var moduleHash string
 	var createCalls int
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -140,35 +197,31 @@ env:
 		case "/rpc/parseLakehouseJobConfig":
 			assertJSONRequest(t, r, map[string]any{"yamlConfig": yaml})
 			writeJobJSON(t, w, 200, map[string]any{
-				"inputFiles":   []any{map[string]any{"path": "source.txt", "aliases": []string{"left", "right"}}, map[string]any{"path": "duplicate.txt"}},
-				"localModules": []any{map[string]any{"path": "pkg"}, map[string]any{"path": "ready.zip"}},
+				"inputFiles":   []any{map[string]any{"path": "source.txt", "aliases": []string{"left", "right"}}, map[string]any{"path": "duplicate.txt", "aliases": []string{}}},
+				"localModules": []any{map[string]any{"path": "pkg", "aliases": []string{}}, map[string]any{"path": "ready.zip", "aliases": []string{}}},
 			})
 		case "/rpc/createLakehouseJob":
 			createCalls++
 			got, _ := io.ReadAll(r.Body)
-			key := r.Header.Get("Idempotency-Key")
+			var request map[string]any
+			if err := json.Unmarshal(got, &request); err != nil {
+				t.Errorf("decode Create body: %v", err)
+				return
+			}
+			assertJobIdempotencyKey(t, r, request)
 			if createCalls == 2 {
-				if key != firstKey {
-					t.Error("creation key changed")
-				}
 				if !bytes.Equal(firstRequest, got) || len(uploads) != 2 {
 					t.Errorf("expected the same request after two uploads, got %d uploads and %s", len(uploads), got)
 				}
 				writeJobJSON(t, w, 200, finishedJob())
 				return
 			}
-			if key == "" {
-				t.Error("CLI did not generate a creation key")
-			}
-			firstKey = key
 			firstRequest = got
 			fileUploads, hash := checkJobFileMetadata(t, got, yaml, readyZip, r.Host)
 			moduleHash = hash
 			writeJobTestFile(t, base, "source.txt", "changed after hashing")
 			writeJobTestFile(t, base, "pkg/a.py", "changed after archiving")
-			writeJobJSON(t, w, http.StatusPreconditionFailed, map[string]any{
-				"code": "FILE_UPLOADS_REQUIRED", "details": map[string]any{"fileUploads": fileUploads},
-			})
+			writeJobJSON(t, w, http.StatusBadRequest, gatewayUploadRequirements(fileUploads))
 		case "/put/input", "/put/module":
 			if r.Method != http.MethodPut || r.Header.Get("Authorization") != "" || r.Header.Get("x-amz-meta-test") != "signed" {
 				t.Errorf("unexpected upload request %s %v", r.Method, r.Header)
@@ -198,6 +251,110 @@ env:
 		t.Errorf("ZIP content differed from its submitted hash")
 	}
 	assertModuleZip(t, module)
+}
+
+func TestLakehouseCreateRetriesWithTheSameRequestBeforeAndAfterUploading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const yaml = "cmd: cat data.txt\ncloud-instance-types: [c1.4]\ninputs: [data.txt]\n"
+		const input = "job input"
+		configPath := createJobYAML(t, yaml)
+		writeJobTestFile(t, filepath.Dir(configPath), "data.txt", input)
+		digest := sha256.Sum256([]byte(input))
+		uploadBody, err := json.Marshal(gatewayUploadRequirements([]any{map[string]any{
+			"sha256":          hex.EncodeToString(digest[:]),
+			"presignedUrl":    "https://storage.example/file",
+			"requiredHeaders": map[string]string{},
+		}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var createPayload []byte
+		var createAttempts []time.Duration
+		var uploadCalls int
+		acceptedOperations := make(map[string]map[string]any)
+		start := time.Now()
+		transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			switch request.URL.Path {
+			case "/rpc/parseLakehouseJobConfig":
+				return jobHTTPResponse(http.StatusOK, `{"inputFiles":[{"path":"data.txt","aliases":[]}],"localModules":[]}`), nil
+			case "/file":
+				data, err := io.ReadAll(request.Body)
+				if err != nil || request.Method != http.MethodPut || string(data) != input {
+					t.Fatalf("unexpected upload: %s %q, %v", request.Method, data, err)
+				}
+				uploadCalls++
+				return jobHTTPResponse(http.StatusNoContent, ""), nil
+			case "/rpc/createLakehouseJob":
+				payload, err := io.ReadAll(request.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var body map[string]any
+				if err := json.Unmarshal(payload, &body); err != nil {
+					t.Fatal(err)
+				}
+				key := assertJobIdempotencyKey(t, request, body)
+				createAttempts = append(createAttempts, time.Since(start))
+				switch len(createAttempts) {
+				case 1:
+					createPayload = payload
+					return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+				case 2:
+					if !bytes.Equal(createPayload, payload) {
+						t.Fatal("Create request changed on retry before upload")
+					}
+					return jobHTTPResponse(http.StatusBadRequest, string(uploadBody)), nil
+				}
+				if !bytes.Equal(createPayload, payload) || uploadCalls != 1 {
+					t.Fatalf("Create request changed after upload, or upload count was %d", uploadCalls)
+				}
+				if operation, ok := acceptedOperations[key]; ok {
+					response, err := json.Marshal(operation)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return jobHTTPResponse(http.StatusOK, string(response)), nil
+				}
+				acceptedOperations[key] = finishedJob()
+				return nil, errors.New("connection dropped after accepting Create")
+			default:
+				t.Fatalf("unexpected request %s", request.URL)
+				return nil, nil
+			}
+		})
+		options := mockJobOptions(t, "", nil, transport)
+		assertCreatedJob(t, execute(t.Context(), options, jobArgs(configPath, "--format=json")...))
+		wantAttempts := []time.Duration{0, time.Second, time.Second, 2 * time.Second}
+		if len(acceptedOperations) != 1 || !reflect.DeepEqual(createAttempts, wantAttempts) {
+			t.Errorf("accepted operations = %d, Create attempts at %v, want one operation and attempts at %v",
+				len(acceptedOperations), createAttempts, wantAttempts)
+		}
+	})
+}
+
+func TestLakehouseCreateRetriesOnlyUntilTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var createCalls int
+		transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			switch request.URL.Path {
+			case "/rpc/parseLakehouseJobConfig":
+				return jobHTTPResponse(http.StatusOK, emptyJobFileDeclarations), nil
+			case "/rpc/createLakehouseJob":
+				createCalls++
+				return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+			default:
+				t.Fatalf("unexpected request %s", request.URL)
+				return nil, nil
+			}
+		})
+		options := mockJobOptions(t, "", nil, transport)
+		result := execute(t.Context(), options, jobArgs(createJobYAML(t, minimalJobYAML), "--format=json", "--timeout=2s")...)
+		assertFailure(t, result, 1, "TIMEOUT")
+		if createCalls != 2 {
+			t.Errorf("Create calls = %d, want initial call and one retry", createCalls)
+		}
+	})
 }
 
 func TestLakehouseCreateRequiresAnExplicitName(t *testing.T) {
@@ -233,7 +390,7 @@ func TestLakehouseCreateTimeout(t *testing.T) {
 			}
 			switch r.URL.Path {
 			case "/rpc/parseLakehouseJobConfig":
-				return jobHTTPResponse(200, "{}"), nil
+				return jobHTTPResponse(200, emptyJobFileDeclarations), nil
 			case "/rpc/createLakehouseJob":
 				return jobHTTPResponse(200, `{"id":"operation","done":true,"response":{"id":"created-job"},"metadata":{}}`), nil
 			}
@@ -262,9 +419,9 @@ func TestLakehouseCreateErrors(t *testing.T) {
 		{"parse error", 400, `{"code":"INVALID_ARGUMENT","message":"cmd is required"}`, "", "API_ERROR", "cmd is required", 1},
 		{"authentication required", 401, `{}`, "", "AUTH_REJECTED", "", 3},
 		{"permission denied", 403, `{"message":"permission denied"}`, "", "API_ERROR", "permission denied", 1},
-		{"missing input", 200, `{"inputFiles":[{"path":"missing.txt"}]}`, "", "JOB_FILE_INVALID", "missing.txt", 2},
-		{"outside YAML directory", 200, `{"inputFiles":[{"path":"../outside.txt"}]}`, "", "JOB_FILE_INVALID", "relative to the YAML directory", 2},
-		{"operation error", 200, `{}`, `{"id":"op","done":true,"error":{"message":"Jobs storage failed"}}`, "JOB_CREATE_FAILED", "Jobs storage failed", 1},
+		{"missing input", 200, `{"inputFiles":[{"path":"missing.txt","aliases":[]}],"localModules":[]}`, "", "JOB_FILE_INVALID", "missing.txt", 2},
+		{"outside YAML directory", 200, `{"inputFiles":[{"path":"../outside.txt","aliases":[]}],"localModules":[]}`, "", "JOB_FILE_INVALID", "relative to the YAML directory", 2},
+		{"operation error", 200, emptyJobFileDeclarations, `{"id":"op","done":true,"metadata":{},"error":{"code":13,"message":"Jobs storage failed"}}`, "JOB_CREATE_FAILED", "Jobs storage failed", 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -301,7 +458,8 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body, err := json.Marshal(map[string]any{
-				"id": "operation", "done": true, "error": map[string]any{"message": test.apiMessage},
+				"id": "operation", "done": true, "metadata": map[string]any{},
+				"error": map[string]any{"code": 13, "message": test.apiMessage},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -309,7 +467,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 			options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
 				switch request.URL.Path {
 				case "/rpc/parseLakehouseJobConfig":
-					return jobHTTPResponse(http.StatusOK, `{}`), nil
+					return jobHTTPResponse(http.StatusOK, emptyJobFileDeclarations), nil
 				case "/rpc/createLakehouseJob":
 					return jobHTTPResponse(http.StatusOK, string(body)), nil
 				default:
@@ -347,7 +505,7 @@ func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
 		options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
 			switch request.URL.Path {
 			case "/rpc/parseLakehouseJobConfig":
-				return jobHTTPResponse(http.StatusOK, `{}`), nil
+				return jobHTTPResponse(http.StatusOK, emptyJobFileDeclarations), nil
 			case "/rpc/createLakehouseJob":
 				createCalls++
 				return jobHTTPResponse(http.StatusOK, pending), nil
@@ -400,7 +558,7 @@ func TestLakehouseCreateReportsOperationIDOnWaitFailure(t *testing.T) {
 				options := mockJobOptions(t, "", nil, roundTripFunc(func(request *http.Request) (*http.Response, error) {
 					switch request.URL.Path {
 					case "/rpc/parseLakehouseJobConfig":
-						return jobHTTPResponse(http.StatusOK, `{}`), nil
+						return jobHTTPResponse(http.StatusOK, emptyJobFileDeclarations), nil
 					case "/rpc/createLakehouseJob":
 						return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false,"metadata":{}}`), nil
 					case "/rpc/getLakehouseOperation":
@@ -441,7 +599,7 @@ func TestLakehouseCreateReusesTokenFromProfileCommand(t *testing.T) {
 		}
 		switch request.URL.Path {
 		case "/rpc/parseLakehouseJobConfig":
-			return jobHTTPResponse(http.StatusOK, `{}`), nil
+			return jobHTTPResponse(http.StatusOK, emptyJobFileDeclarations), nil
 		case "/rpc/createLakehouseJob":
 			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false,"metadata":{}}`), nil
 		case "/rpc/getLakehouseOperation":
@@ -585,6 +743,45 @@ func assertJSONRequest(t *testing.T, r *http.Request, want map[string]any) {
 	var got map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&got); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("request = %v, want %v: %v", got, want, err)
+	}
+}
+
+func assertCreateJobJSONRequest(t *testing.T, request *http.Request, want map[string]any) {
+	t.Helper()
+	var got map[string]any
+	if err := json.NewDecoder(request.Body).Decode(&got); err != nil {
+		t.Errorf("decode Create body: %v", err)
+		return
+	}
+	assertJobIdempotencyKey(t, request, got)
+	delete(got, "idempotencyKey")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Create arguments = %v, want %v", got, want)
+	}
+}
+
+func assertJobIdempotencyKey(t *testing.T, request *http.Request, body map[string]any) string {
+	t.Helper()
+	key, _ := body["idempotencyKey"].(string)
+	if len(key) != 36 || key[14] != '4' {
+		t.Errorf("expected a generated UUIDv4 in the Create body, got %q", key)
+	}
+	if request.Header.Get("Idempotency-Key") != "" {
+		t.Error("unexpected Idempotency-Key HTTP header")
+	}
+	return key
+}
+
+func gatewayUploadRequirements(fileUploads []any) map[string]any {
+	return map[string]any{
+		"code": "GATEWAY_REQUEST_ERROR",
+		"details": map[string]any{
+			"grpcCode": 9,
+			"details": []any{map[string]any{
+				"@type":       gatewayFileUploadsRequiredType,
+				"fileUploads": fileUploads,
+			}},
+		},
 	}
 }
 

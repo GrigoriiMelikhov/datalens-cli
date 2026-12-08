@@ -202,6 +202,9 @@ func copyJobFile(root *os.Root, name string, writer io.Writer) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%q is not a regular file", name)
 	}
+	if isOversizedJobFile(info) {
+		return fmt.Errorf("%q: %w", name, errJobFileTooLarge)
+	}
 	_, err = io.Copy(writer, file)
 	return err
 }
@@ -242,12 +245,8 @@ func addModuleDirectoryToZip(
 		return err
 	}
 
-	// Use the cleaned path only to name the top-level directory in the ZIP.
-	name := filepath.Clean(modulePath)
-	if name == "." {
-		name = root.Name()
-	}
-	moduleName := filepath.Base(name)
+	// Use the declaration to name ZIP entries. A module named "." uses the archive root.
+	moduleName := filepath.Base(filepath.Clean(modulePath))
 	return fs.WalkDir(moduleRoot.FS(), ".", func(relativePath string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err

@@ -199,7 +199,7 @@ Run `make check` for formatting and vet, `make test` for Go tests with the race 
 
 ### Create a Lakehouse Job
 
-The experimental Jobs command uses a draft HTTP contract. Select a Cloud profile configured with the HTTPS endpoint of a development API or mock. For a manual run, pass an IAM token in `--auth-token`. If you already have an authenticated `yc` profile, you can get a token with `yc iam create-token`.
+For preprod, create a Cloud profile with `--api-endpoint=https://api.preprod.datalens.tech`. For a manual run, pass an IAM token in `--auth-token`. If you already have an authenticated `yc` profile, you can get a token with `yc iam create-token`.
 
 ```sh
 datalens lakehouse jobs create --profile=work --auth-token="$IAM_TOKEN" \
@@ -210,11 +210,20 @@ datalens lakehouse jobs create --profile=work --auth-token="$IAM_TOKEN" \
 
 Use `--name` to name the Job and `--description` to add an optional description. The CLI resolves file paths from the YAML file's directory. It packs local Python modules into ZIP archives and uploads only the missing files requested by the API. If uploads are required, the CLI retries creation with the same automatically generated idempotency key.
 
-The command waits for the creation operation and retries temporary polling failures within the command timeout. If waiting fails, the error includes the operation ID when available. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
+Module directories are packed recursively, including hidden files such as `.env` and files under `.git`. A symlink encountered inside a module directory makes packaging fail. Keep the files the Job needs in a dedicated directory. For example, this fragment in `jobs/example.yaml` packs `jobs/job_modules/`.
+
+```yaml
+env:
+  python:
+    local-paths:
+      - job_modules
+```
+
+The command retries temporary failures when submitting Create or polling the operation, within the command timeout. If waiting fails, the error includes the operation ID when available. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
 
 You can also use any of the [standard token sources](#profiles-and-authentication), such as a token command configured in the selected profile.
 
-The mock API exposes `parseLakehouseJobConfig`, `createLakehouseJob` and `getLakehouseOperation` as RPC actions. To request uploads, the mock Create action returns HTTP 412 with code `FILE_UPLOADS_REQUIRED` and `details.fileUploads`. Each entry contains `sha256`, `presignedUrl` and `requiredHeaders`.
+The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouseOperation`. It sends `idempotencyKey` in the Create JSON body. When Create returns HTTP 400 with a typed `FileUploadsRequired` detail, the CLI uploads the requested files and sends the same Create request again.
 
 ### Architecture
 
