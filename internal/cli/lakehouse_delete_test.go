@@ -2,6 +2,8 @@ package cli_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -21,7 +23,7 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 			switch r.URL.Path {
 			case "/rpc/deleteLakehouseJob":
 				deletes++
-				assertJSONRequest(t, r, map[string]any{"jobId": "job-1"})
+				assertJobMutationJSONRequest(t, r, map[string]any{"jobId": "job-1"})
 				return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 			case "/rpc/getLakehouseOperation":
 				polls++
@@ -42,6 +44,54 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 		parsed := document(t, result.stdout)
 		if parsed["jobId"] != "job-1" || parsed["operationId"] != "delete-op" {
 			t.Fatalf("unexpected deletion result: %v", parsed)
+		}
+	})
+}
+
+func TestLakehouseDeleteRetriesSubmissionWithSameKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var firstKey string
+		deletes, polls := 0, 0
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			assertJobAPIHeaders(t, r)
+			switch r.URL.Path {
+			case "/rpc/deleteLakehouseJob":
+				deletes++
+				var payload map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				key := assertJobIdempotencyKey(t, r, payload)
+				if payload["jobId"] != "job-1" || len(payload) != 2 {
+					t.Fatalf("unexpected Delete payload: %v", payload)
+				}
+				if deletes == 1 {
+					firstKey = key
+					return nil, errors.New("connection dropped after accepting Delete")
+				}
+				if key != firstKey {
+					t.Fatal("Delete changed the idempotency key on retry")
+				}
+				if deletes == 2 {
+					return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+				}
+				return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
+			case "/rpc/getLakehouseOperation":
+				polls++
+				assertJSONRequest(t, r, map[string]any{"operationId": "delete-op"})
+				return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true,"response":{}}`), nil
+			default:
+				t.Fatalf("unexpected request %s", r.URL)
+				return nil, nil
+			}
+		}))
+
+		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json")
+		if result.code != 0 || result.stderr != "" || deletes != 3 || polls != 1 {
+			t.Fatalf("unexpected result: %#v (delete requests %d, polls %d)", result, deletes, polls)
+		}
+		if id := document(t, result.stdout)["operationId"]; id != "delete-op" {
+			t.Fatalf("unexpected deletion operation: %v", id)
 		}
 	})
 }

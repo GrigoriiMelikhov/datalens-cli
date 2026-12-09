@@ -264,9 +264,11 @@ Select a Cloud profile configured for your DataLens organization. Pass the ID of
 datalens lakehouse jobs delete --profile=work --job-id=JOB_ID --confirm=yes
 ```
 
-Omit `--confirm=yes` to confirm interactively. The flag is required in scripts and with `--format=json`. The command waits for deletion to finish before reporting success. JSON output contains `jobId` and `operationId`. Errors during the wait include the operation ID if available. Use `--timeout` to change the 10-minute limit. A timeout or interruption stops the CLI's wait.
+Omit `--confirm=yes` to confirm interactively. The flag is required in non-interactive mode and with `--format=json`.
 
-The CLI calls `deleteLakehouseJob` with `jobId` and polls `getLakehouseOperation` if the operation is still pending.
+The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. The default timeout is 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
+
+The CLI calls `deleteLakehouseJob` with `jobId` and a generated `idempotencyKey`. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI polls `getLakehouseOperation` until the operation finishes. Running the command again generates a new key.
 
 ### Architecture
 

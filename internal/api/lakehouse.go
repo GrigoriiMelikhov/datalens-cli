@@ -98,6 +98,11 @@ type ExecuteJobRequest struct {
 	Overrides      *JobOverrides `json:"overrides,omitempty"`
 }
 
+type DeleteJobRequest struct {
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	JobID          string `json:"jobId"`
+}
+
 type JobOverrides struct {
 	ComputeSpecifications []string      `json:"computeSpecifications,omitempty"`
 	Arguments             []JobArgument `json:"arguments,omitempty"`
@@ -312,10 +317,7 @@ func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJob
 	return result, err
 }
 
-func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobOperation, error) {
-	request := struct {
-		JobID string `json:"jobId"`
-	}{JobID: jobID}
+func (client LakehouseClient) DeleteJob(ctx context.Context, request DeleteJobRequest) (JobOperation, error) {
 	var result JobOperation
 	err := client.request(ctx, "deleteLakehouseJob", request, &result)
 	return result, err

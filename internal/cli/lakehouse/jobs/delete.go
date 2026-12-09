@@ -109,7 +109,13 @@ func deleteJob(
 	jobID string,
 ) error {
 	ctx := cmd.Context()
-	operation, err := session.Client.DeleteJob(ctx, jobID)
+	request := api.DeleteJobRequest{
+		JobID:          jobID,
+		IdempotencyKey: NewIdempotencyKey(),
+	}
+	operation, err := RetrySubmission(ctx, func() (api.JobOperation, error) {
+		return session.Client.DeleteJob(ctx, request)
+	})
 	if err != nil {
 		return err
 	}
