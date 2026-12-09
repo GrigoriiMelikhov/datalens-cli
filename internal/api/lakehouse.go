@@ -246,16 +246,15 @@ func decodeUploadRequirements(data []byte) error {
 
 type ListJobsRequest struct {
 	CollectionID string `json:"collectionId"`
-	PageSize     int    `json:"pageSize,omitempty"`
+	PageSize     int    `json:"pageSize,omitempty,string"`
 	PageToken    string `json:"pageToken,omitempty"`
 }
 
 type ListJobsResponse struct {
 	Jobs          []json.RawMessage `json:"jobs"`
-	NextPageToken string            `json:"nextPageToken,omitempty"`
+	NextPageToken string            `json:"nextPageToken"`
 }
 
-// These read actions use the draft BFF contract described in the README.
 func (client LakehouseClient) GetJob(ctx context.Context, id string) (json.RawMessage, error) {
 	request := struct {
 		JobID string `json:"jobId"`

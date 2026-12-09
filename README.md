@@ -227,7 +227,7 @@ The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouse
 
 ### Get and list Lakehouse Jobs
 
-Use a Cloud profile configured for a development API or mock. Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
+For preprod, use the same Cloud profile as for [Create](#create-a-lakehouse-job). Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
 
 ```sh
 datalens lakehouse jobs get --profile=work --job-id=JOB_ID
@@ -236,11 +236,7 @@ datalens lakehouse jobs list --profile=work --collection-id=COLLECTION_ID
 
 List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page returns `"jobs":[]` and can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
 
-The read commands are tested against a draft BFF contract. Confirm the following against the published API when it becomes available.
-
-- `getLakehouseJob` takes `{"jobId":"…"}` and returns the Job object directly, with `id`, `name`, `description`, `collectionId`, `cloudEnvironmentId`, `yamlConfig`, `createdById`, `createdAt`, and `files` as applicable.
-- `listLakehouseJobs` takes `{"collectionId":"…"}` with optional numeric `pageSize` and string `pageToken`. It returns an object containing `jobs` and optional `nextPageToken`. Confirm how empty pages and the final token are encoded.
-- Confirm the HTTP status and error payload for an unknown or inaccessible Job. CPL returns `PERMISSION_DENIED` for both. The mock uses HTTP 403 with `code` and `message`, which flow through standard API error handling.
+The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page. [Lakehouse Jobs API in preprod](https://api.preprod.datalens.tech/#/LakehouseJobs/post_rpc_getLakehouseJob)
 
 ### Architecture
 

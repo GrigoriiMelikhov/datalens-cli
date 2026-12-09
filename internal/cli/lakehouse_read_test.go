@@ -8,7 +8,8 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
-const jobReadResponse = `{"id":"job-1","name":"Example","description":"Example job","collectionId":"collection","cloudEnvironmentId":"cloud-env","yamlConfig":"cmd: date\n","createdById":"user","createdAt":"2026-12-01T10:00:00Z","files":[{"path":"data.csv","aliases":["input"]}]}`
+const jobReadResponse = `{"id":"job-1","name":"Example","description":"Example job","collectionId":"collection","cloudEnvironmentId":"cloud-env","yamlConfig":"cmd: date\n","createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":[{"fileDescriptor":{"path":"data.csv","alias":"input"},` +
+	`"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sizeBytes":"42","compressionType":"NONE"}]}`
 
 func TestLakehouseGetJob(t *testing.T) {
 	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "job-1"}, http.StatusOK, jobReadResponse)
@@ -34,13 +35,13 @@ func TestLakehouseListJobs(t *testing.T) {
 	for _, tc := range []struct {
 		name, response, output string
 	}{
-		{"with jobs", `{"jobs":[` + jobReadResponse + `]}`, `{"jobs":[` + jobReadResponse + `]}`},
-		{"empty array", `{"jobs":[]}`, `{"jobs":[]}`},
-		{"omitted jobs", `{}`, `{"jobs":[]}`},
-		{"null jobs", `{"jobs":null}`, `{"jobs":[]}`},
+		{"with jobs", `{"jobs":[` + jobReadResponse + `],"nextPageToken":""}`, `{"jobs":[` + jobReadResponse + `],"nextPageToken":""}`},
+		{"empty array", `{"jobs":[],"nextPageToken":""}`, `{"jobs":[],"nextPageToken":""}`},
+		{"omitted jobs", `{}`, `{"jobs":[],"nextPageToken":""}`},
+		{"null jobs", `{"jobs":null}`, `{"jobs":[],"nextPageToken":""}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			options := mockJobRead(t, "listLakehouseJobs", map[string]any{"collectionId": "collection", "pageSize": float64(10)}, http.StatusOK, tc.response)
+			options := mockJobRead(t, "listLakehouseJobs", map[string]any{"collectionId": "collection", "pageSize": "10"}, http.StatusOK, tc.response)
 			result := execute(t.Context(), options, "lakehouse", "jobs", "list", "--collection-id=collection", "--format=json")
 			if result.code != 0 || result.stdout != tc.output+"\n" || result.stderr != "" {
 				t.Fatalf("list result = %#v, want %s", result, tc.output)
@@ -53,8 +54,8 @@ func TestLakehouseListJobsPagination(t *testing.T) {
 	const token = "next+/=="
 	args := []string{"lakehouse", "jobs", "list", "--collection-id=collection", "--page-size=20"}
 	options := mockJobRead(t, "listLakehouseJobs",
-		map[string]any{"collectionId": "collection", "pageSize": float64(20)},
-		http.StatusOK, `{"nextPageToken":"`+token+`"}`)
+		map[string]any{"collectionId": "collection", "pageSize": "20"},
+		http.StatusOK, `{"jobs":[],"nextPageToken":"`+token+`"}`)
 	first := execute(t.Context(), options, args...)
 	if first.code != 0 || first.stdout != "{\n  \"jobs\": [],\n  \"nextPageToken\": \""+token+"\"\n}\n" || first.stderr != "" {
 		t.Fatalf("first page = %#v", first)
@@ -62,10 +63,10 @@ func TestLakehouseListJobsPagination(t *testing.T) {
 
 	next := document(t, first.stdout)["nextPageToken"].(string)
 	options = mockJobRead(t, "listLakehouseJobs",
-		map[string]any{"collectionId": "collection", "pageSize": float64(20), "pageToken": next},
+		map[string]any{"collectionId": "collection", "pageSize": "20", "pageToken": next},
 		http.StatusOK, `{"jobs":[`+jobReadResponse+`],"nextPageToken":""}`)
 	last := execute(t.Context(), options, append(args, "--page-token="+next, "--format=json")...)
-	if last.code != 0 || last.stdout != `{"jobs":[`+jobReadResponse+"]}\n" || last.stderr != "" {
+	if last.code != 0 || last.stdout != `{"jobs":[`+jobReadResponse+`],"nextPageToken":""}`+"\n" || last.stderr != "" {
 		t.Fatalf("last page = %#v", last)
 	}
 }
