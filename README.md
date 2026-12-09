@@ -268,7 +268,7 @@ Omit `--confirm=yes` to confirm interactively. The flag is required in non-inter
 
 The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. The default timeout is 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
 
-The CLI calls `deleteLakehouseJob` with `jobId` and a generated `idempotencyKey`. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI polls `getLakehouseOperation` until the operation finishes. Running the command again generates a new key.
+The CLI calls `deleteLakehouseJob` once with `jobId`. If the operation is pending, the CLI polls `getLakehouseOperation` until the operation finishes.
 
 ### Architecture
 

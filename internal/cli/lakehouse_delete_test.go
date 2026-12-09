@@ -2,8 +2,6 @@ package cli_test
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -26,7 +24,10 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 			case "/rpc/deleteLakehouseJob":
 				deletes++
 				lastRequest = time.Now()
-				assertJobMutationJSONRequest(t, r, map[string]any{"jobId": "job-1"})
+				assertJSONRequest(t, r, map[string]any{"jobId": "job-1"})
+				if r.Header.Get("Idempotency-Key") != "" {
+					t.Error("unexpected Idempotency-Key HTTP header")
+				}
 				return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 			case "/rpc/getLakehouseOperation":
 				polls++
@@ -64,52 +65,32 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 	})
 }
 
-func TestLakehouseDeleteRetriesSubmissionWithSameKey(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var firstKey string
-		deletes, polls := 0, 0
-		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			assertJobAPIHeaders(t, r)
-			switch r.URL.Path {
-			case "/rpc/deleteLakehouseJob":
-				deletes++
-				var payload map[string]any
-				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-					t.Fatal(err)
+func TestLakehouseDeleteDoesNotRetrySubmission(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		transportErr error
+		code         string
+	}{
+		{name: "lost response", transportErr: io.ErrUnexpectedEOF, code: "API_UNAVAILABLE"},
+		{name: "service unavailable", code: "API_ERROR"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				if requests != 1 || r.URL.Path != "/rpc/deleteLakehouseJob" {
+					t.Fatalf("unexpected request %d to %s", requests, r.URL)
 				}
-				key := assertJobIdempotencyKey(t, r, payload)
-				if payload["jobId"] != "job-1" || len(payload) != 2 {
-					t.Fatalf("unexpected Delete payload: %v", payload)
+				if test.transportErr != nil {
+					return nil, test.transportErr
 				}
-				if deletes == 1 {
-					firstKey = key
-					return nil, errors.New("connection dropped after accepting Delete")
-				}
-				if key != firstKey {
-					t.Fatal("Delete changed the idempotency key on retry")
-				}
-				if deletes == 2 {
-					return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
-				}
-				return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
-			case "/rpc/getLakehouseOperation":
-				polls++
-				assertJSONRequest(t, r, map[string]any{"operationId": "delete-op"})
-				return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true,"response":{}}`), nil
-			default:
-				t.Fatalf("unexpected request %s", r.URL)
-				return nil, nil
-			}
-		}))
+				return jobHTTPResponse(http.StatusServiceUnavailable, "{}"), nil
+			}))
 
-		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json")
-		if result.code != 0 || result.stderr != "" || deletes != 3 || polls != 1 {
-			t.Fatalf("unexpected result: %#v (delete requests %d, polls %d)", result, deletes, polls)
-		}
-		if id := document(t, result.stdout)["operationId"]; id != "delete-op" {
-			t.Fatalf("unexpected deletion operation: %v", id)
-		}
-	})
+			result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json")
+			assertFailure(t, result, 1, test.code)
+		})
+	}
 }
 
 func TestLakehouseDeleteFailures(t *testing.T) {
