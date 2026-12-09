@@ -289,6 +289,29 @@ func TestUpgradeWithLockedMountedSelector(t *testing.T) {
 	check("new direct", "new direct")
 }
 
+func TestReadSelectedRetriesSupersededGeneration(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "schema")
+	loc := schemaLocation{directPath: base + ".json", versioned: true}
+	original := base + ".0000000000000001-original.shared.json"
+	replacement := base + ".0000000000000002-replacement.shared.json"
+	if err := os.WriteFile(original, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readSelected(loc, func(path string) (string, error) {
+		if path != original {
+			return path, nil
+		}
+		if err := os.WriteFile(replacement, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return "", &os.PathError{Op: "open", Path: original, Err: os.ErrPermission}
+	})
+	if err != nil || got != replacement {
+		t.Fatalf("read selected schema: got %q, %v; want %q", got, err, replacement)
+	}
+}
+
 func TestConcurrentSchemaPublication(t *testing.T) {
 	const api = "https://api.example/site"
 	dir := t.TempDir()
