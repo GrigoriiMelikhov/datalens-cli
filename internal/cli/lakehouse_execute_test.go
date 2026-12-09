@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func TestLakehouseExecuteOverrides(t *testing.T) {
@@ -76,75 +77,79 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 }
 
 func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
-	var firstRequest []byte
-	var attempts int
-	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		assertJobAPIHeaders(t, r)
-		if r.URL.Path != "/rpc/executeLakehouseJob" {
-			t.Fatalf("unexpected request %s", r.URL)
-		}
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(data, &payload); err != nil {
-			t.Fatal(err)
-		}
-		assertJobIdempotencyKey(t, r, payload)
-		attempts++
-		switch attempts {
-		case 1:
-			firstRequest = data
-			return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
-		case 2:
-			if !bytes.Equal(data, firstRequest) {
-				t.Fatal("Execute changed the request after a 503")
+	synctest.Test(t, func(t *testing.T) {
+		var firstRequest []byte
+		var attempts int
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			assertJobAPIHeaders(t, r)
+			if r.URL.Path != "/rpc/executeLakehouseJob" {
+				t.Fatalf("unexpected request %s", r.URL)
 			}
-			return nil, errors.New("connection dropped after accepting Execute")
-		case 3:
-			if !bytes.Equal(data, firstRequest) {
-				t.Fatal("Execute changed the accepted request after losing the response")
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
 			}
-			return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
-		default:
-			t.Fatalf("unexpected Execute attempt %d", attempts)
-			return nil, nil
-		}
-	}))
+			var payload map[string]any
+			if err := json.Unmarshal(data, &payload); err != nil {
+				t.Fatal(err)
+			}
+			assertJobIdempotencyKey(t, r, payload)
+			attempts++
+			switch attempts {
+			case 1:
+				firstRequest = data
+				return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+			case 2:
+				if !bytes.Equal(data, firstRequest) {
+					t.Fatal("Execute changed the request after a 503")
+				}
+				return nil, errors.New("connection dropped after accepting Execute")
+			case 3:
+				if !bytes.Equal(data, firstRequest) {
+					t.Fatal("Execute changed the accepted request after losing the response")
+				}
+				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+			default:
+				t.Fatalf("unexpected Execute attempt %d", attempts)
+				return nil, nil
+			}
+		}))
 
-	result := execute(t.Context(), options, executeJobArgs("--format=json", "--arg", "epochs=5")...)
-	const want = "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n"
-	if result.code != 0 || result.stdout != want || result.stderr != "" || attempts != 3 {
-		t.Fatalf("unexpected execution result after %d attempts: %#v", attempts, result)
-	}
+		result := execute(t.Context(), options, executeJobArgs("--format=json", "--arg", "epochs=5")...)
+		const want = "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n"
+		if result.code != 0 || result.stdout != want || result.stderr != "" || attempts != 3 {
+			t.Fatalf("unexpected execution result after %d attempts: %#v", attempts, result)
+		}
+	})
 }
 
 func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
-	var polls int
-	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		assertJobAPIHeaders(t, r)
-		switch r.URL.Path {
-		case "/rpc/executeLakehouseJob":
-			return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
-		case "/rpc/getLakehouseOperation":
-			polls++
-			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
-			if polls == 1 {
+	synctest.Test(t, func(t *testing.T) {
+		var polls int
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			assertJobAPIHeaders(t, r)
+			switch r.URL.Path {
+			case "/rpc/executeLakehouseJob":
 				return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+			case "/rpc/getLakehouseOperation":
+				polls++
+				assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
+				if polls == 1 {
+					return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+				}
+				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+			default:
+				t.Fatalf("unexpected request %s", r.URL)
+				return nil, nil
 			}
-			return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
-		default:
-			t.Fatalf("unexpected request %s", r.URL)
-			return nil, nil
-		}
-	}))
+		}))
 
-	result := execute(t.Context(), options, executeJobArgs()...)
-	const want = "Started JobInstance instance (operation ID: operation).\n"
-	if result.code != 0 || result.stdout != want || polls != 2 {
-		t.Fatalf("unexpected execution result after %d polls: %#v", polls, result)
-	}
+		result := execute(t.Context(), options, executeJobArgs()...)
+		const want = "Started JobInstance instance (operation ID: operation).\n"
+		if result.code != 0 || result.stdout != want || polls != 2 {
+			t.Fatalf("unexpected execution result after %d polls: %#v", polls, result)
+		}
+	})
 }
 
 func TestLakehouseExecuteHTTPFailure(t *testing.T) {
@@ -188,23 +193,69 @@ func TestLakehouseExecuteHTTPFailure(t *testing.T) {
 }
 
 func TestLakehouseExecuteOperationFailure(t *testing.T) {
-	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch r.URL.Path {
-		case "/rpc/executeLakehouseJob":
-			return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
-		case "/rpc/getLakehouseOperation":
-			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":false,"metadata":{},"error":{"code":9,"message":"Execution rejected.","details":[]}}`), nil
-		default:
-			t.Fatalf("unexpected request %s", r.URL)
-			return nil, nil
-		}
-	}))
+	const rejected = `{"id":"operation","done":false,"metadata":{},"error":{"code":9,"message":"Execution rejected.","details":[]}}`
+	const failedAfterAcceptance = `{"id":"operation","done":true,"metadata":{
+		"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.ExecuteJobMetadata",
+		"metadata":{"id":"instance","jobId":"saved-job","status":"FAILED"}},
+		"error":{"code":13,"message":"Execution failed.","details":[]}}`
 
-	result := execute(t.Context(), options, executeJobArgs("--format=json")...)
-	assertFailure(t, result, 1, "JOB_EXECUTE_FAILED")
-	failure := document(t, result.stderr)["error"].(map[string]any)
-	if failure["operationId"] != "operation" || failure["apiMessage"] != "Execution rejected." {
-		t.Fatalf("unexpected error details: %v", failure)
+	tests := []struct {
+		name, response, format, apiMessage, instanceID string
+		poll                                           bool
+	}{
+		{
+			name: "rejected before an instance was created", response: rejected, format: "json",
+			apiMessage: "Execution rejected.", poll: true,
+		},
+		{
+			name: "initial response includes a failed instance", response: failedAfterAcceptance, format: "json",
+			apiMessage: "Execution failed.", instanceID: "instance",
+		},
+		{
+			name: "poll response includes a failed instance", response: failedAfterAcceptance, format: "text",
+			apiMessage: "Execution failed.", instanceID: "instance", poll: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				failurePath := "/rpc/executeLakehouseJob"
+				if test.poll {
+					failurePath = "/rpc/getLakehouseOperation"
+				}
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if test.poll && r.URL.Path == "/rpc/executeLakehouseJob" {
+						return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+					}
+					if r.URL.Path != failurePath {
+						t.Fatalf("unexpected request %s", r.URL)
+					}
+					return jobHTTPResponse(http.StatusOK, test.response), nil
+				}))
+
+				result := execute(t.Context(), options, executeJobArgs("--format="+test.format)...)
+				if result.code != 1 || result.stdout != "" {
+					t.Fatalf("unexpected execution result: %#v", result)
+				}
+				if test.format == "text" {
+					const want = "Error: Job execution failed. Execution failed. (JobInstance ID: \"instance\") (operation ID: \"operation\")\n"
+					if !strings.HasSuffix(result.stderr, want) {
+						t.Fatalf("unexpected execution error: %q", result.stderr)
+					}
+					return
+				}
+
+				assertFailure(t, result, 1, "JOB_EXECUTE_FAILED")
+				failure := document(t, result.stderr)["error"].(map[string]any)
+				if failure["operationId"] != "operation" || failure["apiMessage"] != test.apiMessage {
+					t.Fatalf("unexpected error details: %v", failure)
+				}
+				if instanceID, exists := failure["jobInstanceId"]; test.instanceID == "" && exists ||
+					test.instanceID != "" && instanceID != test.instanceID {
+					t.Errorf("jobInstanceId = %v (present: %t), want %q", instanceID, exists, test.instanceID)
+				}
+			})
+		})
 	}
 }
 

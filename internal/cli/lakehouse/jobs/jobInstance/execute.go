@@ -152,16 +152,17 @@ func shouldWaitForJobInstanceID(operation api.JobOperation) bool {
 }
 
 func reportJobExecution(session lakehouse.Session, operation api.JobOperation) error {
+	instanceID := operation.JobInstanceID()
 	if operation.Error != nil {
 		return &output.Error{
-			Code:        "JOB_EXECUTE_FAILED",
-			Message:     "Job execution failed.",
-			APIMessage:  operation.Error.DisplayMessage(*session.Client.ExplicitToken),
-			OperationID: operation.ID,
-			ExitCode:    1,
+			Code:          "JOB_EXECUTE_FAILED",
+			Message:       "Job execution failed.",
+			APIMessage:    operation.Error.DisplayMessage(*session.Client.ExplicitToken),
+			OperationID:   operation.ID,
+			JobInstanceID: strings.TrimSpace(instanceID),
+			ExitCode:      1,
 		}
 	}
-	instanceID := operation.JobInstanceID()
 	if strings.TrimSpace(instanceID) == "" {
 		session.Output.ErrorOperationID = operation.ID
 		return jobs.InvalidOperationResponse()

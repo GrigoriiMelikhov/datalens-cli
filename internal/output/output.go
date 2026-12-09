@@ -13,14 +13,15 @@ import (
 )
 
 type Error struct {
-	Code        string `json:"code"`
-	Message     string `json:"message"`
-	ExitCode    int    `json:"-"`
-	HTTPStatus  int    `json:"httpStatus,omitempty"`
-	APICode     string `json:"apiCode,omitempty"`
-	APIMessage  string `json:"apiMessage,omitempty"`
-	RequestID   string `json:"requestId,omitempty"`
-	OperationID string `json:"operationId,omitempty"`
+	Code          string `json:"code"`
+	Message       string `json:"message"`
+	ExitCode      int    `json:"-"`
+	HTTPStatus    int    `json:"httpStatus,omitempty"`
+	APICode       string `json:"apiCode,omitempty"`
+	APIMessage    string `json:"apiMessage,omitempty"`
+	RequestID     string `json:"requestId,omitempty"`
+	OperationID   string `json:"operationId,omitempty"`
+	JobInstanceID string `json:"jobInstanceId,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -30,6 +31,9 @@ func (e *Error) Error() string {
 	}
 	if e.RequestID != "" {
 		message += " (request ID: " + e.RequestID + ")"
+	}
+	if e.JobInstanceID != "" {
+		message += " (JobInstance ID: " + strconv.Quote(e.JobInstanceID) + ")"
 	}
 	if e.OperationID != "" {
 		message += " (operation ID: " + strconv.Quote(e.OperationID) + ")"
