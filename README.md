@@ -199,7 +199,7 @@ Run `make check` for formatting and vet, `make test` for Go tests with the race 
 
 ### Create a Lakehouse Job
 
-For preprod, create a Cloud profile with `--api-endpoint=https://api.preprod.datalens.tech`. For a manual run, pass an IAM token in `--auth-token`. If you already have an authenticated `yc` profile, you can get a token with `yc iam create-token`.
+Select a Cloud profile configured for your DataLens organization. For a manual run, pass an IAM token in `--auth-token`. If you already have an authenticated `yc` profile, you can get a token with `yc iam create-token`.
 
 ```sh
 datalens lakehouse jobs create --profile=work --auth-token="$IAM_TOKEN" \
