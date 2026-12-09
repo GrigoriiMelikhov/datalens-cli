@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 const deleteJobMetadata = `{"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.DeleteJobMetadata","jobId":"job-1"}`
@@ -18,17 +19,32 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const done = `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"response":{}}`
 		deletes, polls := 0, 0
+		var lastRequest time.Time
 		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			assertJobAPIHeaders(t, r)
 			switch r.URL.Path {
 			case "/rpc/deleteLakehouseJob":
 				deletes++
+				lastRequest = time.Now()
 				assertJobMutationJSONRequest(t, r, map[string]any{"jobId": "job-1"})
 				return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 			case "/rpc/getLakehouseOperation":
 				polls++
 				assertJSONRequest(t, r, map[string]any{"operationId": "delete-op"})
-				if polls == 1 {
+				delay := time.Since(lastRequest)
+				lastRequest = time.Now()
+				switch polls {
+				case 1:
+					return jobHTTPResponse(http.StatusTooManyRequests, `{}`), nil
+				case 2:
+					if delay != 2*time.Second {
+						t.Errorf("poll delay after HTTP 429 = %v, want 2s", delay)
+					}
+					return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+				case 3:
+					if delay != 4*time.Second {
+						t.Errorf("poll delay after HTTP 503 = %v, want 4s", delay)
+					}
 					return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 				}
 				return jobHTTPResponse(http.StatusOK, done), nil
@@ -38,7 +54,7 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 			}
 		}))
 		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id", "job-1", "--confirm=yes", "--format=json")
-		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 2 {
+		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 4 {
 			t.Fatalf("unexpected deletion result: %#v (delete requests %d, polls %d)", result, deletes, polls)
 		}
 		parsed := document(t, result.stdout)
@@ -113,6 +129,19 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 		{
 			name: "operation fails", code: "JOB_DELETE_FAILED", exitCode: 1, apiDetail: "Internal error",
 			pollBody: `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"error":{"code":13,"message":"Internal error","details":[]}}`,
+		},
+		{
+			name: "operation error echoes token", code: "JOB_DELETE_FAILED", exitCode: 1,
+			pollBody: `{"id":"delete-op","done":true,"error":{"code":13,"message":"Backend error: my-iam-token"}}`,
+		},
+		{
+			name: "operation error contains terminal escape", code: "JOB_DELETE_FAILED", exitCode: 1,
+			pollBody: `{"id":"delete-op","done":true,"error":{"code":13,"message":"Backend error: \u001b[31m"}}`,
+		},
+		{
+			name: "long operation error", code: "JOB_DELETE_FAILED", exitCode: 1,
+			pollBody:  `{"id":"delete-op","done":true,"error":{"code":13,"message":"` + strings.Repeat("x", 520) + `"}}`,
+			apiDetail: strings.Repeat("x", 512) + "\u2026",
 		},
 		{name: "timeout", code: "TIMEOUT", exitCode: 1},
 		{name: "interrupted", interrupt: true, code: "INTERRUPTED", exitCode: 130},
