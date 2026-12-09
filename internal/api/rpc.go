@@ -139,10 +139,10 @@ func readRPCResponse(
 	}
 	const maxResponseSize = 64 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, cause
+	}
 	if err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			return nil, cause
-		}
 		return nil, &output.Error{Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1}
 	}
 	if len(data) > maxResponseSize {

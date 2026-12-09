@@ -184,6 +184,29 @@ func TestRPCCancelDuringResponse(t *testing.T) {
 	}
 }
 
+func TestRPCCancelAtResponseEOF(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("stop reading the response")
+	body := responseReaderFunc(func(p []byte) (int, error) {
+		cancel(cause)
+		// The transport can complete the body before delivering the cancellation.
+		return copy(p, "{}"), io.EOF
+	})
+	transport := exchangeTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+	})
+	profile := config.Profile{Installation: "yateam"}
+	result, err := Call(ctx, transport, profile, "test", json.RawMessage("{}"), new("fake-token"), nil, nil)
+	if result != nil || !errors.Is(err, cause) {
+		t.Fatalf("got %s, %v; want cancellation cause %v", result, err, cause)
+	}
+}
+
+type responseReaderFunc func([]byte) (int, error)
+
+func (read responseReaderFunc) Read(p []byte) (int, error) { return read(p) }
+
 func requireCode(t *testing.T, err error, code string, exit int) {
 	t.Helper()
 	var failure *output.Error
