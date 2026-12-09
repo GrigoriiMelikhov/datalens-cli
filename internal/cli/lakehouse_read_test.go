@@ -50,6 +50,26 @@ func TestLakehouseListJobs(t *testing.T) {
 	}
 }
 
+func TestLakehouseListJobsParsesPageSizeAsDecimal(t *testing.T) {
+	const emptyPage = `{"jobs":[],"nextPageToken":""}`
+	for _, tc := range []struct {
+		input, pageSize string
+	}{
+		{"010", "10"},
+		{"08", "8"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			options := mockJobRead(t, "listLakehouseJobs",
+				map[string]any{"collectionId": "collection", "pageSize": tc.pageSize}, http.StatusOK, emptyPage)
+			result := execute(t.Context(), options, "lakehouse", "jobs", "list",
+				"--collection-id=collection", "--page-size="+tc.input, "--format=json")
+			if result.code != 0 || result.stdout != emptyPage+"\n" || result.stderr != "" {
+				t.Fatalf("list result = %#v", result)
+			}
+		})
+	}
+}
+
 func TestLakehouseListJobsPagination(t *testing.T) {
 	const token = "next+/=="
 	args := []string{"lakehouse", "jobs", "list", "--collection-id=collection", "--page-size=20"}
@@ -83,6 +103,7 @@ func TestLakehouseReadValidatesArgumentsBeforeAuthentication(t *testing.T) {
 		{"negative page size", []string{"list", "--collection-id=collection", "--page-size=-1"}},
 		{"zero page size", []string{"list", "--collection-id=collection", "--page-size=0"}},
 		{"large page size", []string{"list", "--collection-id=collection", "--page-size=101"}},
+		{"page size overflows 32-bit int", []string{"list", "--collection-id=collection", "--page-size=4294967297"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := testOptions(map[string]string{"DATALENS_CONFIG_DIR": t.TempDir()})

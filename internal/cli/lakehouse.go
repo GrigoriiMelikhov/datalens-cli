@@ -2,18 +2,19 @@ package cli
 
 import (
 	"github.com/datalens-tech/datalens-cli/internal/api"
-	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/job"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
 	"github.com/spf13/cobra"
 )
 
 func (a *app) lakehouseCommand() *cobra.Command {
-	return job.NewCommand(a.lakehouseSession)
+	return lakehouse.NewCommand(jobs.NewCommand(a.lakehouseSession))
 }
 
-func (a *app) lakehouseSession(cmd *cobra.Command) (job.Session, error) {
+func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 	profile, err := a.selectedProfile()
 	if err != nil {
-		return job.Session{}, err
+		return lakehouse.Session{}, err
 	}
 	client := api.LakehouseClient{
 		Profile:   profile.Profile,
@@ -31,9 +32,9 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (job.Session, error) {
 	}
 	client, err = client.WithResolvedToken(cmd.Context())
 	if err != nil {
-		return job.Session{}, err
+		return lakehouse.Session{}, err
 	}
-	return job.Session{
+	return lakehouse.Session{
 		Client: client,
 		Output: &a.writer,
 	}, nil

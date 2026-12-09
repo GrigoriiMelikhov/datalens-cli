@@ -1,0 +1,12 @@
+package jobs
+
+import (
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/spf13/cobra"
+)
+
+func NewCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
+	group := lakehouse.NewCommandGroup("jobs", "Manage Lakehouse Jobs")
+	group.AddCommand(createJobCommand(openSession), getJobCommand(openSession), listJobsCommand(openSession))
+	return group
+}
