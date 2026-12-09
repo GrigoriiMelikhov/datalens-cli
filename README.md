@@ -250,7 +250,7 @@ The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job obje
 
 The release maintainer chooses the CLI version and pushes its tag. Moving to a new DataLens API major always requires a new CLI major, including during `0.x`. The two version numbers are independent. For example, if CLI `1.4.2` uses API v3, the first release targeting API v4 is CLI `2.0.0` or a beta of that version.
 
-Pushing a tag such as `v0.1.0` or `v0.1.0-beta.1` builds the CLI with that version and prepares a draft GitHub Release. Beta tags mark the draft as a prerelease. Review the attached archives, installers, and `SHA256SUMS` before publishing the draft.
+To prepare a release, open **Actions → Draft release → Run workflow**, keep `main` selected, and enter the version without the `v`, such as `0.1.0` or `0.1.0-beta.1`. The workflow builds the CLI from the current `main` commit and prepares a draft GitHub Release for that commit. Publishing the draft creates the tag, so a repository admin must publish it. Pushing a tag such as `v0.1.0` yourself prepares the same draft for the tagged commit. Beta versions mark the draft as a prerelease. Review the attached archives, installers, and `SHA256SUMS` before publishing the draft.
 
 To package and verify the same files locally, run the following with Python 3 installed. The files go to `dist/0.1.0/`.
 
