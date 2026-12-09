@@ -11,21 +11,19 @@ type Session struct {
 	Output *output.Writer
 }
 
-func NewCommand(openSession func(*cobra.Command) (Session, error)) *cobra.Command {
-	lakehouse := newCommandGroup("lakehouse", "Manage Lakehouse resources")
-	jobs := newCommandGroup("jobs", "Manage Lakehouse Jobs")
-	jobs.AddCommand(createJobCommand(openSession))
-	lakehouse.AddCommand(jobs)
-	return lakehouse
+func NewCommand(commands ...*cobra.Command) *cobra.Command {
+	group := NewCommandGroup("lakehouse", "Manage Lakehouse resources")
+	group.AddCommand(commands...)
+	return group
 }
 
-func newCommandGroup(name, short string) *cobra.Command {
+func NewCommandGroup(name, short string) *cobra.Command {
 	return &cobra.Command{
 		Use:   name,
 		Short: short,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 0 {
-				return usageError("unknown command; see " + cmd.CommandPath() + " --help")
+				return UsageError("unknown command; see " + cmd.CommandPath() + " --help")
 			}
 			return nil
 		},
@@ -35,13 +33,13 @@ func newCommandGroup(name, short string) *cobra.Command {
 	}
 }
 
-func noArgs(cmd *cobra.Command, args []string) error {
+func NoArgs(cmd *cobra.Command, args []string) error {
 	if err := cobra.ExactArgs(0)(cmd, args); err != nil {
-		return usageError(err.Error())
+		return UsageError(err.Error())
 	}
 	return nil
 }
 
-func usageError(message string) *output.Error {
+func UsageError(message string) *output.Error {
 	return &output.Error{Code: "INVALID_USAGE", Message: message, ExitCode: 2}
 }

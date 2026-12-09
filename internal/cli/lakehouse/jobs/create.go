@@ -1,4 +1,4 @@
-package lakehouse
+package jobs
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
@@ -24,7 +25,7 @@ const (
 	maxJobRetryDelay   = 10 * time.Second
 )
 
-func createJobCommand(openSession func(*cobra.Command) (Session, error)) *cobra.Command {
+func createJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var request api.CreateJobRequest
 	var configPath string
 	create := &cobra.Command{
@@ -32,7 +33,7 @@ func createJobCommand(openSession func(*cobra.Command) (Session, error)) *cobra.
 		Short:   "Create a Lakehouse Job from YAML",
 		Long:    "Create a Job and wait for its result. File paths in the YAML resolve from the YAML file's directory.",
 		Example: "  datalens lakehouse jobs create --config job.yaml --collection-id COLLECTION_ID --cloud-environment-id CLOUD_ENVIRONMENT_ID --name \"Example Job\"",
-		Args:    noArgs,
+		Args:    lakehouse.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runCreateJob(cmd, request, configPath, openSession)
 		},
@@ -51,10 +52,10 @@ func runCreateJob(
 	cmd *cobra.Command,
 	request api.CreateJobRequest,
 	configPath string,
-	openSession func(*cobra.Command) (Session, error),
+	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
 	if strings.TrimSpace(configPath) == "" || request.RequiredFieldsAreEmpty() {
-		return usageError("Provide nonempty --config, --collection-id, --cloud-environment-id and --name. See 'datalens lakehouse jobs create --help'.")
+		return lakehouse.UsageError("Provide nonempty --config, --collection-id, --cloud-environment-id and --name. See 'datalens lakehouse jobs create --help'.")
 	}
 	yamlConfig, err := readJobYAML(configPath)
 	if err != nil {
@@ -69,36 +70,37 @@ func runCreateJob(
 	if rootPath == "" {
 		rootPath = "."
 	}
-	return session.createJob(cmd, request, rootPath)
+	return createJob(cmd, session, request, rootPath)
 }
 
 func readJobYAML(filename string) (string, error) {
 	info, err := os.Stat(filename)
 	if err != nil || !info.Mode().IsRegular() {
-		return "", usageError("Provide a readable regular YAML configuration file.")
+		return "", lakehouse.UsageError("Provide a readable regular YAML configuration file.")
 	}
 	file, err := os.Open(filename)
 	if err != nil {
-		return "", usageError("Cannot open the YAML configuration file.")
+		return "", lakehouse.UsageError("Cannot open the YAML configuration file.")
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxJobYAMLSize+1))
 	if err != nil {
-		return "", usageError("Cannot read the YAML configuration file.")
+		return "", lakehouse.UsageError("Cannot read the YAML configuration file.")
 	}
 	if len(data) > maxJobYAMLSize || !utf8.Valid(data) || strings.TrimSpace(string(data)) == "" {
-		return "", usageError("Provide a nonempty UTF-8 YAML configuration of at most 32 KiB.")
+		return "", lakehouse.UsageError("Provide a nonempty UTF-8 YAML configuration of at most 32 KiB.")
 	}
 	return string(data), nil
 }
 
-func (s Session) createJob(
+func createJob(
 	cmd *cobra.Command,
+	session lakehouse.Session,
 	request api.CreateJobRequest,
 	base string,
 ) error {
 	ctx := cmd.Context()
-	declarations, err := s.Client.ParseJobConfig(ctx, request.YAMLConfig)
+	declarations, err := session.Client.ParseJobConfig(ctx, request.YAMLConfig)
 	if err != nil {
 		return err
 	}
@@ -110,20 +112,20 @@ func (s Session) createJob(
 	if len(files.byHash) != 0 {
 		request.FilesMetadata = &files.metadata
 	}
-	operation, err := submitJob(ctx, s.Client, request, files)
+	operation, err := submitJob(ctx, session.Client, request, files)
 	if err != nil {
 		return err
 	}
 	operationID := strings.TrimSpace(operation.ID)
-	if operationID != "" && !operation.Done && s.Output.Format == "text" {
+	if operationID != "" && !operation.Done && session.Output.Format == "text" {
 		cmd.PrintErrf("Waiting for Job creation (operation %q).\n", operationID)
 	}
-	result, err := waitForJob(ctx, s.Client, operation)
+	result, err := waitForJob(ctx, session.Client, operation)
 	if err != nil {
-		s.Output.ErrorOperationID = operationID
+		session.Output.ErrorOperationID = operationID
 		return err
 	}
-	return s.Output.Result(result, fmt.Sprintf("Created Job %s.\n", result.JobID))
+	return session.Output.Result(result, fmt.Sprintf("Created Job %s.\n", result.JobID))
 }
 
 func submitJob(
