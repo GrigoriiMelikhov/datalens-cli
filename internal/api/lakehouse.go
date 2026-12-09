@@ -93,8 +93,9 @@ func (*UploadsRequired) Error() string {
 }
 
 type ExecuteJobRequest struct {
-	JobID     string        `json:"jobId"`
-	Overrides *JobOverrides `json:"overrides,omitempty"`
+	IdempotencyKey string        `json:"idempotencyKey,omitempty"`
+	JobID          string        `json:"jobId"`
+	Overrides      *JobOverrides `json:"overrides,omitempty"`
 }
 
 type JobOverrides struct {
@@ -108,17 +109,24 @@ type JobArgument struct {
 }
 
 type JobOperation struct {
-	ID       string          `json:"id"`
-	Done     bool            `json:"done"`
-	Error    *OperationError `json:"error"`
-	Metadata struct {
-		Instance struct {
-			ID string `json:"id"`
-		} `json:"metadata"`
-	} `json:"metadata"`
+	ID       string                     `json:"id"`
+	Done     bool                       `json:"done"`
+	Error    *OperationError            `json:"error"`
+	Metadata map[string]json.RawMessage `json:"metadata"`
 	Response struct {
 		ID string `json:"id"`
 	} `json:"response"`
+}
+
+// JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
+func (operation JobOperation) JobInstanceID() string {
+	var instance struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(operation.Metadata["metadata"], &instance); err != nil {
+		return ""
+	}
+	return instance.ID
 }
 
 type OperationError struct {
@@ -295,7 +303,6 @@ func (client LakehouseClient) ListJobs(ctx context.Context, request ListJobsRequ
 	return result, nil
 }
 
-// ExecuteJob uses the draft RPC action exercised by the HTTP mocks.
 func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJobRequest) (JobOperation, error) {
 	var result JobOperation
 	err := client.request(ctx, "executeLakehouseJob", request, &result)

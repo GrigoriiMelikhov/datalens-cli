@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -129,7 +128,7 @@ func submitJob(
 	request api.CreateJobRequest,
 	files *preparedJobFiles,
 ) (api.JobOperation, error) {
-	request.IdempotencyKey = newJobCreationKey()
+	request.IdempotencyKey = NewIdempotencyKey()
 	operation, err := createJobWithRetry(ctx, client, request)
 	var pending *api.UploadsRequired
 	if !errors.As(err, &pending) {
@@ -152,25 +151,9 @@ func createJobWithRetry(
 	client api.LakehouseClient,
 	request api.CreateJobRequest,
 ) (api.JobOperation, error) {
-	delay := RequestInterval
-	for {
-		operation, err := client.CreateJob(ctx, request)
-		if err == nil || CannotRetryRequest(err) {
-			return operation, err
-		}
-		if err := WaitForRequest(ctx, delay); err != nil {
-			return api.JobOperation{}, err
-		}
-		delay = min(delay*2, MaxRequestRetryDelay)
-	}
-}
-
-func newJobCreationKey() string {
-	var id [16]byte
-	rand.Read(id[:])
-	id[6] = id[6]&0x0f | 0x40
-	id[8] = id[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	return RetrySubmission(ctx, func() (api.JobOperation, error) {
+		return client.CreateJob(ctx, request)
+	})
 }
 
 type createdJob struct {

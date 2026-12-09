@@ -55,7 +55,7 @@ func TestLakehouseCreateResolvesConfigAndFilesThroughSymlink(t *testing.T) {
 			return jobHTTPResponse(http.StatusOK, `{"inputFiles":[{"path":"data.csv","aliases":[]}],"localModules":[]}`), nil
 		case "/rpc/createLakehouseJob":
 			digest := sha256.Sum256([]byte(input))
-			assertCreateJobJSONRequest(t, request, map[string]any{
+			assertJobMutationJSONRequest(t, request, map[string]any{
 				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env", "name": "Example Job",
 				"filesMetadata": map[string]any{"inputFiles": []any{map[string]any{
 					"path": "data.csv", "sha256": hex.EncodeToString(digest[:]), "sizeBytes": strconv.Itoa(len(input)),
@@ -139,7 +139,7 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 			assertJSONRequest(t, r, map[string]any{"yamlConfig": yaml})
 			writeJobJSON(t, w, http.StatusOK, json.RawMessage(emptyJobFileDeclarations))
 		case "/rpc/createLakehouseJob":
-			assertCreateJobJSONRequest(t, r, map[string]any{
+			assertJobMutationJSONRequest(t, r, map[string]any{
 				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env",
 				"name": "Example Job", "description": "Example description",
 			})
@@ -746,17 +746,17 @@ func assertJSONRequest(t *testing.T, r *http.Request, want map[string]any) {
 	}
 }
 
-func assertCreateJobJSONRequest(t *testing.T, request *http.Request, want map[string]any) {
+func assertJobMutationJSONRequest(t *testing.T, request *http.Request, want map[string]any) {
 	t.Helper()
 	var got map[string]any
 	if err := json.NewDecoder(request.Body).Decode(&got); err != nil {
-		t.Errorf("decode Create body: %v", err)
+		t.Errorf("decode Job request: %v", err)
 		return
 	}
 	assertJobIdempotencyKey(t, request, got)
 	delete(got, "idempotencyKey")
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Create arguments = %v, want %v", got, want)
+		t.Errorf("Job request = %v, want %v", got, want)
 	}
 }
 
@@ -764,7 +764,7 @@ func assertJobIdempotencyKey(t *testing.T, request *http.Request, body map[strin
 	t.Helper()
 	key, _ := body["idempotencyKey"].(string)
 	if len(key) != 36 || key[14] != '4' {
-		t.Errorf("expected a generated UUIDv4 in the Create body, got %q", key)
+		t.Errorf("expected a generated UUIDv4 in the Job request, got %q", key)
 	}
 	if request.Header.Get("Idempotency-Key") != "" {
 		t.Error("unexpected Idempotency-Key HTTP header")

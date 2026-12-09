@@ -59,8 +59,8 @@ func jobExecutionRequest(
 	specs []string,
 	args []string,
 ) (api.ExecuteJobRequest, error) {
-	if strings.TrimSpace(jobID) == "" {
-		return api.ExecuteJobRequest{}, lakehouse.UsageError("Provide a nonempty --job-id.")
+	if err := jobs.ValidateID(jobID, "--job-id"); err != nil {
+		return api.ExecuteJobRequest{}, err
 	}
 	specifications, err := parseComputeSpecifications(specs)
 	if err != nil {
@@ -123,7 +123,10 @@ func executeJob(
 	request api.ExecuteJobRequest,
 ) error {
 	ctx := cmd.Context()
-	operation, err := session.Client.ExecuteJob(ctx, request)
+	request.IdempotencyKey = jobs.NewIdempotencyKey()
+	operation, err := jobs.RetrySubmission(ctx, func() (api.JobOperation, error) {
+		return session.Client.ExecuteJob(ctx, request)
+	})
 	if err != nil {
 		return err
 	}
@@ -145,7 +148,7 @@ func executeJob(
 }
 
 func shouldWaitForJobInstanceID(operation api.JobOperation) bool {
-	return !operation.Done && operation.Error == nil && strings.TrimSpace(operation.Metadata.Instance.ID) == ""
+	return !operation.Done && operation.Error == nil && strings.TrimSpace(operation.JobInstanceID()) == ""
 }
 
 func reportJobExecution(session lakehouse.Session, operation api.JobOperation) error {
@@ -158,7 +161,7 @@ func reportJobExecution(session lakehouse.Session, operation api.JobOperation) e
 			ExitCode:    1,
 		}
 	}
-	instanceID := operation.Metadata.Instance.ID
+	instanceID := operation.JobInstanceID()
 	if strings.TrimSpace(instanceID) == "" {
 		session.Output.ErrorOperationID = operation.ID
 		return jobs.InvalidOperationResponse()

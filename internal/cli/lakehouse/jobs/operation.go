@@ -2,7 +2,9 @@ package jobs
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -11,9 +13,31 @@ import (
 )
 
 const (
-	RequestInterval      = time.Second
-	MaxRequestRetryDelay = 10 * time.Second
+	requestInterval      = time.Second
+	maxRequestRetryDelay = 10 * time.Second
 )
+
+func NewIdempotencyKey() string {
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
+func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error)) (api.JobOperation, error) {
+	delay := requestInterval
+	for {
+		operation, err := submit()
+		if err == nil || cannotRetryRequest(err) {
+			return operation, err
+		}
+		if err := waitForRequest(ctx, delay); err != nil {
+			return api.JobOperation{}, err
+		}
+		delay = min(delay*2, maxRequestRetryDelay)
+	}
+}
 
 func PollOperation(
 	ctx context.Context,
@@ -21,31 +45,31 @@ func PollOperation(
 	operationID string,
 	shouldContinue func(api.JobOperation) bool,
 ) (api.JobOperation, error) {
-	delay := RequestInterval
+	delay := requestInterval
 	for {
-		if err := WaitForRequest(ctx, delay); err != nil {
+		if err := waitForRequest(ctx, delay); err != nil {
 			return api.JobOperation{}, err
 		}
 		operation, err := client.GetOperation(ctx, operationID)
 		if err != nil {
-			if CannotRetryRequest(err) {
+			if cannotRetryRequest(err) {
 				return api.JobOperation{}, err
 			}
-			delay = min(delay*2, MaxRequestRetryDelay)
+			delay = min(delay*2, maxRequestRetryDelay)
 			continue
 		}
 		if operation.ID != operationID {
 			return api.JobOperation{}, InvalidOperationResponse()
 		}
 		if shouldContinue(operation) {
-			delay = RequestInterval
+			delay = requestInterval
 			continue
 		}
 		return operation, nil
 	}
 }
 
-func WaitForRequest(ctx context.Context, delay time.Duration) error {
+func waitForRequest(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -55,7 +79,7 @@ func WaitForRequest(ctx context.Context, delay time.Duration) error {
 	return context.Cause(ctx)
 }
 
-func CannotRetryRequest(err error) bool {
+func cannotRetryRequest(err error) bool {
 	var failure *output.Error
 	if !errors.As(err, &failure) {
 		return true

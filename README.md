@@ -240,7 +240,7 @@ The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job obje
 
 ### Execute a Lakehouse Job
 
-Use the saved Job ID with a Cloud profile configured for the development API or mock.
+Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).
 
 ```sh
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID
@@ -248,11 +248,11 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64
 ```
 
-Omit both overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
+Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
 
 The command prints the JobInstance ID and the operation ID as text or as `jobInstanceId` and `operationId` in JSON. If the operation initially has only the Job ID, the command polls until the JobInstance ID becomes available. The command can return while the run is still in progress. The default timeout is 30 seconds.
 
-The draft HTTP contract used by the mock calls `executeLakehouseJob` with `jobId` and optional `overrides.computeSpecifications` and `overrides.arguments` (an array of `{name, value}` objects). It reads the instance ID from `metadata.metadata.id` on the operation returned by Execute or `getLakehouseOperation`. Verify the RPC name, request fields, operation metadata and error payloads against the public BFF when Execute is available.
+The CLI calls `executeLakehouseJob` with `jobId`, a generated `idempotencyKey`, and any supplied overrides. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI reads it through `getLakehouseOperation` and takes the instance ID from the Execute metadata. A missing-files response is reported as a launch error.
 
 ### Architecture
 
