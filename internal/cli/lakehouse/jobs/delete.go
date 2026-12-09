@@ -15,27 +15,21 @@ import (
 )
 
 func deleteJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
-	var confirm string
+	var jobID, confirm string
 	cmd := &cobra.Command{
-		Use:     "delete JOB_ID",
+		Use:     "delete --job-id JOB_ID",
 		Short:   "Delete a Lakehouse Job",
 		Long:    "Delete a Lakehouse Job and wait for the deletion operation to finish.",
-		Example: "  datalens lakehouse jobs delete JOB_ID --confirm=yes",
-		Args:    validateDeleteJobArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDeleteJob(cmd, args[0], confirm, openSession)
+		Example: "  datalens lakehouse jobs delete --job-id JOB_ID --confirm=yes",
+		Args:    lakehouse.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runDeleteJob(cmd, jobID, confirm, openSession)
 		},
 	}
+	cmd.Flags().StringVar(&jobID, "job-id", "", "Job ID returned by Create (required)")
 	cmd.Flags().StringVar(&confirm, "confirm", "", "Pass yes to delete without a prompt")
 	cmd.Flags().Duration("timeout", 10*time.Minute, "Time limit for confirmation, authentication, and Job deletion")
 	return cmd
-}
-
-func validateDeleteJobArgs(cmd *cobra.Command, args []string) error {
-	if err := cobra.ExactArgs(1)(cmd, args); err != nil {
-		return lakehouse.UsageError("Provide exactly one Job ID. See 'datalens lakehouse jobs delete --help'.")
-	}
-	return nil
 }
 
 func runDeleteJob(
@@ -44,8 +38,8 @@ func runDeleteJob(
 	confirm string,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if strings.TrimSpace(jobID) == "" {
-		return lakehouse.UsageError("Provide a nonempty Job ID. See 'datalens lakehouse jobs delete --help'.")
+	if err := ValidateID(jobID, "--job-id"); err != nil {
+		return err
 	}
 	if err := confirmJobDeletion(cmd, jobID, confirm); err != nil {
 		return err

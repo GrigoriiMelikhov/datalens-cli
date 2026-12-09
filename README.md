@@ -258,13 +258,15 @@ The CLI generates a UUID as the idempotency key unless you provide `--idempotenc
 
 ### Delete a Lakehouse Job
 
+Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).
+
 ```sh
-datalens lakehouse jobs delete JOB_ID --profile=work --confirm=yes
+datalens lakehouse jobs delete --profile=work --job-id=JOB_ID --confirm=yes
 ```
 
 Omit `--confirm=yes` to confirm interactively. The flag is required in scripts and with `--format=json`. The command waits for deletion to finish before reporting success. JSON output contains `jobId` and `operationId`. Errors during the wait include the operation ID if available. Use `--timeout` to change the 10-minute limit. A timeout or interruption stops the CLI's wait.
 
-The mock sends `POST /rpc/deleteLakehouseJob` with `{"jobId":"JOB_ID"}` and expects a Lakehouse operation. The public API v3 schema documents `getLakehouseOperation` for polling. The Delete action and its HTTP error mapping still need verification against the BFF.
+The CLI calls `deleteLakehouseJob` with `jobId` and polls `getLakehouseOperation` if the operation is still pending.
 
 ### Architecture
 

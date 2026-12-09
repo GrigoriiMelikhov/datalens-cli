@@ -312,7 +312,6 @@ func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJob
 	return result, err
 }
 
-// DeleteJob uses the proposed Jobs BFF contract exercised by the mocks.
 func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobOperation, error) {
 	request := struct {
 		JobID string `json:"jobId"`

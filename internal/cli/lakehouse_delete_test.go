@@ -9,10 +9,12 @@ import (
 	"testing/synctest"
 )
 
+const deleteJobMetadata = `{"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.DeleteJobMetadata","jobId":"job-1"}`
+const pendingJobDeletion = `{"id":"delete-op","done":false,"metadata":` + deleteJobMetadata + `}`
+
 func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const pending = `{"id":"delete-op","done":false,"metadata":{"jobId":"job-1"}}`
-		const done = `{"id":"delete-op","done":true,"metadata":{"jobId":"job-1"},"response":{}}`
+		const done = `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"response":{}}`
 		deletes, polls := 0, 0
 		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			assertJobAPIHeaders(t, r)
@@ -20,12 +22,12 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 			case "/rpc/deleteLakehouseJob":
 				deletes++
 				assertJSONRequest(t, r, map[string]any{"jobId": "job-1"})
-				return jobHTTPResponse(http.StatusOK, pending), nil
+				return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 			case "/rpc/getLakehouseOperation":
 				polls++
 				assertJSONRequest(t, r, map[string]any{"operationId": "delete-op"})
 				if polls == 1 {
-					return jobHTTPResponse(http.StatusOK, pending), nil
+					return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 				}
 				return jobHTTPResponse(http.StatusOK, done), nil
 			default:
@@ -33,7 +35,7 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 				return nil, nil
 			}
 		}))
-		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "job-1", "--confirm=yes", "--format=json")
+		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id", "job-1", "--confirm=yes", "--format=json")
 		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 2 {
 			t.Fatalf("unexpected deletion result: %#v (delete requests %d, polls %d)", result, deletes, polls)
 		}
@@ -60,7 +62,7 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 		},
 		{
 			name: "operation fails", code: "JOB_DELETE_FAILED", exitCode: 1, apiDetail: "Internal error",
-			pollBody: `{"id":"delete-op","done":true,"metadata":{"jobId":"job-1"},"error":{"code":13,"message":"Internal error"}}`,
+			pollBody: `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"error":{"code":13,"message":"Internal error","details":[]}}`,
 		},
 		{name: "timeout", code: "TIMEOUT", exitCode: 1},
 		{name: "interrupted", interrupt: true, code: "INTERRUPTED", exitCode: 130},
@@ -71,14 +73,13 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 				defer cancel()
 				deletes, polls := 0, 0
 				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					const pending = `{"id":"delete-op","done":false,"metadata":{"jobId":"job-1"}}`
 					switch r.URL.Path {
 					case "/rpc/deleteLakehouseJob":
 						deletes++
 						if test.rejected {
-							return jobHTTPResponse(http.StatusForbidden, `{"code":"PERMISSION_DENIED","message":"Permission denied."}`), nil
+							return jobHTTPResponse(http.StatusForbidden, `{"code":"PERMISSION_DENIED","message":"Permission denied.","requestId":"request-1"}`), nil
 						}
-						return jobHTTPResponse(http.StatusOK, pending), nil
+						return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 					case "/rpc/getLakehouseOperation":
 						polls++
 						if test.interrupt {
@@ -88,19 +89,23 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 						if test.pollBody != "" {
 							return jobHTTPResponse(http.StatusOK, test.pollBody), nil
 						}
-						return jobHTTPResponse(http.StatusOK, pending), nil
+						return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 					default:
 						t.Fatalf("unexpected request %s", r.URL)
 						return nil, nil
 					}
 				}))
-				result := execute(ctx, options, "lakehouse", "jobs", "delete", "job-1", "--confirm=yes", "--format=json", "--timeout=1500ms")
+				result := execute(ctx, options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json", "--timeout=1500ms")
 				assertFailure(t, result, test.exitCode, test.code)
 				failure := document(t, result.stderr)["error"].(map[string]any)
 				wantPolls := 1
 				var wantOperation any = "delete-op"
 				if test.rejected {
 					wantPolls, wantOperation = 0, nil
+					if failure["httpStatus"] != float64(http.StatusForbidden) ||
+						failure["apiCode"] != "PERMISSION_DENIED" || failure["requestId"] != "request-1" {
+						t.Errorf("unexpected API error details: %v", failure)
+					}
 				}
 				if deletes != 1 || polls != wantPolls || failure["operationId"] != wantOperation {
 					t.Errorf("error = %v, delete requests = %d, polls = %d", failure, deletes, polls)
@@ -122,11 +127,12 @@ func TestLakehouseDeleteValidatesBeforeOpeningProfile(t *testing.T) {
 		exitCode int
 	}{
 		{name: "missing ID", args: []string{"--confirm=yes"}, code: "INVALID_USAGE", exitCode: 2},
-		{name: "blank ID", args: []string{" \t", "--confirm=yes"}, code: "INVALID_USAGE", exitCode: 2},
-		{name: "extra ID", args: []string{"job-1", "job-2", "--confirm=yes"}, code: "INVALID_USAGE", exitCode: 2},
-		{name: "invalid confirmation", args: []string{"job-1", "--confirm=no"}, code: "INVALID_USAGE", exitCode: 2},
-		{name: "noninteractive without confirmation", args: []string{"job-1"}, code: "CONFIRMATION_REQUIRED", exitCode: 2},
-		{name: "JSON without confirmation", args: []string{"job-1"}, code: "CONFIRMATION_REQUIRED", terminal: true, exitCode: 2},
+		{name: "blank ID", args: []string{"--job-id= \t", "--confirm=yes"}, code: "INVALID_USAGE", exitCode: 2},
+		{name: "ID longer than 50 characters", args: []string{"--job-id=" + strings.Repeat("ж", 51), "--confirm=yes"}, code: "INVALID_USAGE", exitCode: 2},
+		{name: "positional ID", args: []string{"job-1", "--confirm=yes"}, code: "INVALID_USAGE", exitCode: 2},
+		{name: "invalid confirmation", args: []string{"--job-id=job-1", "--confirm=no"}, code: "INVALID_USAGE", exitCode: 2},
+		{name: "noninteractive without confirmation", args: []string{"--job-id=job-1"}, code: "CONFIRMATION_REQUIRED", exitCode: 2},
+		{name: "JSON without confirmation", args: []string{"--job-id=job-1"}, code: "CONFIRMATION_REQUIRED", terminal: true, exitCode: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			options := testOptions(nil)
@@ -148,7 +154,7 @@ func TestLakehouseDeleteRequiresConfirmationWithoutTerminal(t *testing.T) {
 		return "", nil
 	}
 	options.In = strings.NewReader("yes\n")
-	result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "job-1")
+	result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1")
 	if result.code != 2 || result.stdout != "" || !strings.Contains(result.stderr, "pass --confirm=yes") ||
 		strings.Contains(result.stderr, "[y/N]") {
 		t.Fatalf("unexpected noninteractive result: %#v", result)
@@ -162,16 +168,16 @@ func TestLakehouseDeleteInteractiveConfirmation(t *testing.T) {
 			t.Fatalf("unexpected request %s", r.URL)
 		}
 		calls++
-		return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true,"metadata":{"jobId":"job-1"}}`), nil
+		return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true,"metadata":`+deleteJobMetadata+`}`), nil
 	}))
 	options.IsTerminal = func(io.Reader) bool { return true }
 	options.In = strings.NewReader("no\n")
-	if result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "job-1"); result.code != 1 ||
+	if result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1"); result.code != 1 ||
 		result.stdout != "" || !strings.Contains(result.stderr, "Job deletion cancelled") || calls != 0 {
 		t.Fatalf("unexpected declined deletion: %#v (requests %d)", result, calls)
 	}
 	options.In = strings.NewReader("yes\n")
-	if result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "job-1"); result.code != 0 ||
+	if result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1"); result.code != 0 ||
 		result.stdout != "Deleted Job \"job-1\".\n" || !strings.Contains(result.stderr, "Delete Job \"job-1\"? [y/N]") || calls != 1 {
 		t.Fatalf("unexpected confirmed deletion: %#v (requests %d)", result, calls)
 	}
