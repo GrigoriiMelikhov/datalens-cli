@@ -26,7 +26,7 @@ func TestHelpAndVersionIgnoreConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, corrupt := range []bool{false, true} {
-		for _, args := range [][]string{{"--help"}, {"help"}, {"version"}, {"version", "--format", "json"}, {"profiles", "--help"}, {"help", "profiles", "create"}, {"help", "tenant", "settings", "show"}} {
+		for _, args := range [][]string{{"--help"}, {"help"}, {"version"}, {"version", "--format", "json"}, {"profiles", "--help"}, {"help", "profiles", "create"}, {"help", "tenant", "settings", "show"}, {"help", "lakehouse", "jobs", "create"}} {
 			env := map[string]string{"DATALENS_PROFILE": "missing"}
 			if corrupt {
 				env["DATALENS_CONFIG_DIR"] = dir
@@ -557,8 +557,8 @@ func TestCancellationExitCodes(t *testing.T) {
 }
 
 func TestUnimplementedCommandsAreNotExposed(t *testing.T) {
-	for _, name := range []string{"auth", "update", "workbook", "lakehouse"} {
-		assertFailure(t, execute(context.Background(), testOptions(nil), name, "--format", "json"), 2, "INVALID_USAGE")
+	for _, args := range [][]string{{"auth"}, {"update"}, {"workbook"}, {"lakehouse", "jobs", "delete"}} {
+		assertFailure(t, execute(context.Background(), testOptions(nil), append(args, "--format", "json")...), 2, "INVALID_USAGE")
 	}
 }
 

@@ -92,7 +92,7 @@ The CLI uses the first configured token source. A profile with a token command o
 4. `DATALENS_TOKEN`.
 5. The file named by `DATALENS_TOKEN_PATH`.
 
-A token command runs once per API call, directly without a shell. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
+The CLI runs a token command directly without a shell. `lakehouse jobs create` runs it once per command invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
 
 Use `profiles list` to find a profile with invalid settings. You can delete that profile or continue using another one. To change a profile’s settings, delete it and create it again. Use `datalens profiles delete work --confirm=yes` in scripts. You can delete any profile, including one named `default`. When you delete the active profile, the first remaining profile in alphabetical order becomes active.
 
@@ -196,6 +196,34 @@ datalens version
 ```
 
 Run `make check` for formatting and vet, `make test` for Go tests with the race detector, and `python3 -B scripts/test_install.py` for shell installer tests. CI runs the Go tests on Windows and uses PowerShell to install stable and beta packages and check their embedded versions.
+
+### Create a Lakehouse Job
+
+Select a Cloud profile configured for your DataLens organization. For a manual run, pass an IAM token in `--auth-token`. If you already have an authenticated `yc` profile, you can get a token with `yc iam create-token`.
+
+```sh
+datalens lakehouse jobs create --profile=work --auth-token="$IAM_TOKEN" \
+  --config=jobs/example.yaml \
+  --collection-id=COLLECTION_ID --cloud-environment-id=CLOUD_ENVIRONMENT_ID \
+  --name="Example Job"
+```
+
+Use `--name` to name the Job and `--description` to add an optional description. The CLI resolves file paths from the YAML file's directory. It packs local Python modules into ZIP archives and uploads only the missing files requested by the API. If uploads are required, the CLI retries creation with the same automatically generated idempotency key.
+
+Module directories are packed recursively, including hidden files such as `.env` and files under `.git`. A symlink encountered inside a module directory makes packaging fail. Keep the files the Job needs in a dedicated directory. For example, this fragment in `jobs/example.yaml` packs `jobs/job_modules/`.
+
+```yaml
+env:
+  python:
+    local-paths:
+      - job_modules
+```
+
+The command retries temporary failures when submitting Create or polling the operation, within the command timeout. If waiting fails, the error includes the operation ID when available. The default time limit for the entire command is 10 minutes. Use `--timeout` to change it.
+
+You can also use any of the [standard token sources](#profiles-and-authentication), such as a token command configured in the selected profile.
+
+The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouseOperation`. It sends `idempotencyKey` in the Create JSON body. When Create returns HTTP 400 with a typed `FileUploadsRequired` detail, the CLI uploads the requested files and sends the same Create request again.
 
 ### Architecture
 

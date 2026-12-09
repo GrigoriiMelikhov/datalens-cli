@@ -92,9 +92,11 @@ func readSelected[T any](loc schemaLocation, read func(string) (T, error)) (T, e
 	path, err := loc.selectedPath()
 	for err == nil {
 		value, readErr := read(path)
-		if !errors.Is(readErr, os.ErrNotExist) {
+		if readErr == nil || !loc.versioned {
 			return value, readErr
 		}
+		// A refresh can retire the selected file before it opens. Windows can
+		// report an access error for a file pending deletion.
 		previous := path
 		path, err = loc.selectedPath()
 		if err == nil && path == previous {

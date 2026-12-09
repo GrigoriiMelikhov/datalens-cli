@@ -35,28 +35,47 @@ func safeErrorMessage(value, credential string) string {
 }
 
 func readHTTPError(ctx context.Context, resp *http.Response, cancelRequest context.CancelFunc, credential string, failure *output.Error) error {
-	failure.HTTPStatus = resp.StatusCode
-	failure.RequestID = safeErrorID(resp.Header.Get("X-Request-Id"), credential)
+	setHTTPErrorMetadata(resp, credential, failure)
 	const limit = 64 << 10
 	if resp.ContentLength > limit {
 		return failure
 	}
-	// Once the status is known, a stalled diagnostic body should not hold up the command.
-	timer := time.AfterFunc(time.Second, cancelRequest)
-	defer timer.Stop()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	data, err := readHTTPErrorBody(resp.Body, limit, cancelRequest)
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
+	if err == nil && len(data) <= limit {
+		decodeHTTPErrorDetails(data, credential, failure)
+	}
+	return failure
+}
+
+func readHTTPErrorBody(
+	body io.Reader,
+	limit int64,
+	cancelRequest context.CancelFunc,
+) ([]byte, error) {
+	// Once the status is known, a stalled error body should not hold up the command.
+	timer := time.AfterFunc(time.Second, cancelRequest)
+	defer timer.Stop()
+	return io.ReadAll(io.LimitReader(body, limit+1))
+}
+
+func setHTTPErrorMetadata(resp *http.Response, credential string, failure *output.Error) {
+	failure.HTTPStatus = resp.StatusCode
+	failure.RequestID = safeErrorID(resp.Header.Get("X-Request-Id"), credential)
+}
+
+func decodeHTTPErrorDetails(data []byte, credential string, failure *output.Error) {
 	var body struct {
 		Code, Message, RequestID string
 	}
-	if err == nil && len(data) <= limit && utf8.Valid(data) && json.Unmarshal(data, &body) == nil {
-		failure.APICode = safeErrorID(body.Code, credential)
-		failure.APIMessage = safeErrorMessage(body.Message, credential)
-		if id := safeErrorID(body.RequestID, credential); id != "" {
-			failure.RequestID = id
-		}
+	if !utf8.Valid(data) || json.Unmarshal(data, &body) != nil {
+		return
 	}
-	return failure
+	failure.APICode = safeErrorID(body.Code, credential)
+	failure.APIMessage = safeErrorMessage(body.Message, credential)
+	if id := safeErrorID(body.RequestID, credential); id != "" {
+		failure.RequestID = id
+	}
 }
