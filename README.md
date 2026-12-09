@@ -227,7 +227,7 @@ The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouse
 
 ### Get and list Lakehouse Jobs
 
-For preprod, use the same Cloud profile as for [Create](#create-a-lakehouse-job). Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
+Select a Cloud profile configured for your DataLens organization. Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
 
 ```sh
 datalens lakehouse jobs get --profile=work --job-id=JOB_ID
@@ -236,7 +236,7 @@ datalens lakehouse jobs list --profile=work --collection-id=COLLECTION_ID
 
 List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page returns `"jobs":[]` and can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
 
-The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page. [Lakehouse Jobs API in preprod](https://api.preprod.datalens.tech/#/LakehouseJobs/post_rpc_getLakehouseJob)
+The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
 
 ### Architecture
 
