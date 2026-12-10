@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"path"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/config"
@@ -305,6 +309,102 @@ func (client LakehouseClient) ListJobs(ctx context.Context, request ListJobsRequ
 		result.Jobs = []json.RawMessage{}
 	}
 	return result, nil
+}
+
+type ListJobInstancesRequest struct {
+	JobID     string `json:"jobId"`
+	PageSize  int    `json:"pageSize,omitempty,string"`
+	PageToken string `json:"pageToken,omitempty"`
+}
+
+type ListJobInstancesResponse struct {
+	JobInstances  []json.RawMessage `json:"jobInstances"`
+	NextPageToken string            `json:"nextPageToken"`
+}
+
+func (page *ListJobInstancesResponse) UnmarshalJSON(raw []byte) error {
+	var payload struct {
+		JobInstances  jobInstanceList            `json:"jobInstances"`
+		NextPageToken *string                    `json:"nextPageToken"`
+		OtherFields   map[string]json.RawMessage `json:",embed"`
+	}
+	if err := jsonv2.Unmarshal(raw, &payload); err != nil {
+		return err
+	}
+	if payload.NextPageToken == nil {
+		return errors.New("expected a string nextPageToken")
+	}
+	if payload.JobInstances == nil {
+		// Accept a token-only page when an empty repeated field is omitted.
+		if len(payload.OtherFields) != 0 {
+			return errors.New("expected a jobInstances array alongside additional fields")
+		}
+		payload.JobInstances = []json.RawMessage{}
+	}
+	*page = ListJobInstancesResponse{JobInstances: payload.JobInstances, NextPageToken: *payload.NextPageToken}
+	return nil
+}
+
+type jobInstanceList []json.RawMessage
+
+func (instances *jobInstanceList) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
+	if err := jsonv2.UnmarshalDecode(decoder, (*[]json.RawMessage)(instances)); err != nil {
+		return err
+	}
+	if *instances == nil {
+		return errors.New("expected a jobInstances array")
+	}
+	return nil
+}
+
+func (client LakehouseClient) GetJobInstance(ctx context.Context, id string) (json.RawMessage, error) {
+	const action = "getLakehouseJobInstance"
+	request := struct {
+		JobInstanceID string `json:"jobInstanceId"`
+	}{JobInstanceID: id}
+	var result json.RawMessage
+	if err := client.request(ctx, action, request, &result); err != nil {
+		return nil, err
+	}
+	identity, ok := readJobInstanceIdentity(result)
+	if !ok || identity.ID != id {
+		return nil, invalidLakehouseResponse(action)
+	}
+	return result, nil
+}
+
+func (client LakehouseClient) ListJobInstances(ctx context.Context, request ListJobInstancesRequest) (ListJobInstancesResponse, error) {
+	const action = "listLakehouseJobInstances"
+	var result ListJobInstancesResponse
+	if err := client.request(ctx, action, request, &result); err != nil {
+		return ListJobInstancesResponse{}, err
+	}
+	for _, instance := range result.JobInstances {
+		identity, ok := readJobInstanceIdentity(instance)
+		if !ok || identity.JobID != request.JobID {
+			return ListJobInstancesResponse{}, invalidLakehouseResponse(action)
+		}
+	}
+	return result, nil
+}
+
+type jobInstanceIdentity struct {
+	ID    string `json:"id"`
+	JobID string `json:"jobId"`
+}
+
+func readJobInstanceIdentity(raw json.RawMessage) (jobInstanceIdentity, bool) {
+	var identity jobInstanceIdentity
+	err := jsonv2.Unmarshal(raw, &identity)
+	return identity, err == nil && !IsBlankLakehouseID(identity.ID) && !IsBlankLakehouseID(identity.JobID)
+}
+
+// IsBlankLakehouseID uses the ECMAScript whitespace set from the public API's ID patterns.
+func IsBlankLakehouseID(id string) bool {
+	return strings.TrimFunc(id, func(r rune) bool {
+		// ECMAScript includes BOM and excludes NEL compared with unicode.IsSpace.
+		return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r))
+	}) == ""
 }
 
 func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJobRequest) (JobOperation, error) {

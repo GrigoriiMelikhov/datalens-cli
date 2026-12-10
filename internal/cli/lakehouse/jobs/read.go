@@ -1,13 +1,15 @@
 package jobs
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -46,15 +48,15 @@ func runGetJob(
 }
 
 func ValidateID(id, flag string) error {
-	if strings.TrimSpace(id) == "" || utf8.RuneCountInString(id) > 50 {
+	if api.IsBlankLakehouseID(id) || utf8.RuneCountInString(id) > 50 {
 		return lakehouse.UsageError("Provide a nonempty " + flag + " of at most 50 characters.")
 	}
 	return nil
 }
 
 func listJobsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
-	var request api.ListJobsRequest
-	var pageSize string
+	var collectionID string
+	var page PageFlags
 	list := &cobra.Command{
 		Use:     "list --collection-id COLLECTION_ID",
 		Short:   "List a page of Lakehouse Jobs in a collection",
@@ -62,49 +64,67 @@ func listJobsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)
 		Example: "  datalens lakehouse jobs list --collection-id COLLECTION_ID",
 		Args:    lakehouse.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runListJobs(cmd, request, pageSize, openSession)
+			return runListJobs(cmd, collectionID, page, openSession)
 		},
 	}
-	flags := list.Flags()
-	flags.StringVar(&request.CollectionID, "collection-id", "", "Collection ID (required)")
-	flags.StringVar(&pageSize, "page-size", "10", "Maximum `count` of Jobs per page (1–100)")
-	flags.StringVar(&request.PageToken, "page-token", "", "Continuation token from the previous page")
+	list.Flags().StringVar(&collectionID, "collection-id", "", "Collection ID (required)")
+	page.Bind(list, "Jobs")
 	return list
 }
 
 func runListJobs(
 	cmd *cobra.Command,
-	request api.ListJobsRequest,
-	pageSize string,
+	collectionID string,
+	page PageFlags,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := ValidateID(request.CollectionID, "--collection-id"); err != nil {
+	if err := ValidateID(collectionID, "--collection-id"); err != nil {
 		return err
 	}
-	size, err := parsePageSize(pageSize)
+	size, err := page.Size()
 	if err != nil {
 		return err
 	}
-	request.PageSize = size
+	request := api.ListJobsRequest{CollectionID: collectionID, PageSize: size, PageToken: page.Token}
 	session, err := openSession(cmd)
 	if err != nil {
 		return err
 	}
-	page, err := session.Client.ListJobs(cmd.Context(), request)
+	result, err := session.Client.ListJobs(cmd.Context(), request)
 	if err != nil {
 		return err
 	}
-	result, err := json.Marshal(page)
-	if err != nil {
-		return err
-	}
-	return session.Output.APIResult(result)
+	return WritePage(session.Output, result)
 }
 
-func parsePageSize(value string) (int, error) {
-	size, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || size < 1 || size > 100 {
-		return 0, lakehouse.UsageError("--page-size must be between 1 and 100.")
+const maxPageSize = 100
+
+type PageFlags struct {
+	size  string
+	Token string
+}
+
+func (page *PageFlags) Bind(cmd *cobra.Command, resource string) {
+	flags := cmd.Flags()
+	sizeHelp := fmt.Sprintf("Maximum `count` of %s per page (1–%d)", resource, maxPageSize)
+	flags.StringVar(&page.size, "page-size", "10", sizeHelp)
+	flags.StringVar(&page.Token, "page-token", "", "Continuation token from the previous page")
+}
+
+func (page PageFlags) Size() (int, error) {
+	size, err := strconv.ParseInt(page.size, 10, 64)
+	if err != nil || size < 1 || size > maxPageSize {
+		return 0, lakehouse.UsageError(fmt.Sprintf("--page-size must be between 1 and %d.", maxPageSize))
 	}
 	return int(size), nil
+}
+
+func WritePage(writer *output.Writer, page any) error {
+	var result bytes.Buffer
+	encoder := json.NewEncoder(&result)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(page); err != nil {
+		return err
+	}
+	return writer.APIResult(result.Bytes())
 }

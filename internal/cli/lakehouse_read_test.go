@@ -8,7 +8,7 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
-const jobReadResponse = `{"id":"job-1","name":"Example","description":"Example job","collectionId":"collection","cloudEnvironmentId":"cloud-env","yamlConfig":"cmd: date\n","createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":[{"fileDescriptor":{"path":"data.csv","alias":"input"},` +
+const jobReadResponse = `{"id":"job-1","name":"Example","description":"Example job","collectionId":"collection","cloudEnvironmentId":"cloud-env","yamlConfig":"cmd: echo a && echo b > out\n","createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":[{"fileDescriptor":{"path":"data.csv","alias":"input"},` +
 	`"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sizeBytes":"42","compressionType":"NONE"}]}`
 
 func TestLakehouseGetJob(t *testing.T) {
@@ -19,16 +19,21 @@ func TestLakehouseGetJob(t *testing.T) {
 	}
 }
 
+func TestLakehouseGetJobAcceptsIDWithNextLineCharacter(t *testing.T) {
+	const id = "\u0085"
+	const response = `{"id":"\u0085"}`
+	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": id}, http.StatusOK, response)
+	result := execute(t.Context(), options, "lakehouse", "jobs", "get", "--job-id="+id, "--format=json")
+	if result.code != 0 || result.stdout != response+"\n" || result.stderr != "" {
+		t.Fatalf("get result = %#v", result)
+	}
+}
+
 func TestLakehouseGetUnknownJob(t *testing.T) {
 	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "unknown"}, http.StatusForbidden,
 		`{"code":"PERMISSION_DENIED","message":"Permission denied","requestId":"request-1"}`)
 	result := execute(t.Context(), options, "lakehouse", "jobs", "get", "--job-id=unknown", "--format=json")
-	assertFailure(t, result, 1, "API_ERROR")
-	failure := document(t, result.stderr)["error"].(map[string]any)
-	if failure["httpStatus"] != float64(http.StatusForbidden) || failure["apiCode"] != "PERMISSION_DENIED" ||
-		failure["apiMessage"] != "Permission denied" || failure["requestId"] != "request-1" {
-		t.Fatalf("unexpected API error details: %#v", failure)
-	}
+	assertJobReadAPIError(t, result, http.StatusForbidden, "PERMISSION_DENIED", "Permission denied")
 }
 
 func TestLakehouseListJobs(t *testing.T) {
@@ -98,6 +103,7 @@ func TestLakehouseReadValidatesArgumentsBeforeAuthentication(t *testing.T) {
 	}{
 		{"missing Job ID", []string{"get"}},
 		{"blank Job ID", []string{"get", "--job-id= "}},
+		{"BOM Job ID", []string{"get", "--job-id=\ufeff"}},
 		{"long Job ID", []string{"get", "--job-id=" + strings.Repeat("x", 51)}},
 		{"missing collection ID", []string{"list"}},
 		{"negative page size", []string{"list", "--collection-id=collection", "--page-size=-1"}},
@@ -134,4 +140,14 @@ func mockJobRead(t *testing.T, action string, payload map[string]any, status int
 		assertJSONRequest(t, request, payload)
 		return jobHTTPResponse(status, body), nil
 	}))
+}
+
+func assertJobReadAPIError(t *testing.T, result execution, status int, code, message string) {
+	t.Helper()
+	assertFailure(t, result, 1, "API_ERROR")
+	failure := document(t, result.stderr)["error"].(map[string]any)
+	if failure["httpStatus"] != float64(status) || failure["apiCode"] != code ||
+		failure["apiMessage"] != message || failure["requestId"] != "request-1" {
+		t.Fatalf("unexpected API error details: %#v", failure)
+	}
 }
