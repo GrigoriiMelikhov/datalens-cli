@@ -282,9 +282,9 @@ Select a Cloud profile configured for your DataLens organization. Pass the Job I
 datalens lakehouse jobs download-files --job-id JOB_ID --profile=work --output-dir ./job-files
 ```
 
-The CLI creates the destination directory as needed and preserves relative paths. A local module stored as ZIP gets a `.zip` suffix unless its name already has one. The CLI rejects paths that can escape the destination and refuses to overwrite existing files. The CLI downloads up to three files at a time. If a transfer fails, the CLI stops the other transfers and removes incomplete files. Completed files remain on disk. Use `--timeout` to change the 10-minute limit for the entire command.
+The CLI creates the destination directory as needed and preserves relative paths. A local module stored as ZIP gets a `.zip` suffix unless its name already has one. A module declared as `.` is saved as `job-module.zip`. If a generated archive name conflicts with another Job path, the CLI adds a number before `.zip`, such as `pkg-2.zip`. The CLI rejects paths that can escape the destination and refuses to overwrite existing files. The CLI downloads up to three files at a time and verifies the size and SHA-256 of each file. If a transfer fails, the CLI stops the other transfers and removes incomplete files. Completed files remain on disk. Use `--timeout` to change the 10-minute limit for the entire command.
 
-If some Job files are unavailable, the CLI downloads the available files and prints one warning on stderr listing the skipped files. With `--format=json`, the result includes `jobId`, `outputDir`, the saved paths in `files`, and any skipped Job paths in `unavailableFiles`.
+If some Job files are unavailable, the CLI downloads the available files and prints one warning on stderr listing the skipped files. With `--format=json`, the result includes `jobId`, `outputDir`, the saved paths in `files`, and any skipped Job paths in `unavailableFiles`. If another transfer fails, a JSON error includes the list in its `warning` field.
 
 ### Architecture
 

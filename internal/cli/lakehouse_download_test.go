@@ -2,8 +2,10 @@ package cli_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -18,31 +20,32 @@ import (
 )
 
 const (
-	jobDownloadURL = "https://storage.example/file?X-Amz-Signature=signed-secret"
-	jobInputFile   = `{"fileDescriptor":{"path":"data/input.csv","alias":"DATA"},"sha256":"` +
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `","sizeBytes":"8","compressionType":"NONE"}`
-	jobModuleFile = `{"fileDescriptor":{"path":"modules/pkg","alias":""},"sha256":"` +
+	jobDownloadURL   = "https://storage.example/file?X-Amz-Signature=signed-secret"
+	jobInputContents = "some,csv"
+	jobModuleFile    = `{"fileDescriptor":{"path":"modules/pkg","alias":""},"sha256":"` +
 		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + `","sizeBytes":"137","compressionType":"ZIP"}`
 )
+
+var jobInputFile = jobDownloadDescriptor("data/input.csv", "DATA", "NONE", []byte(jobInputContents))
 
 func TestLakehouseDownloadJobFiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "files")
 	archive := makeJobZip(t, "pkg/__init__.py", "NUMBER = 42\n")
+	moduleFile := jobDownloadDescriptor("modules/pkg", "", "ZIP", archive)
 	var storageRequests atomic.Int32
 	moduleURL := strings.Replace(jobDownloadURL, "/file?", "/module?", 1)
-	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+jobModuleFile+`,"downloadUrl":"`+moduleURL+
+	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+moduleFile+`,"downloadUrl":"`+moduleURL+
 		`"},{"file":`+jobInputFile+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
-	options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, reply, func(r *http.Request) (*http.Response, error) {
+	options := mockJobFileDownloads(t, []string{jobInputFile, moduleFile}, reply, func(r *http.Request) (*http.Response, error) {
 		assertJobDownloadRequest(t, r)
 		storageRequests.Add(1)
 		switch r.URL.Path {
 		case "/file":
-			return jobHTTPResponse(http.StatusOK, "some,csv"), nil
+			return jobHTTPResponse(http.StatusOK, jobInputContents), nil
 		case "/module":
 			return jobHTTPResponse(http.StatusOK, string(archive)), nil
 		default:
-			t.Fatalf("unexpected download: %s", r.URL)
-			return nil, nil
+			return nil, fmt.Errorf("unexpected Object Storage path %q", r.URL.Path)
 		}
 	})
 	result := execute(t.Context(), options, downloadJobArgs(dir)...)
@@ -55,11 +58,77 @@ func TestLakehouseDownloadJobFiles(t *testing.T) {
 		len(files) != 2 || files[0] != "data/input.csv" || files[1] != "modules/pkg.zip" {
 		t.Fatalf("unexpected output %v", output)
 	}
-	for name, content := range map[string]string{"data/input.csv": "some,csv", "modules/pkg.zip": string(archive)} {
+	for name, content := range map[string]string{"data/input.csv": jobInputContents, "modules/pkg.zip": string(archive)} {
 		local, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
 		if err != nil || string(local) != content {
 			t.Errorf("%s contents = %q, err = %v", name, local, err)
 		}
+	}
+}
+
+func TestLakehouseDownloadJobChoosesSafeArchiveNames(t *testing.T) {
+	archive := makeJobZip(t, "greeting.py", "NUMBER = 42\n")
+	for _, test := range []struct {
+		name, modulePath, inputPath, archivePath string
+	}{
+		{"root module", ".", "data/input.csv", "job-module.zip"},
+		{"archive name matches a file", "modules/pkg", "modules/pkg.zip", "modules/pkg-2.zip"},
+		{"archive name matches a file ignoring case", "modules/pkg", "modules/PKG.zip", "modules/pkg-2.zip"},
+		{"archive name matches a directory", "modules/pkg", "modules/pkg.zip/input.csv", "modules/pkg-2.zip"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			module := jobDownloadDescriptor(test.modulePath, "", "ZIP", archive)
+			input := jobDownloadDescriptor(test.inputPath, "DATA", "NONE", []byte(jobInputContents))
+			options := mockJobFileDownloads(t, []string{module, input}, nil, func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/file":
+					return jobHTTPResponse(http.StatusOK, string(archive)), nil
+				case "/module":
+					return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+				default:
+					t.Errorf("unexpected Object Storage path %q", r.URL.Path)
+					return nil, errors.New("unexpected download")
+				}
+			})
+			result := execute(t.Context(), options, downloadJobArgs(dir)...)
+			if result.code != 0 || result.stderr != "" {
+				t.Fatalf("download = %#v", result)
+			}
+			summary := document(t, result.stdout)
+			if !reflect.DeepEqual(summary["files"], []any{test.archivePath, test.inputPath}) {
+				t.Fatalf("unexpected download summary: %v", summary)
+			}
+			for path, expected := range map[string]string{test.archivePath: string(archive), test.inputPath: jobInputContents} {
+				data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(path)))
+				if err != nil || string(data) != expected {
+					t.Errorf("file %q contents = %q, err = %v", path, data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLakehouseDownloadJobRejectsUnexpectedContents(t *testing.T) {
+	for _, test := range []struct {
+		name, contents, detail string
+	}{
+		{"truncated", "some", "file size"},
+		{"extra bytes", jobInputContents + "extra", "file size"},
+		{"wrong bytes at the expected size", "else,csv", "file SHA-256"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			options := mockJobFileDownloads(t, []string{jobInputFile}, nil, func(*http.Request) (*http.Response, error) {
+				return jobHTTPResponse(http.StatusOK, test.contents), nil
+			})
+			result := execute(t.Context(), options, downloadJobArgs(dir)...)
+			assertFailure(t, result, 1, "JOB_DOWNLOAD_FAILED")
+			if !strings.Contains(result.stderr, test.detail) {
+				t.Fatalf("unexpected download failure: %s", result.stderr)
+			}
+			assertNoDownloadedFile(t, dir)
+		})
 	}
 }
 
@@ -141,7 +210,8 @@ func TestLakehouseDownloadJobStorageFailures(t *testing.T) {
 			options := mockJobFileDownloads(t, []string{jobInputFile}, nil, func(r *http.Request) (*http.Response, error) {
 				assertJobDownloadRequest(t, r)
 				if r.URL.Path != "/file" {
-					t.Fatalf("unexpected download: %s", r.URL)
+					t.Errorf("unexpected Object Storage path %q", r.URL.Path)
+					return nil, errors.New("unexpected download")
 				}
 				return test.reply(r)
 			})
@@ -208,8 +278,9 @@ func TestLakehouseDownloadJobKeepsExistingFiles(t *testing.T) {
 
 func TestLakehouseDownloadJobReportsUnavailableFilesAndSavesTheRest(t *testing.T) {
 	archive := makeJobZip(t, "pkg/__init__.py", "NUMBER = 42\n")
+	moduleFile := jobDownloadDescriptor("modules/pkg", "", "ZIP", archive)
 	moduleURL := strings.Replace(jobDownloadURL, "/file?", "/module?", 1)
-	moduleLink := `{"file":` + jobModuleFile + `,"downloadUrl":"` + moduleURL + `"}`
+	moduleLink := `{"file":` + moduleFile + `,"downloadUrl":"` + moduleURL + `"}`
 
 	for _, test := range []struct {
 		name, otherLinks string
@@ -224,7 +295,7 @@ func TestLakehouseDownloadJobReportsUnavailableFilesAndSavesTheRest(t *testing.T
 		t.Run(test.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "output")
 			reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[`+test.otherLinks+moduleLink+`]}`)
-			options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, reply, func(r *http.Request) (*http.Response, error) {
+			options := mockJobFileDownloads(t, []string{jobInputFile, moduleFile}, reply, func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path != "/module" {
 					t.Errorf("unexpected Object Storage request for %s", r.URL.Path)
 					return jobHTTPResponse(http.StatusForbidden, ""), nil
@@ -261,6 +332,34 @@ func TestLakehouseDownloadJobGroupsUnavailableFilesInOneWarning(t *testing.T) {
 		t.Fatalf("download = %#v", result)
 	}
 	assertNoDownloadedFile(t, dir)
+}
+
+func TestLakehouseDownloadJobReportsUnavailableFilesWhenAnotherTransferFails(t *testing.T) {
+	for _, format := range []string{"text", "json"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+jobInputFile+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
+			options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, reply, func(*http.Request) (*http.Response, error) {
+				return jobHTTPResponse(http.StatusForbidden, ""), nil
+			})
+			args := downloadJobArgs(dir)
+			args[len(args)-1] = "--format=" + format
+			result := execute(t.Context(), options, args...)
+			const warning = `Could not download Job files "modules/pkg".`
+			if result.code != 1 || result.stdout != "" {
+				t.Fatalf("download = %#v", result)
+			}
+			if format == "json" {
+				summary := document(t, result.stderr)
+				failure, _ := summary["error"].(map[string]any)
+				if summary["warning"] != warning || failure["code"] != "JOB_DOWNLOAD_FAILED" {
+					t.Fatalf("unexpected JSON error: %v", summary)
+				}
+			} else if !strings.Contains(result.stderr, "Warning: "+warning+"\n") {
+				t.Fatalf("missing warning in %q", result.stderr)
+			}
+		})
+	}
 }
 
 func TestLakehouseDownloadJobStopsInterruptedTransfers(t *testing.T) {
@@ -310,7 +409,7 @@ func TestLakehouseDownloadJobRunsThreeTransfersAtATime(t *testing.T) {
 		options := mockJobFileDownloads(t, descriptors, nil, func(r *http.Request) (*http.Response, error) {
 			started.Add(1)
 			<-release
-			return jobHTTPResponse(http.StatusOK, "some,csv"), nil
+			return jobHTTPResponse(http.StatusOK, jobInputContents), nil
 		})
 		result := make(chan execution, 1)
 		go func() {
@@ -418,11 +517,22 @@ func mockJobFileDownloads(
 			return downloadReply, nil
 		default:
 			if get == nil {
-				t.Fatalf("unexpected request %s", r.URL)
+				t.Errorf("unexpected request for %q", r.URL.Path)
+				return nil, errors.New("unexpected request")
 			}
 			return get(r)
 		}
 	}))
+}
+
+func jobDownloadDescriptor(
+	filePath string,
+	alias string,
+	compressionType string,
+	contents []byte,
+) string {
+	return fmt.Sprintf(`{"fileDescriptor":{"path":%q,"alias":%q},"sha256":"%x","sizeBytes":"%d","compressionType":%q}`,
+		filePath, alias, sha256.Sum256(contents), len(contents), compressionType)
 }
 
 func jobDownloadManifest(files string) string {

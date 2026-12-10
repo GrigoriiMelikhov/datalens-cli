@@ -63,6 +63,7 @@ type Writer struct {
 	Diagnostics         *Diagnostics
 	ErrorOperationID    string
 	ErrorIdempotencyKey string
+	ErrorWarning        string
 }
 
 func (w Writer) APIResult(result json.RawMessage) error {
@@ -192,6 +193,11 @@ func (w Writer) Failure(failure *Error) error {
 	}
 	switch w.Format {
 	case "", "text":
+		if w.ErrorWarning != "" {
+			if err := write(w.Err, []byte("Warning: "+w.ErrorWarning+"\n")); err != nil {
+				return err
+			}
+		}
 		if err := write(w.Err, []byte("Error: "+failure.Error()+"\n")); err != nil {
 			return err
 		}
@@ -200,7 +206,8 @@ func (w Writer) Failure(failure *Error) error {
 		result := struct {
 			Error       *Error       `json:"error"`
 			Diagnostics *Diagnostics `json:"diagnostics,omitempty"`
-		}{Error: failure, Diagnostics: w.Diagnostics}
+			Warning     string       `json:"warning,omitempty"`
+		}{Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning}
 		data, err := json.Marshal(result)
 		if err != nil {
 			return err
