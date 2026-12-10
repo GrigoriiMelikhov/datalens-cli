@@ -192,9 +192,9 @@ func TestLakehouseJobInstanceReadReportsHTTPErrors(t *testing.T) {
 	t.Run("unknown instance", func(t *testing.T) {
 		options := mockJobInstanceRead(t, "getLakehouseJobInstance",
 			map[string]any{"jobInstanceId": "unknown"}, http.StatusForbidden,
-			`{"code":"PERMISSION_DENIED","message":"Permission denied.","requestId":"request-1"}`)
+			`{"code":"GATEWAY_REQUEST_ERROR","message":"Permission denied","requestId":"request-1"}`)
 		result := execute(t.Context(), options, jobInstanceArgs("get", "--job-instance-id=unknown", "--format=json")...)
-		assertJobReadAPIError(t, result, http.StatusForbidden, "PERMISSION_DENIED", "Permission denied.")
+		assertJobReadAPIError(t, result, http.StatusForbidden, "GATEWAY_REQUEST_ERROR", "Permission denied")
 	})
 	t.Run("invalid continuation token", func(t *testing.T) {
 		options := mockJobInstanceRead(t, "listLakehouseJobInstances",
