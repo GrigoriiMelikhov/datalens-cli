@@ -31,7 +31,7 @@ func runGetJob(
 	jobID string,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := validateReadID(jobID, "--job-id"); err != nil {
+	if err := ValidateID(jobID, "--job-id"); err != nil {
 		return err
 	}
 	session, err := openSession(cmd)
@@ -45,7 +45,7 @@ func runGetJob(
 	return session.Output.APIResult(result)
 }
 
-func validateReadID(id, flag string) error {
+func ValidateID(id, flag string) error {
 	if strings.TrimSpace(id) == "" || utf8.RuneCountInString(id) > 50 {
 		return lakehouse.UsageError("Provide a nonempty " + flag + " of at most 50 characters.")
 	}
@@ -78,7 +78,7 @@ func runListJobs(
 	pageSize string,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := validateReadID(request.CollectionID, "--collection-id"); err != nil {
+	if err := ValidateID(request.CollectionID, "--collection-id"); err != nil {
 		return err
 	}
 	size, err := parsePageSize(pageSize)

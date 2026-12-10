@@ -2,11 +2,9 @@ package jobs
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,11 +17,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	maxJobYAMLSize     = 32 << 10
-	jobRequestInterval = time.Second
-	maxJobRetryDelay   = 10 * time.Second
-)
+const maxJobYAMLSize = 32 << 10
 
 func createJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var request api.CreateJobRequest
@@ -134,7 +128,7 @@ func submitJob(
 	request api.CreateJobRequest,
 	files *preparedJobFiles,
 ) (api.JobOperation, error) {
-	request.IdempotencyKey = newJobCreationKey()
+	request.IdempotencyKey = NewIdempotencyKey()
 	operation, err := createJobWithRetry(ctx, client, request)
 	var pending *api.UploadsRequired
 	if !errors.As(err, &pending) {
@@ -157,25 +151,9 @@ func createJobWithRetry(
 	client api.LakehouseClient,
 	request api.CreateJobRequest,
 ) (api.JobOperation, error) {
-	delay := jobRequestInterval
-	for {
-		operation, err := client.CreateJob(ctx, request)
-		if err == nil || cannotRetryJobRequest(err) {
-			return operation, err
-		}
-		if err := waitForJobRequest(ctx, delay); err != nil {
-			return api.JobOperation{}, err
-		}
-		delay = min(delay*2, maxJobRetryDelay)
-	}
-}
-
-func newJobCreationKey() string {
-	var id [16]byte
-	rand.Read(id[:])
-	id[6] = id[6]&0x0f | 0x40
-	id[8] = id[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	return RetrySubmission(ctx, func() (api.JobOperation, error) {
+		return client.CreateJob(ctx, request)
+	})
 }
 
 type createdJob struct {
@@ -186,77 +164,28 @@ type createdJob struct {
 func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.JobOperation) (createdJob, error) {
 	id := operation.ID
 	if strings.TrimSpace(id) == "" {
-		return createdJob{}, badJobOperation()
+		return createdJob{}, InvalidOperationResponse()
 	}
 	if !operation.Done {
 		var err error
-		operation, err = pollJobOperation(ctx, client, id)
+		operation, err = PollOperation(ctx, client, id, func(operation api.JobOperation) bool {
+			return !operation.Done
+		})
 		if err != nil {
 			return createdJob{}, err
 		}
 	}
 	if operation.Error != nil {
 		return createdJob{}, &output.Error{
-			Code:       "JOB_CREATE_FAILED",
-			Message:    "Job creation failed.",
-			APIMessage: operation.Error.DisplayMessage(*client.ExplicitToken),
-			ExitCode:   1,
+			Code:               "JOB_CREATE_FAILED",
+			Message:            "Job creation failed.",
+			APIMessage:         operation.Error.DisplayMessage(*client.ExplicitToken),
+			OperationErrorCode: operation.Error.Code,
+			ExitCode:           1,
 		}
 	}
 	if strings.TrimSpace(operation.Response.ID) == "" {
-		return createdJob{}, badJobOperation()
+		return createdJob{}, InvalidOperationResponse()
 	}
 	return createdJob{JobID: operation.Response.ID, OperationID: id}, nil
-}
-
-func pollJobOperation(
-	ctx context.Context,
-	client api.LakehouseClient,
-	operationID string,
-) (api.JobOperation, error) {
-	delay := jobRequestInterval
-	for {
-		if err := waitForJobRequest(ctx, delay); err != nil {
-			return api.JobOperation{}, err
-		}
-		operation, err := client.GetOperation(ctx, operationID)
-		if err != nil {
-			if cannotRetryJobRequest(err) {
-				return api.JobOperation{}, err
-			}
-			delay = min(delay*2, maxJobRetryDelay)
-			continue
-		}
-		if operation.ID != operationID {
-			return api.JobOperation{}, badJobOperation()
-		}
-		if operation.Done {
-			return operation, nil
-		}
-		delay = jobRequestInterval
-	}
-}
-
-func waitForJobRequest(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-	}
-	return context.Cause(ctx)
-}
-
-func cannotRetryJobRequest(err error) bool {
-	var failure *output.Error
-	if !errors.As(err, &failure) {
-		return true
-	}
-	return !(failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
-		failure.HTTPStatus == http.StatusTooManyRequests ||
-		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600))
-}
-
-func badJobOperation() error {
-	return &output.Error{Code: "API_INVALID_RESPONSE", Message: "Invalid Lakehouse Job operation response.", ExitCode: 1}
 }

@@ -92,16 +92,47 @@ func (*UploadsRequired) Error() string {
 	return "Lakehouse requires file uploads before creating the Job."
 }
 
+type ExecuteJobRequest struct {
+	IdempotencyKey string        `json:"idempotencyKey,omitempty"`
+	JobID          string        `json:"jobId"`
+	Overrides      *JobOverrides `json:"overrides,omitempty"`
+}
+
+type JobOverrides struct {
+	ComputeSpecifications []string      `json:"computeSpecifications,omitempty"`
+	Arguments             []JobArgument `json:"arguments,omitempty"`
+}
+
+type JobArgument struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 type JobOperation struct {
 	ID       string          `json:"id"`
 	Done     bool            `json:"done"`
 	Error    *OperationError `json:"error"`
+	Metadata json.RawMessage `json:"metadata"`
 	Response struct {
 		ID string `json:"id"`
 	} `json:"response"`
 }
 
+// JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
+func (operation JobOperation) JobInstanceID() string {
+	var payload struct {
+		Metadata struct {
+			ID string `json:"id"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(operation.Metadata, &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.Metadata.ID)
+}
+
 type OperationError struct {
+	Code    *int   `json:"code"`
 	Message string `json:"message"`
 }
 
@@ -273,6 +304,12 @@ func (client LakehouseClient) ListJobs(ctx context.Context, request ListJobsRequ
 		result.Jobs = []json.RawMessage{}
 	}
 	return result, nil
+}
+
+func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJobRequest) (JobOperation, error) {
+	var result JobOperation
+	err := client.request(ctx, "executeLakehouseJob", request, &result)
+	return result, err
 }
 
 func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {

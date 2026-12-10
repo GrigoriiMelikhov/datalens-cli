@@ -4,11 +4,14 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/jobinstance"
 	"github.com/spf13/cobra"
 )
 
 func (a *app) lakehouseCommand() *cobra.Command {
-	return lakehouse.NewCommand(jobs.NewCommand(a.lakehouseSession))
+	jobCommands := jobs.NewCommand(a.lakehouseSession)
+	jobCommands.AddCommand(jobinstance.NewExecuteCommand(a.lakehouseSession))
+	return lakehouse.NewCommand(jobCommands)
 }
 
 func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {

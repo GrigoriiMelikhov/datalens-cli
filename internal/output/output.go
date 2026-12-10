@@ -3,6 +3,7 @@ package output
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
@@ -13,14 +14,17 @@ import (
 )
 
 type Error struct {
-	Code        string `json:"code"`
-	Message     string `json:"message"`
-	ExitCode    int    `json:"-"`
-	HTTPStatus  int    `json:"httpStatus,omitempty"`
-	APICode     string `json:"apiCode,omitempty"`
-	APIMessage  string `json:"apiMessage,omitempty"`
-	RequestID   string `json:"requestId,omitempty"`
-	OperationID string `json:"operationId,omitempty"`
+	Code               string `json:"code"`
+	Message            string `json:"message"`
+	ExitCode           int    `json:"-"`
+	HTTPStatus         int    `json:"httpStatus,omitempty"`
+	APICode            string `json:"apiCode,omitempty"`
+	APIMessage         string `json:"apiMessage,omitempty"`
+	RequestID          string `json:"requestId,omitempty"`
+	OperationID        string `json:"operationId,omitempty"`
+	JobInstanceID      string `json:"jobInstanceId,omitempty"`
+	OperationErrorCode *int   `json:"operationErrorCode,omitempty"`
+	IdempotencyKey     string `json:"idempotencyKey,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -31,8 +35,17 @@ func (e *Error) Error() string {
 	if e.RequestID != "" {
 		message += " (request ID: " + e.RequestID + ")"
 	}
+	if e.OperationErrorCode != nil {
+		message += " (operation error code: " + strconv.Itoa(*e.OperationErrorCode) + ")"
+	}
+	if e.JobInstanceID != "" {
+		message += " (JobInstance ID: " + strconv.Quote(e.JobInstanceID) + ")"
+	}
 	if e.OperationID != "" {
 		message += " (operation ID: " + strconv.Quote(e.OperationID) + ")"
+	}
+	if e.IdempotencyKey != "" {
+		message += " (idempotency key: " + strconv.Quote(e.IdempotencyKey) + ")"
 	}
 	return message
 }
@@ -44,11 +57,12 @@ type Diagnostics struct {
 }
 
 type Writer struct {
-	Out              io.Writer
-	Err              io.Writer
-	Format           string
-	Diagnostics      *Diagnostics
-	ErrorOperationID string
+	Out                 io.Writer
+	Err                 io.Writer
+	Format              string
+	Diagnostics         *Diagnostics
+	ErrorOperationID    string
+	ErrorIdempotencyKey string
 }
 
 func (w Writer) APIResult(result json.RawMessage) error {
@@ -166,10 +180,15 @@ func (w Writer) Failure(failure *Error) error {
 	if failure == nil {
 		return errors.New("failure must not be nil")
 	}
-	if w.ErrorOperationID != "" {
-		withOperation := *failure
-		withOperation.OperationID = w.ErrorOperationID
-		failure = &withOperation
+	if w.ErrorOperationID != "" || w.ErrorIdempotencyKey != "" {
+		withContext := *failure
+		withContext.OperationID = cmp.Or(w.ErrorOperationID, failure.OperationID)
+		if w.ErrorIdempotencyKey != "" {
+			withContext.IdempotencyKey = w.ErrorIdempotencyKey
+			withContext.Message = "Could not confirm whether the request was accepted. " +
+				"To retry the same request, pass the reported key with --idempotency-key. " + failure.Message
+		}
+		failure = &withContext
 	}
 	switch w.Format {
 	case "", "text":

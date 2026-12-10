@@ -238,6 +238,24 @@ List returns one page. Pass its `nextPageToken` as `--page-token` with the same 
 
 The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
 
+### Execute a Lakehouse Job
+
+Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).
+
+```sh
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
+  --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64
+```
+
+Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
+
+The command prints the JobInstance ID and the operation ID as text or as `jobInstanceId` and `operationId` in JSON. If the operation initially has only the Job ID, the command polls until the JobInstance ID becomes available. The command can return while the run is still in progress. If it receives an operation error, the error output includes the operation ID, the JobInstance ID when available, and the API operation error code (`operationErrorCode` in JSON). The default timeout is 30 seconds.
+
+The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI reads it through `getLakehouseOperation` and takes the instance ID from the Execute metadata.
+
+The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
+
 ### Architecture
 
 - [cmd/datalens](cmd/datalens) is the process entry point. [internal/cli](internal/cli) defines the Cobra commands and passes the selected profile and command timeout to the API client.
