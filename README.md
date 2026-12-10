@@ -98,7 +98,7 @@ Use `profiles list` to find a profile with invalid settings. You can delete that
 
 ### Scripting
 
-RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. The automatic schema refresh has a separate 30-second allowance. An explicit `--timeout` limits the entire command, including the refresh. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`.
+RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. The automatic schema refresh has a separate 30-second allowance. For RPC calls, an explicit `--timeout` covers the entire command, including the refresh. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`. For `lakehouse jobs delete`, even an explicit timeout starts after you confirm.
 
 On an HTTP failure, the structured error includes `httpStatus` and, when available, the API’s code, message, and request ID. For example:
 
@@ -255,6 +255,24 @@ The command prints the JobInstance ID and the operation ID as text or as `jobIns
 The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI reads it through `getLakehouseOperation` and takes the instance ID from the Execute metadata.
 
 The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
+
+### Delete a Lakehouse Job
+
+Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).
+
+You can delete a Job only after all of its runs have finished. **Once you delete the Job, all of its runs become inaccessible.**
+
+```sh
+datalens lakehouse jobs delete --profile=work --job-id=JOB_ID --confirm=yes
+```
+
+Omit `--confirm=yes` to confirm interactively. The flag is required in non-interactive mode and with `--format=json`.
+
+The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. If the operation fails, the CLI also reports the API operation error code when available (`operationErrorCode` in JSON). The timeout starts after confirmation and defaults to 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
+
+The CLI calls `deleteLakehouseJob` once with `jobId`. If the operation is pending, the CLI polls `getLakehouseOperation` until the operation finishes.
+
+If the connection drops before you receive a response, the server may have accepted the deletion. Check the Job with `datalens lakehouse jobs get --profile=work --job-id=JOB_ID` before retrying. The API can return `403 Permission denied` both when the Job is gone and when you lack access.
 
 ### Architecture
 

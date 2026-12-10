@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -29,7 +30,7 @@ func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error
 	delay := requestInterval
 	for {
 		operation, err := submit()
-		if err == nil || cannotRetryRequest(err) {
+		if err == nil || !canRetryRequest(err) {
 			return operation, err
 		}
 		if err := waitForRequest(ctx, delay); err != nil {
@@ -37,6 +38,26 @@ func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error
 		}
 		delay = min(delay*2, maxRequestRetryDelay)
 	}
+}
+
+func shouldReportProgress(operation api.JobOperation, format string) bool {
+	return strings.TrimSpace(operation.ID) != "" && !operation.Done && format == "text"
+}
+
+func WaitForCompletion(
+	ctx context.Context,
+	client api.LakehouseClient,
+	operation api.JobOperation,
+) (api.JobOperation, error) {
+	if strings.TrimSpace(operation.ID) == "" {
+		return api.JobOperation{}, InvalidOperationResponse()
+	}
+	if operation.Done {
+		return operation, nil
+	}
+	return PollOperation(ctx, client, operation.ID, func(operation api.JobOperation) bool {
+		return !operation.Done
+	})
 }
 
 func PollOperation(
@@ -52,7 +73,7 @@ func PollOperation(
 		}
 		operation, err := client.GetOperation(ctx, operationID)
 		if err != nil {
-			if cannotRetryRequest(err) {
+			if !canRetryPoll(err) {
 				return api.JobOperation{}, err
 			}
 			delay = min(delay*2, maxRequestRetryDelay)
@@ -79,14 +100,34 @@ func waitForRequest(ctx context.Context, delay time.Duration) error {
 	return context.Cause(ctx)
 }
 
-func cannotRetryRequest(err error) bool {
+func canRetryPoll(err error) bool {
+	var failure *output.Error
+	return canRetryRequest(err) || (errors.As(err, &failure) && failure.HTTPStatus == http.StatusRequestTimeout)
+}
+
+func canRetryRequest(err error) bool {
 	var failure *output.Error
 	if !errors.As(err, &failure) {
-		return true
+		return false
 	}
-	return !(failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
+	return failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
 		failure.HTTPStatus == http.StatusTooManyRequests ||
-		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600))
+		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600)
+}
+
+func OperationFailure(
+	client api.LakehouseClient,
+	failure *api.OperationError,
+	code string,
+	message string,
+) *output.Error {
+	return &output.Error{
+		Code:               code,
+		Message:            message,
+		APIMessage:         failure.DisplayMessage(*client.ExplicitToken),
+		OperationErrorCode: failure.Code,
+		ExitCode:           1,
+	}
 }
 
 func InvalidOperationResponse() error {

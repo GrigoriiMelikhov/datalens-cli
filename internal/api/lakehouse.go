@@ -312,6 +312,15 @@ func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJob
 	return result, err
 }
 
+func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobOperation, error) {
+	request := struct {
+		JobID string `json:"jobId"`
+	}{JobID: jobID}
+	var result JobOperation
+	err := client.request(ctx, "deleteLakehouseJob", request, &result)
+	return result, err
+}
+
 func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
 	request := struct {
 		OperationID string `json:"operationId"`
