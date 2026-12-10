@@ -11,6 +11,32 @@ import (
 	"github.com/spf13/cobra"
 )
 
+type TimeoutPolicy string
+
+const (
+	timeoutPolicyKey                  = "datalens.timeout-after-confirmation"
+	DeferDefaultTimeout TimeoutPolicy = "default"
+	DeferAllTimeouts    TimeoutPolicy = "all"
+)
+
+// AddFlag declares which command timeouts start after interactive confirmation.
+func AddFlag(cmd *cobra.Command, policy TimeoutPolicy) {
+	cmd.Flags().String("confirm", "", "Pass yes to delete without a prompt")
+	if cmd.Annotations == nil {
+		cmd.Annotations = make(map[string]string)
+	}
+	cmd.Annotations[timeoutPolicyKey] = string(policy)
+}
+
+func ShouldDeferTimeout(cmd *cobra.Command, explicitTimeout bool) bool {
+	confirm := cmd.Flag("confirm")
+	if confirm == nil || confirm.Value.String() != "" {
+		return false
+	}
+	policy := TimeoutPolicy(cmd.Annotations[timeoutPolicyKey])
+	return policy == DeferAllTimeouts || (policy == DeferDefaultTimeout && !explicitTimeout)
+}
+
 func FromFlag(cmd *cobra.Command) (bool, error) {
 	if !cmd.Flags().Changed("confirm") {
 		return false, nil

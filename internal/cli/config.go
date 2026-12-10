@@ -257,6 +257,6 @@ func (a *app) deleteProfileCommand() *cobra.Command {
 			return a.writer.Result(map[string]string{"name": name}, message)
 		},
 	}
-	cmd.Flags().String("confirm", "", "Pass yes to delete without a prompt")
+	confirmation.AddFlag(cmd, confirmation.DeferDefaultTimeout)
 	return cmd
 }

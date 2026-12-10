@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/buildinfo"
+	"github.com/datalens-tech/datalens-cli/internal/cli/confirmation"
 	"github.com/datalens-tech/datalens-cli/internal/config"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/datalens-tech/datalens-cli/internal/schemacache"
@@ -83,7 +84,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	isTerminal := options.IsTerminal(options.In)
 	interactive := isTerminal && !a.nonInteractive && a.format == "text"
-	waitForConfirmation := interactive && timeoutAfterConfirmation(cmd, hasTimeout)
+	waitForConfirmation := interactive && confirmation.ShouldDeferTimeout(cmd, hasTimeout)
 	commandContext := ctx
 	var cancelCommand context.CancelFunc
 	if !waitForConfirmation && (hasTimeout || cmd.Name() != "setup") {
@@ -197,21 +198,6 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		return 1
 	}
 	return failure.ExitCode
-}
-
-func timeoutAfterConfirmation(cmd *cobra.Command, hasTimeout bool) bool {
-	confirm := cmd.Flag("confirm")
-	if confirm == nil || confirm.Value.String() != "" {
-		return false
-	}
-	switch cmd.CommandPath() {
-	case "datalens lakehouse jobs delete":
-		return true
-	case "datalens profiles delete":
-		return !hasTimeout
-	default:
-		return false
-	}
 }
 
 func (a *app) shouldNotifyUpdate() bool {

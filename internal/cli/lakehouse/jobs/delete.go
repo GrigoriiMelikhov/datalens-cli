@@ -25,7 +25,7 @@ func deleteJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error
 		},
 	}
 	cmd.Flags().StringVar(&jobID, "job-id", "", "Job ID returned by Create (required)")
-	cmd.Flags().String("confirm", "", "Pass yes to delete without a prompt")
+	confirmation.AddFlag(cmd, confirmation.DeferAllTimeouts)
 	cmd.Flags().Duration("timeout", 10*time.Minute, "Time limit for authentication and Job deletion")
 	return cmd
 }
