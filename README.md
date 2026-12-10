@@ -250,9 +250,11 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
 
-The command prints the JobInstance ID and the operation ID as text or as `jobInstanceId` and `operationId` in JSON. If the operation initially has only the Job ID, the command polls until the JobInstance ID becomes available. The command can return while the run is still in progress. If it receives an operation error, the error output includes the operation ID and the JobInstance ID when available. The default timeout is 30 seconds.
+The command prints the JobInstance ID and the operation ID as text or as `jobInstanceId` and `operationId` in JSON. If the operation initially has only the Job ID, the command polls until the JobInstance ID becomes available. The command can return while the run is still in progress. If it receives an operation error, the error output includes the operation ID, the JobInstance ID when available, and the API operation error code (`operationErrorCode` in JSON). The default timeout is 30 seconds.
 
-The CLI calls `executeLakehouseJob` with `jobId`, a generated `idempotencyKey`, and any supplied overrides. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI reads it through `getLakehouseOperation` and takes the instance ID from the Execute metadata. A missing-files response is reported as a launch error.
+The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI reads it through `getLakehouseOperation` and takes the instance ID from the Execute metadata.
+
+The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
 
 ### Architecture
 

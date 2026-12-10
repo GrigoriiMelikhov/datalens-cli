@@ -143,10 +143,12 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env",
 				"name": "Example Job", "description": "Example description",
 			})
-			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false, "metadata": map[string]any{}})
+			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false, "metadata": []any{}})
 		case "/rpc/getLakehouseOperation":
 			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
-			writeJobJSON(t, w, http.StatusOK, finishedJob())
+			operation := finishedJob()
+			operation["metadata"] = "unused metadata"
+			writeJobJSON(t, w, http.StatusOK, operation)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 			w.WriteHeader(http.StatusBadRequest)
@@ -480,7 +482,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 			assertFailure(t, result, 1, "JOB_CREATE_FAILED")
 			failure := document(t, result.stderr)["error"].(map[string]any)
 			detail, _ := failure["apiMessage"].(string)
-			if detail != test.wantDetail || failure["operationId"] != "operation" {
+			if detail != test.wantDetail || failure["operationId"] != "operation" || failure["operationErrorCode"] != float64(13) {
 				t.Fatalf("unexpected JSON error: %v", failure)
 			}
 			result = execute(t.Context(), options, jobArgs(configPath)...)
@@ -488,7 +490,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 			if test.wantDetail != "" {
 				wantText += " " + test.wantDetail
 			}
-			wantText += " (operation ID: \"operation\")\n"
+			wantText += " (operation error code: 13) (operation ID: \"operation\")\n"
 			if result.code != 1 || result.stdout != "" || result.stderr != wantText {
 				t.Fatalf("unexpected text error: %#v", result)
 			}

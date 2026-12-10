@@ -4,7 +4,7 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
-	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/jobInstance"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/jobinstance"
 	"github.com/spf13/cobra"
 )
 

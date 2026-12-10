@@ -109,10 +109,10 @@ type JobArgument struct {
 }
 
 type JobOperation struct {
-	ID       string                     `json:"id"`
-	Done     bool                       `json:"done"`
-	Error    *OperationError            `json:"error"`
-	Metadata map[string]json.RawMessage `json:"metadata"`
+	ID       string          `json:"id"`
+	Done     bool            `json:"done"`
+	Error    *OperationError `json:"error"`
+	Metadata json.RawMessage `json:"metadata"`
 	Response struct {
 		ID string `json:"id"`
 	} `json:"response"`
@@ -120,16 +120,19 @@ type JobOperation struct {
 
 // JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
 func (operation JobOperation) JobInstanceID() string {
-	var instance struct {
-		ID string `json:"id"`
+	var payload struct {
+		Metadata struct {
+			ID string `json:"id"`
+		} `json:"metadata"`
 	}
-	if err := json.Unmarshal(operation.Metadata["metadata"], &instance); err != nil {
+	if err := json.Unmarshal(operation.Metadata, &payload); err != nil {
 		return ""
 	}
-	return instance.ID
+	return strings.TrimSpace(payload.Metadata.ID)
 }
 
 type OperationError struct {
+	Code    *int   `json:"code"`
 	Message string `json:"message"`
 }
 

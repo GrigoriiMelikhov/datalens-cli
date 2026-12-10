@@ -123,6 +123,142 @@ func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 	})
 }
 
+func TestLakehouseExecuteReusesKeyAfterSubmissionTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var key string
+		var attempts int
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/rpc/executeLakehouseJob" {
+				t.Fatalf("unexpected request %s", r.URL)
+			}
+			attempts++
+			if attempts == 1 {
+				var payload map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				key = assertJobIdempotencyKey(t, r, payload)
+				return nil, errors.New("connection dropped after accepting Execute")
+			}
+			assertJSONRequest(t, r, map[string]any{"jobId": "saved-job", "idempotencyKey": key})
+			if attempts == 2 {
+				return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
+			}
+			return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+		}))
+
+		result := execute(t.Context(), options, executeJobArgs("--format=json", "--timeout=2s")...)
+		assertFailure(t, result, 1, "TIMEOUT")
+		failure := document(t, result.stderr)["error"].(map[string]any)
+		if attempts != 2 || failure["idempotencyKey"] != key || failure["operationId"] != nil {
+			t.Fatalf("unexpected timeout after %d attempts: %v", attempts, failure)
+		}
+		message, _ := failure["message"].(string)
+		if !strings.Contains(message, "Could not confirm whether the request was accepted.") ||
+			!strings.Contains(message, "--idempotency-key") {
+			t.Fatalf("expected a retry hint in the timeout: %v", failure)
+		}
+
+		reportedKey := failure["idempotencyKey"].(string)
+		result = execute(t.Context(), options, executeJobArgs("--idempotency-key="+reportedKey)...)
+		if attempts != 3 || result.code != 0 || !strings.Contains(result.stdout, "Started JobInstance instance") || result.stderr != "" {
+			t.Fatalf("unexpected execution result after retry: %#v (attempts: %d)", result, attempts)
+		}
+	})
+}
+
+func TestLakehouseExecuteSubmissionRecoveryOutput(t *testing.T) {
+	const retryKey = "123E4567-E89B-42D3-A456-426614174000"
+	tests := []struct {
+		name      string
+		responses []int
+		wantKey   bool
+		wantError string
+	}{
+		{
+			name: "definite validation rejection", responses: []int{http.StatusBadRequest},
+			wantError: "Invalid job configuration.",
+		},
+		{
+			name: "lost response followed by validation rejection", responses: []int{0, http.StatusBadRequest},
+			wantKey: true, wantError: "Invalid job configuration.",
+		},
+		{
+			name: "deadline after rate limiting", responses: []int{http.StatusTooManyRequests, http.StatusTooManyRequests},
+			wantError: "command timed out",
+		},
+		{
+			name: "deadline after service unavailable", responses: []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable},
+			wantKey: true, wantError: "command timed out",
+		},
+		{
+			name: "response without an operation ID", responses: []int{http.StatusOK},
+			wantKey: true, wantError: "Invalid Lakehouse Job operation response.",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != "/rpc/executeLakehouseJob" || attempts >= len(test.responses) {
+						t.Fatalf("unexpected request %s on attempt %d", r.URL, attempts+1)
+					}
+					assertJSONRequest(t, r, map[string]any{"jobId": "saved-job", "idempotencyKey": retryKey})
+					status := test.responses[attempts]
+					attempts++
+					switch status {
+					case 0:
+						return nil, errors.New("connection dropped after accepting Execute")
+					case http.StatusBadRequest:
+						return jobHTTPResponse(status, `{"message":"Invalid job configuration."}`), nil
+					default:
+						return jobHTTPResponse(status, `{}`), nil
+					}
+				}))
+
+				result := execute(t.Context(), options, executeJobArgs("--idempotency-key="+retryKey, "--timeout=2s")...)
+				if result.code != 1 || result.stdout != "" || attempts != len(test.responses) ||
+					!strings.Contains(result.stderr, test.wantError) {
+					t.Fatalf("unexpected execution error after %d attempts: %#v", attempts, result)
+				}
+				showsKey := strings.Contains(result.stderr, " (idempotency key: \""+retryKey+"\")")
+				showsHint := strings.Contains(result.stderr, "Could not confirm whether the request was accepted.") &&
+					strings.Contains(result.stderr, "--idempotency-key")
+				if showsKey != test.wantKey || showsHint != test.wantKey {
+					t.Errorf("execution error has key %t and retry hint %t, want both %t: %q",
+						showsKey, showsHint, test.wantKey, result.stderr)
+				}
+			})
+		})
+	}
+}
+
+func TestLakehouseExecutePollTimeoutReportsOperationID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/rpc/executeLakehouseJob":
+				return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+			case "/rpc/getLakehouseOperation":
+				assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
+				return nil, errors.New("poll response lost")
+			default:
+				t.Fatalf("unexpected request %s", r.URL)
+				return nil, nil
+			}
+		}))
+
+		result := execute(t.Context(), options, executeJobArgs("--format=json", "--timeout=2s")...)
+		assertFailure(t, result, 1, "TIMEOUT")
+		failure := document(t, result.stderr)["error"].(map[string]any)
+		if failure["operationId"] != "operation" || failure["idempotencyKey"] != nil ||
+			strings.Contains(result.stderr, "--idempotency-key") {
+			t.Fatalf("unexpected poll timeout: %v", failure)
+		}
+	})
+}
+
 func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var polls int
@@ -137,7 +273,8 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 				if polls == 1 {
 					return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
 				}
-				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+				response := strings.Replace(acceptedJobExecution, `"id":"instance"`, `"id":"  instance  "`, 1)
+				return jobHTTPResponse(http.StatusOK, response), nil
 			default:
 				t.Fatalf("unexpected request %s", r.URL)
 				return nil, nil
@@ -196,24 +333,25 @@ func TestLakehouseExecuteOperationFailure(t *testing.T) {
 	const rejected = `{"id":"operation","done":false,"metadata":{},"error":{"code":9,"message":"Execution rejected.","details":[]}}`
 	const failedAfterAcceptance = `{"id":"operation","done":true,"metadata":{
 		"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.ExecuteJobMetadata",
-		"metadata":{"id":"instance","jobId":"saved-job","status":"FAILED"}},
+		"metadata":{"id":"  instance  ","jobId":"saved-job","status":"FAILED"}},
 		"error":{"code":13,"message":"Execution failed.","details":[]}}`
 
 	tests := []struct {
 		name, response, format, apiMessage, instanceID string
+		operationCode                                  int
 		poll                                           bool
 	}{
 		{
 			name: "rejected before an instance was created", response: rejected, format: "json",
-			apiMessage: "Execution rejected.", poll: true,
+			apiMessage: "Execution rejected.", operationCode: 9, poll: true,
 		},
 		{
 			name: "initial response includes a failed instance", response: failedAfterAcceptance, format: "json",
-			apiMessage: "Execution failed.", instanceID: "instance",
+			apiMessage: "Execution failed.", instanceID: "instance", operationCode: 13,
 		},
 		{
 			name: "poll response includes a failed instance", response: failedAfterAcceptance, format: "text",
-			apiMessage: "Execution failed.", instanceID: "instance", poll: true,
+			apiMessage: "Execution failed.", instanceID: "instance", operationCode: 13, poll: true,
 		},
 	}
 	for _, test := range tests {
@@ -238,7 +376,7 @@ func TestLakehouseExecuteOperationFailure(t *testing.T) {
 					t.Fatalf("unexpected execution result: %#v", result)
 				}
 				if test.format == "text" {
-					const want = "Error: Job execution failed. Execution failed. (JobInstance ID: \"instance\") (operation ID: \"operation\")\n"
+					const want = "Error: Job execution failed. Execution failed. (operation error code: 13) (JobInstance ID: \"instance\") (operation ID: \"operation\")\n"
 					if !strings.HasSuffix(result.stderr, want) {
 						t.Fatalf("unexpected execution error: %q", result.stderr)
 					}
@@ -247,7 +385,8 @@ func TestLakehouseExecuteOperationFailure(t *testing.T) {
 
 				assertFailure(t, result, 1, "JOB_EXECUTE_FAILED")
 				failure := document(t, result.stderr)["error"].(map[string]any)
-				if failure["operationId"] != "operation" || failure["apiMessage"] != test.apiMessage {
+				if failure["operationId"] != "operation" || failure["apiMessage"] != test.apiMessage ||
+					failure["operationErrorCode"] != float64(test.operationCode) || failure["idempotencyKey"] != nil {
 					t.Fatalf("unexpected error details: %v", failure)
 				}
 				if instanceID, exists := failure["jobInstanceId"]; test.instanceID == "" && exists ||
@@ -264,7 +403,7 @@ func TestLakehouseExecuteRequiresInstanceIDInMetadata(t *testing.T) {
 		if r.URL.Path != "/rpc/executeLakehouseJob" {
 			t.Fatalf("unexpected request %s", r.URL)
 		}
-		return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"metadata":{},"response":{"returnCode":0}}`), nil
+		return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"metadata":[],"response":{"returnCode":0}}`), nil
 	}))
 
 	result := execute(t.Context(), options, executeJobArgs("--format=json")...)
@@ -275,13 +414,21 @@ func TestLakehouseExecuteRequiresInstanceIDInMetadata(t *testing.T) {
 	}
 }
 
-func TestLakehouseExecuteRejectsInvalidOverrides(t *testing.T) {
+func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 	for _, flag := range []string{
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
+		"--idempotency-key=", "--idempotency-key=retry-key",
+		"--idempotency-key=123e4567e89b42d3a456426614174000",
+		"--idempotency-key=123e4567-e89b-42d3-a456-42661417400z",
+		"--idempotency-key=123e4567-e89b-42d3-a456-426614174000\n",
 	} {
 		t.Run(flag, func(t *testing.T) {
 			options := testOptions(nil)
+			options.UserConfigDir = func() (string, error) {
+				t.Fatal("attempted to open a profile")
+				return "", nil
+			}
 			options.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				t.Fatalf("unexpected request %s", r.URL)
 				return nil, nil
