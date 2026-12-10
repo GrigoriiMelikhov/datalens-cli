@@ -111,7 +111,7 @@ func createJob(
 		return err
 	}
 	operationID := strings.TrimSpace(operation.ID)
-	if shouldReportProgress(operation, session.Output.Format) {
+	if ShouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for Job creation (operation %q).\n", operationID)
 	}
 	result, err := waitForJob(ctx, session.Client, operation)
@@ -162,7 +162,7 @@ type createdJob struct {
 }
 
 func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.JobOperation) (createdJob, error) {
-	operation, err := WaitForCompletion(ctx, client, operation)
+	operation, err := WaitForCompletion(ctx, client.GetOperation, operation)
 	if err != nil {
 		return createdJob{}, err
 	}

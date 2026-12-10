@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -544,13 +545,158 @@ func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobO
 	return result, err
 }
 
-func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
+func (client LakehouseClient) DeleteJobInstance(ctx context.Context, id string) (JobOperation, error) {
 	request := struct {
-		OperationID string `json:"operationId"`
-	}{id}
+		JobInstanceID string `json:"jobInstanceId"`
+	}{JobInstanceID: id}
+	return client.requestOperationStatus(ctx, "deleteLakehouseJobInstance", request)
+}
+
+type getOperationRequest struct {
+	OperationID string `json:"operationId"`
+}
+
+func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
 	var result JobOperation
-	err := client.request(ctx, "getLakehouseOperation", request, &result)
+	err := client.request(ctx, "getLakehouseOperation", getOperationRequest{OperationID: id}, &result)
 	return result, err
+}
+
+func (client LakehouseClient) GetOperationStatus(ctx context.Context, id string) (JobOperation, error) {
+	return client.requestOperationStatus(ctx, "getLakehouseOperation", getOperationRequest{OperationID: id})
+}
+
+func (client LakehouseClient) requestOperationStatus(
+	ctx context.Context,
+	action string,
+	request any,
+) (JobOperation, error) {
+	raw, token, requestErr := client.call(ctx, action, request)
+	// Recover an operation ID only from a complete JSON document.
+	if requestErr != nil && !validRPCJSON(raw) {
+		return JobOperation{}, requestErr
+	}
+	operation, decodeErr := decodeOperationStatus(raw, token)
+	if requestErr != nil {
+		return operation, requestErr
+	}
+	if decodeErr != nil {
+		return operation, invalidLakehouseResponse(action)
+	}
+	return operation, nil
+}
+
+// decodeOperationStatus reads the fields needed to confirm deletion. The API's
+// metadata and response can include fields that the CLI does not use.
+func decodeOperationStatus(raw json.RawMessage, token string) (JobOperation, error) {
+	var payload struct {
+		ID    operationField `json:"id"`
+		Done  operationField `json:"done"`
+		Error operationField `json:"error"`
+	}
+	if err := jsonv2.Unmarshal(raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
+		return JobOperation{}, err
+	}
+	var id string
+	if err := jsonv2.Unmarshal(payload.ID.value, &id); err != nil || payload.ID.repeated ||
+		strings.TrimSpace(id) == "" || (token != "" && strings.Contains(id, token)) {
+		return JobOperation{}, errors.New("expected an unambiguous operation ID")
+	}
+	operation := JobOperation{ID: id}
+	var done *bool
+	if err := jsonv2.Unmarshal(payload.Done.value, &done); err != nil || done == nil || payload.Done.repeated {
+		return operation, errors.New("expected an unambiguous boolean operation done field")
+	}
+	operation.Done = *done
+	if payload.Error.repeated {
+		return operation, errors.New("expected at most one operation error field")
+	}
+	if payload.Error.value != nil {
+		failure, err := decodeOperationFailure(payload.Error.value)
+		operation.Error = failure
+		return operation, err
+	}
+	return operation, nil
+}
+
+func decodeOperationFailure(raw jsontext.Value) (*OperationError, error) {
+	var payload *struct {
+		Code    operationField `json:"code"`
+		Message operationField `json:"message"`
+	}
+	if err := jsonv2.Unmarshal(raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil || payload == nil {
+		return nil, err
+	}
+	if payload.Code.repeated || payload.Message.repeated {
+		return nil, errors.New("expected unambiguous operation error fields")
+	}
+
+	failure := &OperationError{}
+	if payload.Message.value != nil {
+		if err := jsonv2.Unmarshal(payload.Message.value, &failure.Message, jsontext.AllowInvalidUTF8(true)); err != nil {
+			return nil, err
+		}
+	}
+	code, err := decodeOperationErrorCode(payload.Code.value)
+	failure.Code = code
+	return failure, err
+}
+
+func decodeOperationErrorCode(raw jsontext.Value) (*int, error) {
+	switch raw.Kind() {
+	case jsontext.KindInvalid, jsontext.KindNull:
+		return nil, nil
+	case jsontext.KindNumber:
+		code, err := parseOperationErrorCode(string(raw))
+		return &code, err
+	default:
+		return nil, errors.New("expected a numeric operation error code")
+	}
+}
+
+// The API declares a JSON number and gRPC uses whole-number codes. Convert the
+// decimal representation exactly without rounding a fractional code.
+func parseOperationErrorCode(number string) (int, error) {
+	unsigned, negative := strings.CutPrefix(number, "-")
+	mantissa, exponent := unsigned, "0"
+	if i := strings.IndexAny(unsigned, "eE"); i >= 0 {
+		mantissa, exponent = unsigned[:i], unsigned[i+1:]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	significant := strings.TrimRight(digits, "0")
+	if significant == "" {
+		return 0, nil
+	}
+
+	power, err := strconv.Atoi(exponent)
+	decimalPlaces := len(fraction) - (len(digits) - len(significant))
+	const maxIntDigits = 19
+	// Bound the number of zeros before constructing the integer.
+	if err != nil || power < decimalPlaces || power > decimalPlaces+maxIntDigits-len(significant) {
+		return 0, errors.New("operation error code must fit in an integer")
+	}
+	integer := significant + strings.Repeat("0", power-decimalPlaces)
+	if negative {
+		integer = "-" + integer
+	}
+	return strconv.Atoi(integer)
+}
+
+// Remember duplicates only for the fields that determine the operation status.
+type operationField struct {
+	value    jsontext.Value
+	repeated bool
+}
+
+func (field *operationField) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
+	value, err := decoder.ReadValue()
+	if err != nil {
+		return err
+	}
+	field.repeated = field.value != nil
+	field.value = value.Clone()
+	return nil
 }
 
 func (client LakehouseClient) request(
@@ -559,15 +705,19 @@ func (client LakehouseClient) request(
 	request,
 	response any,
 ) error {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return err
-	}
-	raw, err := Call(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
+	raw, _, err := client.call(ctx, action, request)
 	if err != nil {
 		return err
 	}
 	return decodeLakehouseResponse(raw, action, response)
+}
+
+func (client LakehouseClient) call(ctx context.Context, action string, request any) (json.RawMessage, string, error) {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, "", err
+	}
+	return callRPC(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
 }
 
 func decodeLakehouseResponse(raw json.RawMessage, action string, response any) error {

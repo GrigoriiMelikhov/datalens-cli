@@ -154,7 +154,7 @@ func executeJob(
 		if session.Output.Format == "text" {
 			cmd.PrintErrf("Waiting for JobInstance ID (operation %q).\n", id)
 		}
-		operation, err = jobs.PollOperation(ctx, session.Client, id, shouldWaitForJobInstanceID)
+		operation, err = jobs.PollOperation(ctx, session.Client.GetOperation, id, shouldWaitForJobInstanceID)
 		if err != nil {
 			return err
 		}

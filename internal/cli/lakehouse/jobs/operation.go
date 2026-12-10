@@ -40,13 +40,14 @@ func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error
 	}
 }
 
-func shouldReportProgress(operation api.JobOperation, format string) bool {
+// ShouldReportProgress reports whether to print a text update for a pending operation.
+func ShouldReportProgress(operation api.JobOperation, format string) bool {
 	return strings.TrimSpace(operation.ID) != "" && !operation.Done && format == "text"
 }
 
 func WaitForCompletion(
 	ctx context.Context,
-	client api.LakehouseClient,
+	getOperation func(context.Context, string) (api.JobOperation, error),
 	operation api.JobOperation,
 ) (api.JobOperation, error) {
 	if strings.TrimSpace(operation.ID) == "" {
@@ -55,14 +56,14 @@ func WaitForCompletion(
 	if operation.Done {
 		return operation, nil
 	}
-	return PollOperation(ctx, client, operation.ID, func(operation api.JobOperation) bool {
+	return PollOperation(ctx, getOperation, operation.ID, func(operation api.JobOperation) bool {
 		return !operation.Done
 	})
 }
 
 func PollOperation(
 	ctx context.Context,
-	client api.LakehouseClient,
+	getOperation func(context.Context, string) (api.JobOperation, error),
 	operationID string,
 	shouldContinue func(api.JobOperation) bool,
 ) (api.JobOperation, error) {
@@ -71,7 +72,7 @@ func PollOperation(
 		if err := waitForRequest(ctx, delay); err != nil {
 			return api.JobOperation{}, err
 		}
-		operation, err := client.GetOperation(ctx, operationID)
+		operation, err := getOperation(ctx, operationID)
 		if err != nil {
 			if !canRetryPoll(err) {
 				return api.JobOperation{}, err

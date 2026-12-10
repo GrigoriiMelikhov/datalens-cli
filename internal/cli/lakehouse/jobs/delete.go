@@ -18,7 +18,7 @@ func deleteJobCommand(
 	cmd := &cobra.Command{
 		Use:     "delete --job-id JOB_ID",
 		Short:   "Delete a Lakehouse Job",
-		Long:    "Delete a Lakehouse Job and wait for the deletion operation to finish.",
+		Long:    "Delete a Lakehouse Job and all of its JobInstances. Wait for the deletion operation to finish.",
 		Example: "  datalens lakehouse jobs delete --job-id JOB_ID --confirm=yes",
 		Args:    lakehouse.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -69,10 +69,10 @@ func deleteJob(
 	if err != nil {
 		return err
 	}
-	if shouldReportProgress(operation, session.Output.Format) {
+	if ShouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for Job deletion (operation %q).\n", operationID)
 	}
-	completed, err := WaitForCompletion(ctx, session.Client, operation)
+	completed, err := WaitForCompletion(ctx, session.Client.GetOperation, operation)
 	if err != nil {
 		return err
 	}
