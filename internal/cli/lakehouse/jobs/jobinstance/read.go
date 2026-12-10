@@ -33,7 +33,7 @@ func runGet(
 	instanceID string,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := jobs.ValidateJobInstanceReadID(instanceID, "--job-instance-id"); err != nil {
+	if err := jobs.ValidateID(instanceID, "--job-instance-id"); err != nil {
 		return err
 	}
 	session, err := openSession(cmd)
@@ -71,7 +71,7 @@ func runList(
 	page jobs.PageFlags,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := jobs.ValidateJobInstanceReadID(jobID, "--job-id"); err != nil {
+	if err := jobs.ValidateID(jobID, "--job-id"); err != nil {
 		return err
 	}
 	size, err := page.Size()

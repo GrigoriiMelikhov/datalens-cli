@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
@@ -323,7 +324,7 @@ type ListJobInstancesResponse struct {
 
 func (page *ListJobInstancesResponse) UnmarshalJSON(raw []byte) error {
 	var payload struct {
-		JobInstances  []json.RawMessage          `json:"jobInstances"`
+		JobInstances  jobInstanceList            `json:"jobInstances"`
 		NextPageToken *string                    `json:"nextPageToken"`
 		OtherFields   map[string]json.RawMessage `json:",embed"`
 	}
@@ -341,6 +342,18 @@ func (page *ListJobInstancesResponse) UnmarshalJSON(raw []byte) error {
 		payload.JobInstances = []json.RawMessage{}
 	}
 	*page = ListJobInstancesResponse{JobInstances: payload.JobInstances, NextPageToken: *payload.NextPageToken}
+	return nil
+}
+
+type jobInstanceList []json.RawMessage
+
+func (instances *jobInstanceList) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
+	if err := jsonv2.UnmarshalDecode(decoder, (*[]json.RawMessage)(instances)); err != nil {
+		return err
+	}
+	if *instances == nil {
+		return errors.New("expected a jobInstances array")
+	}
 	return nil
 }
 

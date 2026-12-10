@@ -1,10 +1,10 @@
 package jobs
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -48,15 +48,7 @@ func runGetJob(
 }
 
 func ValidateID(id, flag string) error {
-	return validateID(id, flag, strings.TrimSpace(id) == "")
-}
-
-func ValidateJobInstanceReadID(id, flag string) error {
-	return validateID(id, flag, api.IsBlankLakehouseID(id))
-}
-
-func validateID(id, flag string, blank bool) error {
-	if blank || utf8.RuneCountInString(id) > 50 {
+	if api.IsBlankLakehouseID(id) || utf8.RuneCountInString(id) > 50 {
 		return lakehouse.UsageError("Provide a nonempty " + flag + " of at most 50 characters.")
 	}
 	return nil
@@ -128,9 +120,11 @@ func (page PageFlags) Size() (int, error) {
 }
 
 func WritePage(writer *output.Writer, page any) error {
-	result, err := json.Marshal(page)
-	if err != nil {
+	var result bytes.Buffer
+	encoder := json.NewEncoder(&result)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(page); err != nil {
 		return err
 	}
-	return writer.APIResult(result)
+	return writer.APIResult(result.Bytes())
 }

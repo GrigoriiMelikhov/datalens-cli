@@ -8,13 +8,23 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
-const jobReadResponse = `{"id":"job-1","name":"Example","description":"Example job","collectionId":"collection","cloudEnvironmentId":"cloud-env","yamlConfig":"cmd: date\n","createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":[{"fileDescriptor":{"path":"data.csv","alias":"input"},` +
+const jobReadResponse = `{"id":"job-1","name":"Example","description":"Example job","collectionId":"collection","cloudEnvironmentId":"cloud-env","yamlConfig":"cmd: echo a && echo b > out\n","createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":[{"fileDescriptor":{"path":"data.csv","alias":"input"},` +
 	`"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sizeBytes":"42","compressionType":"NONE"}]}`
 
 func TestLakehouseGetJob(t *testing.T) {
 	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "job-1"}, http.StatusOK, jobReadResponse)
 	result := execute(t.Context(), options, "lakehouse", "jobs", "get", "--job-id=job-1", "--format=json")
 	if result.code != 0 || result.stdout != jobReadResponse+"\n" || result.stderr != "" {
+		t.Fatalf("get result = %#v", result)
+	}
+}
+
+func TestLakehouseGetJobAcceptsIDWithNextLineCharacter(t *testing.T) {
+	const id = "\u0085"
+	const response = `{"id":"\u0085"}`
+	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": id}, http.StatusOK, response)
+	result := execute(t.Context(), options, "lakehouse", "jobs", "get", "--job-id="+id, "--format=json")
+	if result.code != 0 || result.stdout != response+"\n" || result.stderr != "" {
 		t.Fatalf("get result = %#v", result)
 	}
 }
@@ -93,6 +103,7 @@ func TestLakehouseReadValidatesArgumentsBeforeAuthentication(t *testing.T) {
 	}{
 		{"missing Job ID", []string{"get"}},
 		{"blank Job ID", []string{"get", "--job-id= "}},
+		{"BOM Job ID", []string{"get", "--job-id=\ufeff"}},
 		{"long Job ID", []string{"get", "--job-id=" + strings.Repeat("x", 51)}},
 		{"missing collection ID", []string{"list"}},
 		{"negative page size", []string{"list", "--collection-id=collection", "--page-size=-1"}},

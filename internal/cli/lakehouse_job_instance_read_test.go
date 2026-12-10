@@ -16,7 +16,7 @@ import (
 const jobInstanceResponse = `{"id":"instance-1","jobId":"job-1","createdById":"user",` +
 	`"createdAt":{"seconds":"1796119200","nanos":0},"jobParameters":null,` +
 	`"state":{"status":"EXECUTING","statusDetails":"","startedAt":{"seconds":"1796119201"},"finishedAt":null,"actualCloudInstanceType":"c2-m8"},` +
-	`"originalYamlConfig":"cmd: date\n","yamlConfig":"cmd: date\n","outputFiles":[],"outputFileErrors":[],"logFiles":[],` +
+	`"originalYamlConfig":"cmd: echo a && echo b > out\n","yamlConfig":"cmd: echo a && echo b > out\n","outputFiles":[],"outputFileErrors":[],"logFiles":[],` +
 	`"diagnosticFiles":[{"fileDescriptor":{"path":"run.log","alias":""},"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
 	`"sizeBytes":"9007199254740993","compressionType":"NONE"}]}`
 
@@ -45,7 +45,8 @@ func TestLakehouseListJobInstances(t *testing.T) {
 	for _, test := range []struct {
 		name, response, want, format string
 	}{
-		{"populated", jobInstancePage, jobInstancePage, "json"},
+		{"populated JSON", jobInstancePage, jobInstancePage, "json"},
+		{"populated text", jobInstancePage, jobInstancePage, "text"},
 		{"empty", `{"jobInstances":[],"nextPageToken":""}`, `{"jobInstances":[],"nextPageToken":""}`, "text"},
 		{"omitted array", `{"nextPageToken":"next"}`, `{"jobInstances":[],"nextPageToken":"next"}`, "json"},
 		{"similar token key", `{"jobInstances":[],"nextPageToken":"next","NEXTPAGETOKEN":""}`, `{"jobInstances":[],"nextPageToken":"next"}`, "json"},
@@ -88,6 +89,8 @@ func TestLakehouseListJobInstancesRejectsInvalidPage(t *testing.T) {
 		{"unrelated field with token", `{"jobs":[],"nextPageToken":""}`},
 		{"missing token on populated page", `{"jobInstances":[` + jobInstanceResponse + `]}`},
 		{"null token", `{"jobInstances":[],"nextPageToken":null}`},
+		{"null array without continuation", `{"jobInstances":null,"nextPageToken":""}`},
+		{"null array with continuation", `{"jobInstances":null,"nextPageToken":"continue"}`},
 		{"nonstring token", `{"jobInstances":[],"nextPageToken":123}`},
 		{"wrong token spelling", `{"jobInstances":[],"NEXTPAGETOKEN":""}`},
 		{"wrong array spelling", `{"JOBINSTANCES":[],"nextPageToken":""}`},
