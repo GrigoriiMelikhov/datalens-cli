@@ -14,17 +14,18 @@ import (
 )
 
 type Error struct {
-	Code               string `json:"code"`
-	Message            string `json:"message"`
-	ExitCode           int    `json:"-"`
-	HTTPStatus         int    `json:"httpStatus,omitempty"`
-	APICode            string `json:"apiCode,omitempty"`
-	APIMessage         string `json:"apiMessage,omitempty"`
-	RequestID          string `json:"requestId,omitempty"`
-	OperationID        string `json:"operationId,omitempty"`
-	JobInstanceID      string `json:"jobInstanceId,omitempty"`
-	OperationErrorCode *int   `json:"operationErrorCode,omitempty"`
-	IdempotencyKey     string `json:"idempotencyKey,omitempty"`
+	Code               string   `json:"code"`
+	Message            string   `json:"message"`
+	ExitCode           int      `json:"-"`
+	HTTPStatus         int      `json:"httpStatus,omitempty"`
+	APICode            string   `json:"apiCode,omitempty"`
+	APIMessage         string   `json:"apiMessage,omitempty"`
+	RequestID          string   `json:"requestId,omitempty"`
+	OperationID        string   `json:"operationId,omitempty"`
+	JobInstanceID      string   `json:"jobInstanceId,omitempty"`
+	OperationErrorCode *int     `json:"operationErrorCode,omitempty"`
+	IdempotencyKey     string   `json:"idempotencyKey,omitempty"`
+	UnavailableFiles   []string `json:"unavailableFiles,omitempty"`
 }
 
 func (e *Error) Error() string {

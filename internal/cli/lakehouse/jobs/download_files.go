@@ -85,10 +85,16 @@ func downloadJobFiles(
 	if err != nil {
 		return err
 	}
-	availableLinks, unavailablePaths := splitJobFileDownloadLinks(downloadLinks)
+	unavailablePaths := unavailableJobFilePaths(downloadLinks)
 	warning := unavailableJobFilesWarning(unavailablePaths)
 	session.Output.ErrorWarning = warning
-	transfers, err := prepareJobFileTransfers(availableLinks)
+	if len(downloadLinks) > 0 && len(unavailablePaths) == len(downloadLinks) {
+		return &output.Error{
+			Code: "JOB_FILES_UNAVAILABLE", Message: "No Job files were available for download.",
+			ExitCode: 1, UnavailableFiles: unavailablePaths,
+		}
+	}
+	transfers, err := prepareJobFileTransfers(downloadLinks)
 	if err != nil {
 		return err
 	}
@@ -96,29 +102,47 @@ func downloadJobFiles(
 	if err != nil {
 		return err
 	}
-	if warning != "" {
-		fmt.Fprintln(session.Output.Err, "Warning: "+warning)
+	result := jobDownloadResult{
+		JobID:            jobID,
+		OutputDir:        outputDir,
+		Files:            savedPaths,
+		UnavailableFiles: unavailablePaths,
 	}
-	result := struct {
-		JobID            string   `json:"jobId"`
-		OutputDir        string   `json:"outputDir"`
-		Files            []string `json:"files"`
-		UnavailableFiles []string `json:"unavailableFiles,omitempty"`
-	}{JobID: jobID, OutputDir: outputDir, Files: savedPaths, UnavailableFiles: unavailablePaths}
-	return session.Output.Result(result, fmt.Sprintf("Downloaded %d file(s) from Job %q to %q.\n", len(savedPaths), jobID, outputDir))
+	return reportJobDownloadResult(session.Output, result, warning)
 }
 
-func splitJobFileDownloadLinks(downloadLinks []api.JobFileDownloadLink) ([]api.JobFileDownloadLink, []string) {
-	availableLinks := make([]api.JobFileDownloadLink, 0, len(downloadLinks))
+type jobDownloadResult struct {
+	JobID            string   `json:"jobId"`
+	OutputDir        string   `json:"outputDir"`
+	Files            []string `json:"files"`
+	UnavailableFiles []string `json:"unavailableFiles,omitempty"`
+}
+
+func reportJobDownloadResult(
+	writer *output.Writer,
+	result jobDownloadResult,
+	warning string,
+) error {
+	summary := fmt.Sprintf("Downloaded %d file(s) from Job %q to %q.\n", len(result.Files), result.JobID, result.OutputDir)
+	if err := writer.Result(result, summary); err != nil {
+		return err
+	}
+	if warning == "" {
+		return nil
+	}
+	writer.ErrorWarning = ""
+	_, err := fmt.Fprintln(writer.Err, "Warning: "+warning)
+	return err
+}
+
+func unavailableJobFilePaths(downloadLinks []api.JobFileDownloadLink) []string {
 	var unavailablePaths []string
 	for _, downloadLink := range downloadLinks {
 		if downloadLink.DownloadURL == "" {
 			unavailablePaths = append(unavailablePaths, downloadLink.File.FileDescriptor.Path)
-			continue
 		}
-		availableLinks = append(availableLinks, downloadLink)
 	}
-	return availableLinks, unavailablePaths
+	return unavailablePaths
 }
 
 func unavailableJobFilesWarning(unavailablePaths []string) string {
@@ -151,6 +175,9 @@ func prepareJobFileTransfers(downloadLinks []api.JobFileDownloadLink) ([]jobFile
 	for _, downloadLink := range downloadLinks {
 		candidate, err := jobFileCandidate(downloadLink)
 		if err != nil {
+			if downloadLink.DownloadURL == "" {
+				continue
+			}
 			return nil, err
 		}
 		candidates = append(candidates, candidate)
@@ -164,9 +191,12 @@ func jobFileCandidate(downloadLink api.JobFileDownloadLink) (jobFileDownloadCand
 	if err != nil {
 		return jobFileDownloadCandidate{}, err
 	}
-	signedURL, err := parseSignedJobFileURL(localPath, downloadLink.DownloadURL)
-	if err != nil {
-		return jobFileDownloadCandidate{}, err
+	var signedURL *url.URL
+	if downloadLink.DownloadURL != "" {
+		signedURL, err = parseSignedJobFileURL(localPath, downloadLink.DownloadURL)
+		if err != nil {
+			return jobFileDownloadCandidate{}, err
+		}
 	}
 	return jobFileDownloadCandidate{
 		file:                 file,
@@ -178,11 +208,12 @@ func jobFileCandidate(downloadLink api.JobFileDownloadLink) (jobFileDownloadCand
 
 func localJobFilePath(file api.JobFile) (string, bool, error) {
 	declaredPath := file.FileDescriptor.Path
-	if path.IsAbs(declaredPath) || strings.ContainsAny(declaredPath, "\\:") ||
-		strings.ContainsFunc(declaredPath, unicode.IsControl) || slices.Contains(strings.Split(declaredPath, "/"), "..") {
+	portablePath := strings.ReplaceAll(declaredPath, "\\", "/")
+	if path.IsAbs(portablePath) || strings.ContainsRune(portablePath, ':') ||
+		strings.ContainsFunc(portablePath, unicode.IsControl) || slices.Contains(strings.Split(portablePath, "/"), "..") {
 		return "", false, unsafeJobDownloadPath(declaredPath)
 	}
-	relativePath := path.Clean(declaredPath)
+	relativePath := path.Clean(portablePath)
 	generatedArchiveName := file.CompressionType == "ZIP" && !strings.EqualFold(path.Ext(relativePath), ".zip")
 	switch {
 	case relativePath == "." && generatedArchiveName:
@@ -201,56 +232,75 @@ func localJobFilePath(file api.JobFile) (string, bool, error) {
 
 func assignJobFileDestinations(candidates []jobFileDownloadCandidate) ([]jobFileTransfer, error) {
 	reservedPaths := make(map[string]bool, len(candidates))
-	reservedArchivePaths := make(map[string]bool, len(candidates))
 	for _, candidate := range candidates {
+		if !candidate.generatedArchiveName {
+			reservedPaths[strings.ToLower(candidate.preferredPath)] = true
+		}
 		for dir := filepath.Dir(candidate.preferredPath); dir != "."; dir = filepath.Dir(dir) {
-			reservedPaths[dir] = true
-			reservedArchivePaths[strings.ToLower(dir)] = true
+			reservedPaths[strings.ToLower(dir)] = true
 		}
 	}
-	seenFiles := make(map[jobFileIdentity]struct{}, len(candidates))
+
+	filePositions := make(map[jobFileIdentity]int, len(candidates))
 	transfers := make([]jobFileTransfer, len(candidates))
-	// Reserve declared file paths before choosing names for generated archives.
-	for _, generatedArchiveName := range []bool{false, true} {
-		for index, candidate := range candidates {
-			if candidate.generatedArchiveName != generatedArchiveName {
-				continue
+	for index, candidate := range candidates {
+		identity := jobFileIdentity{
+			preferredPath:        candidate.preferredPath,
+			sha256:               strings.ToLower(candidate.file.SHA256),
+			sizeBytes:            candidate.file.SizeBytes,
+			generatedArchiveName: candidate.generatedArchiveName,
+		}
+		if previousIndex, seen := filePositions[identity]; seen {
+			if transfers[previousIndex].signedURL == nil {
+				transfers[previousIndex].signedURL = candidate.signedURL
 			}
-			identity := jobFileIdentity{
-				declaredPath:    path.Clean(candidate.file.FileDescriptor.Path),
-				sha256:          candidate.file.SHA256,
-				sizeBytes:       candidate.file.SizeBytes,
-				compressionType: candidate.file.CompressionType,
-			}
-			if _, seen := seenFiles[identity]; seen {
-				continue
-			}
-			seenFiles[identity] = struct{}{}
-			localPath := candidate.preferredPath
-			if generatedArchiveName {
-				localPath = availableArchivePath(localPath, reservedArchivePaths)
-			}
-			if reservedPaths[localPath] {
-				return nil, jobDownloadFailure(localPath, "multiple Job paths use the same destination")
-			}
-			reservedPaths[localPath] = true
-			reservedArchivePaths[strings.ToLower(localPath)] = true
-			transfers[index] = jobFileTransfer{
-				relativePath: localPath,
-				signedURL:    candidate.signedURL,
-				sizeBytes:    candidate.file.SizeBytes,
-				sha256:       candidate.file.SHA256,
-			}
+			continue
+		}
+		filePositions[identity] = index
+		localPath := candidate.preferredPath
+		if candidate.generatedArchiveName {
+			localPath = availableArchivePath(localPath, reservedPaths)
+			reservedPaths[strings.ToLower(localPath)] = true
+		}
+		transfers[index] = jobFileTransfer{
+			relativePath: localPath,
+			signedURL:    candidate.signedURL,
+			sizeBytes:    candidate.file.SizeBytes,
+			sha256:       candidate.file.SHA256,
 		}
 	}
-	return slices.DeleteFunc(transfers, func(transfer jobFileTransfer) bool { return transfer.relativePath == "" }), nil
+
+	transfers = slices.DeleteFunc(transfers, func(transfer jobFileTransfer) bool { return transfer.signedURL == nil })
+	if err := validateJobFileDestinations(transfers); err != nil {
+		return nil, err
+	}
+	return transfers, nil
 }
 
 type jobFileIdentity struct {
-	declaredPath    string
-	sha256          string
-	sizeBytes       int64
-	compressionType string
+	preferredPath        string
+	sha256               string
+	sizeBytes            int64
+	generatedArchiveName bool
+}
+
+func validateJobFileDestinations(transfers []jobFileTransfer) error {
+	filePaths := make(map[string]bool, len(transfers))
+	for _, transfer := range transfers {
+		key := strings.ToLower(transfer.relativePath)
+		if filePaths[key] {
+			return jobDownloadFailure(transfer.relativePath, "multiple Job paths use the same destination")
+		}
+		filePaths[key] = true
+	}
+	for _, transfer := range transfers {
+		for dir := filepath.Dir(transfer.relativePath); dir != "."; dir = filepath.Dir(dir) {
+			if filePaths[strings.ToLower(dir)] {
+				return jobDownloadFailure(transfer.relativePath, "a destination directory conflicts with a Job file")
+			}
+		}
+	}
+	return nil
 }
 
 func availableArchivePath(preferredPath string, reservedArchivePaths map[string]bool) string {
@@ -384,15 +434,15 @@ func writeJobDownload(
 	}
 	copyErr := copyAndVerifyJobFile(destinationFile, responseBody, transfer)
 	closeErr := destinationFile.Close()
-	cause := context.Cause(ctx)
-	if copyErr == nil && closeErr == nil && cause == nil {
+	if copyErr == nil && closeErr == nil {
 		return nil
 	}
-	if err := root.Remove(relativePath); err != nil {
-		return jobDownloadFailure(relativePath, "cannot remove the incomplete file. "+err.Error())
-	}
-	if cause != nil {
+	removeErr := root.Remove(relativePath)
+	if cause := context.Cause(ctx); cause != nil {
 		return cause
+	}
+	if removeErr != nil {
+		return jobDownloadFailure(relativePath, "cannot remove the incomplete file. "+removeErr.Error())
 	}
 	if copyErr != nil {
 		return jobDownloadFailure(relativePath, copyErr.Error())
@@ -404,7 +454,11 @@ func copyAndVerifyJobFile(destination io.Writer, source io.Reader, transfer jobF
 	hash := sha256.New()
 	written, err := io.Copy(io.MultiWriter(destination, hash), io.LimitReader(source, transfer.sizeBytes))
 	if err != nil {
-		return errors.New("cannot transfer the file")
+		var pathError *os.PathError
+		if errors.As(err, &pathError) && pathError.Op == "write" {
+			return fmt.Errorf("cannot write the file: %w", pathError.Err)
+		}
+		return errors.New("cannot read the file from Object Storage")
 	}
 	if written != transfer.sizeBytes {
 		return errors.New("file size does not match the Job file descriptor")
@@ -413,7 +467,7 @@ func copyAndVerifyJobFile(destination io.Writer, source io.Reader, transfer jobF
 		if err == nil {
 			return errors.New("file size does not match the Job file descriptor")
 		}
-		return errors.New("cannot transfer the file")
+		return errors.New("cannot read the file from Object Storage")
 	}
 	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), transfer.sha256) {
 		return errors.New("file SHA-256 does not match the Job file descriptor")

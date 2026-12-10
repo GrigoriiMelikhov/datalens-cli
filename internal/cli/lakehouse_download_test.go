@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -133,10 +134,77 @@ func TestLakehouseDownloadJobRejectsUnexpectedContents(t *testing.T) {
 }
 
 func TestLakehouseDownloadJobWithNoFiles(t *testing.T) {
-	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "job-1"}, http.StatusOK, jobDownloadManifest(`[]`))
-	result := execute(t.Context(), options, downloadJobArgs(t.TempDir())...)
-	if result.code != 0 || result.stderr != "" || !strings.Contains(result.stdout, `"files":[]`) {
-		t.Fatalf("empty download = %#v", result)
+	for _, manifest := range []string{jobDownloadManifest(`[]`), `{"id":"job-1"}`} {
+		options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "job-1"}, http.StatusOK, manifest)
+		result := execute(t.Context(), options, downloadJobArgs(t.TempDir())...)
+		if result.code != 0 || result.stderr != "" || !strings.Contains(result.stdout, `"files":[]`) {
+			t.Fatalf("empty download = %#v", result)
+		}
+	}
+}
+
+func TestLakehouseDownloadJobToleratesOmittedAndUnknownCompression(t *testing.T) {
+	dir := t.TempDir()
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(jobInputContents)))
+	legacyFile := strings.Replace(jobInputFile, `,"compressionType":"NONE"`, "", 1)
+	expectedFile := strings.Replace(jobInputFile, `"NONE"`, `"FILE_COMPRESSION_TYPE_UNSPECIFIED"`, 1)
+	futureFile := jobDownloadDescriptor("future.bin", "", "GZIP", []byte("future"))
+	echo := strings.NewReplacer(`"data/input.csv"`, `"./data/input.csv"`, `,"alias":"DATA"`, "", hash, strings.ToUpper(hash)).Replace(legacyFile)
+	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+echo+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
+	options := mockJobFileDownloadResponses(t, []string{legacyFile, futureFile}, []string{expectedFile}, reply, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 {
+		t.Fatalf("download = %#v", result)
+	}
+	summary := document(t, result.stdout)
+	if !reflect.DeepEqual(summary["files"], []any{"data/input.csv"}) ||
+		!reflect.DeepEqual(summary["unavailableFiles"], []any{"future.bin"}) {
+		t.Fatalf("unexpected summary: %v", summary)
+	}
+}
+
+func TestLakehouseDownloadJobSupportsWindowsPaths(t *testing.T) {
+	dir := t.TempDir()
+	descriptor := jobDownloadDescriptor(`data\input.csv`, "DATA", "NONE", []byte(jobInputContents))
+	options := mockJobFileDownloads(t, []string{descriptor}, nil, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 || !reflect.DeepEqual(document(t, result.stdout)["files"], []any{"data/input.csv"}) {
+		t.Fatalf("download = %#v", result)
+	}
+}
+
+func TestLakehouseDownloadJobDeduplicatesInputAndZIPModule(t *testing.T) {
+	dir := t.TempDir()
+	archive := makeJobZip(t, "greeting.py", "NUMBER = 42\n")
+	input := jobDownloadDescriptor("pkg.zip", "DATA", "NONE", archive)
+	module := jobDownloadDescriptor("pkg.zip", "", "ZIP", archive)
+	var downloads atomic.Int32
+	options := mockJobFileDownloads(t, []string{input, module}, nil, func(*http.Request) (*http.Response, error) {
+		downloads.Add(1)
+		return jobHTTPResponse(http.StatusOK, string(archive)), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 || downloads.Load() != 1 || !reflect.DeepEqual(document(t, result.stdout)["files"], []any{"pkg.zip"}) {
+		t.Fatalf("download = %#v, transfers = %d", result, downloads.Load())
+	}
+}
+
+func TestLakehouseDownloadJobRejectsCaseFoldedCollisionsBeforeTransfers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "output")
+	first := jobDownloadDescriptor("Data.csv", "FIRST", "NONE", []byte(jobInputContents))
+	second := jobDownloadDescriptor("data.csv", "SECOND", "NONE", []byte(jobInputContents))
+	options := mockJobFileDownloads(t, []string{first, second}, nil, nil)
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	assertFailure(t, result, 1, "JOB_DOWNLOAD_FAILED")
+	if !strings.Contains(result.stderr, "multiple Job paths use the same destination") {
+		t.Fatalf("unexpected error %q", result.stderr)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("opened output directory for conflicting paths: %v", err)
 	}
 }
 
@@ -226,7 +294,7 @@ func TestLakehouseDownloadJobStorageFailures(t *testing.T) {
 }
 
 func TestLakehouseDownloadJobRejectsUnsafePath(t *testing.T) {
-	for _, name := range []string{"../outside.csv", "data/../inside.csv", "/absolute.csv", "C:/file.csv", `..\outside.csv`} {
+	for _, name := range []string{"../outside.csv", "data/../inside.csv", "/absolute.csv", "C:/file.csv", `..\outside.csv`, `C:\file.csv`, `\\server\file.csv`} {
 		t.Run(name, func(t *testing.T) {
 			parent := t.TempDir()
 			dir := filepath.Join(parent, "output")
@@ -320,18 +388,64 @@ func TestLakehouseDownloadJobReportsUnavailableFilesAndSavesTheRest(t *testing.T
 	}
 }
 
-func TestLakehouseDownloadJobGroupsUnavailableFilesInOneWarning(t *testing.T) {
+func TestLakehouseDownloadJobReservesUnavailableFilePaths(t *testing.T) {
 	dir := t.TempDir()
-	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[]}`)
-	options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, reply, nil)
+	archive := makeJobZip(t, "greeting.py", "NUMBER = 42\n")
+	module := jobDownloadDescriptor("modules/pkg", "", "ZIP", archive)
+	input := jobDownloadDescriptor("modules/pkg.zip", "DATA", "NONE", []byte(jobInputContents))
+	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+module+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
+	options := mockJobFileDownloads(t, []string{module, input}, reply, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, string(archive)), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 {
+		t.Fatalf("download = %#v", result)
+	}
+	summary := document(t, result.stdout)
+	if !reflect.DeepEqual(summary["files"], []any{"modules/pkg-2.zip"}) ||
+		!reflect.DeepEqual(summary["unavailableFiles"], []any{"modules/pkg.zip"}) {
+		t.Fatalf("unexpected summary: %v", summary)
+	}
+}
+
+func TestLakehouseDownloadJobFailsWithOneWarningWhenAllFilesAreUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	const warning = `Could not download Job files "data/input.csv", "modules/pkg".`
+	for _, body := range []string{`{"downloadFiles":[]}`, `{}`} {
+		options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, jobHTTPResponse(http.StatusOK, body), nil)
+		result := execute(t.Context(), options, downloadJobArgs(dir)...)
+		assertFailure(t, result, 1, "JOB_FILES_UNAVAILABLE")
+		failure := document(t, result.stderr)
+		unavailableFiles := failure["error"].(map[string]any)["unavailableFiles"]
+		if failure["warning"] != warning || !reflect.DeepEqual(unavailableFiles, []any{"data/input.csv", "modules/pkg"}) {
+			t.Fatalf("unexpected error: %v", failure)
+		}
+	}
+	options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, jobHTTPResponse(http.StatusOK, `{}`), nil)
 	args := downloadJobArgs(dir)
 	args[len(args)-1] = "--format=text"
 	result := execute(t.Context(), options, args...)
-	if result.code != 0 || !strings.Contains(result.stdout, "Downloaded 0 file(s)") ||
-		result.stderr != "Warning: Could not download Job files \"data/input.csv\", \"modules/pkg\".\n" {
+	if result.code != 1 || result.stdout != "" ||
+		result.stderr != "Warning: "+warning+"\nError: No Job files were available for download.\n" {
 		t.Fatalf("download = %#v", result)
 	}
 	assertNoDownloadedFile(t, dir)
+}
+
+func TestLakehouseDownloadJobWarnsOnlyOnceWhenWritingResultFails(t *testing.T) {
+	dir := t.TempDir()
+	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+jobInputFile+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
+	options := mockJobFileDownloads(t, []string{jobInputFile, jobModuleFile}, reply, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+	})
+	var stderr bytes.Buffer
+	options.Out, options.Err = brokenWriter{}, &stderr
+	args := downloadJobArgs(dir)
+	args[len(args)-1] = "--format=text"
+	if code := cli.Execute(t.Context(), args, options); code == 0 ||
+		strings.Count(stderr.String(), `Warning: Could not download Job files "modules/pkg".`) != 1 {
+		t.Fatalf("download exit = %d, stderr = %q", code, &stderr)
+	}
 }
 
 func TestLakehouseDownloadJobReportsUnavailableFilesWhenAnotherTransferFails(t *testing.T) {
@@ -479,12 +593,24 @@ func mockJobFileDownloads(
 	get func(*http.Request) (*http.Response, error),
 ) cli.Options {
 	t.Helper()
+	return mockJobFileDownloadResponses(t, files, files, downloadReply, get)
+}
+
+func mockJobFileDownloadResponses(
+	t *testing.T,
+	files []string,
+	requestFiles []string,
+	downloadReply *http.Response,
+	get func(*http.Request) (*http.Response, error),
+) cli.Options {
+	t.Helper()
 	var descriptors []any
-	encoded := "[" + strings.Join(files, ",") + "]"
-	if err := json.Unmarshal([]byte(encoded), &descriptors); err != nil {
+	request := "[" + strings.Join(requestFiles, ",") + "]"
+	if err := json.Unmarshal([]byte(request), &descriptors); err != nil {
 		t.Fatal(err)
 	}
 	// Get can return additional fields, but the download request schema lists every allowed field.
+	encoded := "[" + strings.Join(files, ",") + "]"
 	manifestFiles := strings.ReplaceAll(encoded, `"fileDescriptor":{`, `"fileDescriptor":{"serverAnnotation":"example",`)
 	if downloadReply == nil {
 		links := make([]string, 0, len(files))

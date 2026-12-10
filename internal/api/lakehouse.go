@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -323,14 +324,29 @@ type JobFile struct {
 }
 
 func (file JobFile) hasInvalidDownloadDescriptor() bool {
-	if strings.TrimSpace(file.FileDescriptor.Path) == "" || strings.TrimSpace(file.SHA256) == "" || file.SizeBytes < 0 {
-		return true
-	}
+	return strings.TrimSpace(file.FileDescriptor.Path) == "" || strings.TrimSpace(file.SHA256) == "" || file.SizeBytes < 0
+}
+
+func (file JobFile) supportsDownloadCompression() bool {
 	switch file.CompressionType {
 	case "FILE_COMPRESSION_TYPE_UNSPECIFIED", "NONE", "ZIP":
-		return false
-	default:
 		return true
+	default:
+		return false
+	}
+}
+
+type jobFileDownloadKey struct {
+	path      string
+	sha256    string
+	sizeBytes int64
+}
+
+func (file JobFile) downloadKey() jobFileDownloadKey {
+	return jobFileDownloadKey{
+		path:      path.Clean(strings.ReplaceAll(file.FileDescriptor.Path, "\\", "/")),
+		sha256:    strings.ToLower(file.SHA256),
+		sizeBytes: file.SizeBytes,
 	}
 }
 
@@ -353,26 +369,46 @@ func (client LakehouseClient) GetJobFileDownloadLinks(ctx context.Context, jobID
 	if err := decodeLakehouseResponse(raw, getAction, &job); err != nil {
 		return nil, err
 	}
-	if job.ID != jobID || job.Files == nil {
+	if job.ID != jobID {
 		return nil, invalidLakehouseResponse(getAction)
 	}
-	for _, file := range job.Files {
+
+	supportedFiles := make([]JobFile, 0, len(job.Files))
+	for index, file := range job.Files {
 		if file.hasInvalidDownloadDescriptor() {
 			return nil, invalidLakehouseResponse(getAction)
 		}
+		if file.CompressionType == "" {
+			file.CompressionType = "FILE_COMPRESSION_TYPE_UNSPECIFIED"
+			job.Files[index] = file
+		}
+		if file.supportsDownloadCompression() {
+			supportedFiles = append(supportedFiles, file)
+		}
 	}
-	if len(job.Files) == 0 {
-		return nil, nil
+	urlsByFile, err := client.requestJobFileDownloadURLs(ctx, jobID, supportedFiles)
+	if err != nil {
+		return nil, err
 	}
-	return client.requestJobFileDownloadLinks(ctx, jobID, job.Files)
+	links := make([]JobFileDownloadLink, 0, len(job.Files))
+	for _, file := range job.Files {
+		link := JobFileDownloadLink{File: file}
+		if file.supportsDownloadCompression() {
+			link.DownloadURL = urlsByFile[file.downloadKey()]
+		}
+		links = append(links, link)
+	}
+	return links, nil
 }
 
-func (client LakehouseClient) requestJobFileDownloadLinks(
+func (client LakehouseClient) requestJobFileDownloadURLs(
 	ctx context.Context,
 	jobID string,
 	files []JobFile,
-) ([]JobFileDownloadLink, error) {
-	const action = "downloadLakehouseJobFiles"
+) (map[jobFileDownloadKey]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
 	request := struct {
 		JobID string    `json:"jobId"`
 		Files []JobFile `json:"files"`
@@ -383,27 +419,20 @@ func (client LakehouseClient) requestJobFileDownloadLinks(
 			DownloadURL string   `json:"downloadUrl"`
 		} `json:"downloadFiles"`
 	}
-	if err := client.request(ctx, action, request, &result); err != nil {
+	if err := client.request(ctx, "downloadLakehouseJobFiles", request, &result); err != nil {
 		return nil, err
 	}
-	if result.DownloadFiles == nil {
-		return nil, invalidLakehouseResponse(action)
-	}
-	urlsByFile := make(map[JobFile]string, len(files))
+	urlsByFile := make(map[jobFileDownloadKey]string, len(files))
 	for _, download := range result.DownloadFiles {
 		if download.File == nil || strings.TrimSpace(download.DownloadURL) == "" {
 			continue
 		}
-		if _, exists := urlsByFile[*download.File]; !exists {
-			urlsByFile[*download.File] = download.DownloadURL
+		key := download.File.downloadKey()
+		if _, exists := urlsByFile[key]; !exists {
+			urlsByFile[key] = download.DownloadURL
 		}
 	}
-
-	links := make([]JobFileDownloadLink, 0, len(files))
-	for _, file := range files {
-		links = append(links, JobFileDownloadLink{File: file, DownloadURL: urlsByFile[file]})
-	}
-	return links, nil
+	return urlsByFile, nil
 }
 
 func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobOperation, error) {
