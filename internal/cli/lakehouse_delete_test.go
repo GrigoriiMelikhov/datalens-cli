@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -8,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
 const deleteJobMetadata = `{"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.DeleteJobMetadata","jobId":"job-1"}`
@@ -46,6 +49,11 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 					if delay != 4*time.Second {
 						t.Errorf("poll delay after HTTP 503 = %v, want 4s", delay)
 					}
+					return jobHTTPResponse(http.StatusRequestTimeout, "{}"), nil
+				case 4:
+					if delay != 8*time.Second {
+						t.Errorf("poll delay after HTTP 408 = %v, want 8s", delay)
+					}
 					return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
 				}
 				return jobHTTPResponse(http.StatusOK, done), nil
@@ -55,7 +63,7 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 			}
 		}))
 		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id", "job-1", "--confirm=yes", "--format=json")
-		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 4 {
+		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 5 {
 			t.Fatalf("unexpected deletion result: %#v (delete requests %d, polls %d)", result, deletes, polls)
 		}
 		parsed := document(t, result.stdout)
@@ -69,10 +77,12 @@ func TestLakehouseDeleteDoesNotRetrySubmission(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		transportErr error
+		status       int
 		code         string
 	}{
 		{name: "lost response", transportErr: io.ErrUnexpectedEOF, code: "API_UNAVAILABLE"},
-		{name: "service unavailable", code: "API_ERROR"},
+		{name: "service unavailable", status: http.StatusServiceUnavailable, code: "API_ERROR"},
+		{name: "request timeout", status: http.StatusRequestTimeout, code: "API_ERROR"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
@@ -84,7 +94,7 @@ func TestLakehouseDeleteDoesNotRetrySubmission(t *testing.T) {
 				if test.transportErr != nil {
 					return nil, test.transportErr
 				}
-				return jobHTTPResponse(http.StatusServiceUnavailable, "{}"), nil
+				return jobHTTPResponse(test.status, "{}"), nil
 			}))
 
 			result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json")
@@ -95,13 +105,14 @@ func TestLakehouseDeleteDoesNotRetrySubmission(t *testing.T) {
 
 func TestLakehouseDeleteFailures(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		rejected  bool
-		pollBody  string
-		interrupt bool
-		code      string
-		exitCode  int
-		apiDetail string
+		name       string
+		rejected   bool
+		pollBody   string
+		pollStatus int
+		interrupt  bool
+		code       string
+		exitCode   int
+		apiDetail  string
 	}{
 		{
 			name: "Delete rejects absent Job", rejected: true, code: "API_ERROR", exitCode: 1,
@@ -125,6 +136,7 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 			apiDetail: strings.Repeat("x", 512) + "\u2026",
 		},
 		{name: "timeout", code: "TIMEOUT", exitCode: 1},
+		{name: "deadline during HTTP 408 backoff", pollStatus: http.StatusRequestTimeout, code: "TIMEOUT", exitCode: 1},
 		{name: "interrupted", interrupt: true, code: "INTERRUPTED", exitCode: 130},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -145,6 +157,9 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 						if test.interrupt {
 							cancel()
 							return nil, context.Canceled
+						}
+						if test.pollStatus != 0 {
+							return jobHTTPResponse(test.pollStatus, "{}"), nil
 						}
 						if test.pollBody != "" {
 							return jobHTTPResponse(http.StatusOK, test.pollBody), nil
@@ -219,12 +234,14 @@ func TestLakehouseDeleteRequiresConfirmationWithoutTerminal(t *testing.T) {
 	options.In = strings.NewReader("yes\n")
 	result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1")
 	if result.code != 2 || result.stdout != "" || !strings.Contains(result.stderr, "pass --confirm=yes") ||
-		strings.Contains(result.stderr, "[y/N]") {
+		strings.Contains(result.stderr, "[y/N]") || strings.Contains(result.stderr, "Warning!") {
 		t.Fatalf("unexpected noninteractive result: %#v", result)
 	}
 }
 
 func TestLakehouseDeleteInteractiveConfirmation(t *testing.T) {
+	const prompt = "Warning! Deleting this Job will make all of its runs inaccessible.\n" +
+		`Delete Job "job-1"? [y/N] `
 	calls := 0
 	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/rpc/deleteLakehouseJob" {
@@ -236,12 +253,72 @@ func TestLakehouseDeleteInteractiveConfirmation(t *testing.T) {
 	options.IsTerminal = func(io.Reader) bool { return true }
 	options.In = strings.NewReader("no\n")
 	if result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1"); result.code != 1 ||
-		result.stdout != "" || !strings.Contains(result.stderr, "Job deletion cancelled") || calls != 0 {
+		result.stdout != "" || !strings.HasPrefix(result.stderr, prompt) ||
+		!strings.Contains(result.stderr, "Job deletion cancelled") || calls != 0 {
 		t.Fatalf("unexpected declined deletion: %#v (requests %d)", result, calls)
 	}
 	options.In = strings.NewReader("yes\n")
 	if result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1"); result.code != 0 ||
-		result.stdout != "Deleted Job \"job-1\".\n" || !strings.Contains(result.stderr, "Delete Job \"job-1\"? [y/N]") || calls != 1 {
+		result.stdout != "Deleted Job \"job-1\".\n" || result.stderr != prompt || calls != 1 {
 		t.Fatalf("unexpected confirmed deletion: %#v (requests %d)", result, calls)
+	}
+	result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes")
+	if result.code != 0 || result.stderr != "" || calls != 2 {
+		t.Fatalf("unexpected preconfirmed deletion: %#v (requests %d)", result, calls)
+	}
+}
+
+func TestLakehouseDeleteTimeoutStartsAfterConfirmation(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		flag    string
+		timeout time.Duration
+	}{
+		{name: "default", timeout: 10 * time.Minute},
+		{name: "explicit", flag: "--timeout=2s", timeout: 2 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					deadline, ok := r.Context().Deadline()
+					if !ok || time.Until(deadline) != test.timeout {
+						t.Errorf("remaining timeout = %v, want %v", time.Until(deadline), test.timeout)
+					}
+					return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true}`), nil
+				}))
+				options.IsTerminal = func(io.Reader) bool { return true }
+				stop := make(chan struct{})
+				defer close(stop)
+				options.In = readConfirmation(func(p []byte) (int, error) {
+					select {
+					case <-stop:
+						return 0, io.EOF
+					case <-time.After(11 * time.Minute):
+						return copy(p, "yes\n"), io.EOF
+					}
+				})
+				args := []string{"lakehouse", "jobs", "delete", "--job-id=job-1"}
+				if test.flag != "" {
+					args = append(args, test.flag)
+				}
+				if result := execute(t.Context(), options, args...); result.code != 0 {
+					t.Fatal(result)
+				}
+			})
+		})
+	}
+}
+
+func TestLakehouseDeleteKeepsOperationIDOnOutputFailure(t *testing.T) {
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true}`), nil
+	}))
+	var stderr bytes.Buffer
+	options.Out, options.Err = brokenWriter{}, &stderr
+	args := []string{"lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json"}
+	code := cli.Execute(t.Context(), args, options)
+	failure := document(t, stderr.String())["error"].(map[string]any)
+	if code != 1 || failure["code"] != "COMMAND_FAILED" || failure["operationId"] != "delete-op" {
+		t.Fatalf("exit %d, error %v", code, failure)
 	}
 }

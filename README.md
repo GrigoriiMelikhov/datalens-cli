@@ -260,15 +260,19 @@ The CLI generates a UUID as the idempotency key unless you provide `--idempotenc
 
 Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).
 
+**After you delete a Job, all of its runs become inaccessible.**
+
 ```sh
 datalens lakehouse jobs delete --profile=work --job-id=JOB_ID --confirm=yes
 ```
 
 Omit `--confirm=yes` to confirm interactively. The flag is required in non-interactive mode and with `--format=json`.
 
-The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. If the operation fails, the CLI also reports the API operation error code when available (`operationErrorCode` in JSON). The default timeout is 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
+The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. If the operation fails, the CLI also reports the API operation error code when available (`operationErrorCode` in JSON). The timeout starts after confirmation and defaults to 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
 
 The CLI calls `deleteLakehouseJob` once with `jobId`. If the operation is pending, the CLI polls `getLakehouseOperation` until the operation finishes.
+
+If the connection drops before you receive a response, the server may have accepted the deletion. Check the Job with `datalens lakehouse jobs get --profile=work --job-id=JOB_ID` before retrying. The API can return `403 Permission denied` both when the Job is gone and when you lack access.
 
 ### Architecture
 

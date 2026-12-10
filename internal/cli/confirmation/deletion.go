@@ -1,0 +1,75 @@
+package confirmation
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/datalens-tech/datalens-cli/internal/output"
+	"github.com/spf13/cobra"
+)
+
+func FromFlag(cmd *cobra.Command) (bool, error) {
+	if !cmd.Flags().Changed("confirm") {
+		return false, nil
+	}
+	if value, _ := cmd.Flags().GetString("confirm"); value != "yes" {
+		return false, &output.Error{Code: "INVALID_USAGE", Message: "use --confirm=yes to confirm deletion", ExitCode: 2}
+	}
+	return true, nil
+}
+
+func PromptDeletion(
+	cmd *cobra.Command,
+	resourceType string,
+	name string,
+	warning string,
+) error {
+	nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
+	format, _ := cmd.Flags().GetString("format")
+	if nonInteractive || format == "json" {
+		return &output.Error{
+			Code:     "CONFIRMATION_REQUIRED",
+			Message:  "pass --confirm=yes when deleting non-interactively or with --format=json",
+			ExitCode: 2,
+		}
+	}
+	if warning != "" {
+		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), warning); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Delete %s %q? [y/N] ", resourceType, name); err != nil {
+		return err
+	}
+	return waitForAnswer(cmd.Context(), cmd.InOrStdin(), resourceType)
+}
+
+func waitForAnswer(
+	ctx context.Context,
+	in io.Reader,
+	resourceType string,
+) error {
+	answer := make(chan bool, 1)
+	go func() { answer <- readConfirmation(in) }()
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case confirmed := <-answer:
+		if !confirmed {
+			return &output.Error{Code: "CONFIRMATION_DECLINED", Message: resourceType + " deletion cancelled", ExitCode: 1}
+		}
+		return context.Cause(ctx)
+	}
+}
+
+func readConfirmation(in io.Reader) bool {
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	return answer == "y" || answer == "yes"
+}

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"maps"
@@ -9,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/datalens-tech/datalens-cli/internal/cli/confirmation"
 	"github.com/datalens-tech/datalens-cli/internal/config"
-	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/datalens-tech/datalens-cli/internal/schemacache"
 	"github.com/spf13/cobra"
 )
@@ -216,14 +215,13 @@ func (a *app) activateProfileCommand() *cobra.Command {
 }
 
 func (a *app) deleteProfileCommand() *cobra.Command {
-	var confirm string
 	cmd := &cobra.Command{
 		Use: "delete NAME", Short: "Delete a local profile", Args: profileNameArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			hasConfirm := cmd.Flags().Changed("confirm")
-			if hasConfirm && confirm != "yes" {
-				return usageError("use --confirm=yes to confirm deletion")
+			hasConfirm, err := confirmation.FromFlag(cmd)
+			if err != nil {
+				return err
 			}
 			store, err := a.store()
 			if err != nil {
@@ -241,7 +239,7 @@ func (a *app) deleteProfileCommand() *cobra.Command {
 			if !hasConfirm {
 				profile := doc.Profiles[name]
 				expected = &profile
-				if err := a.confirmDeletion(ctx, name); err != nil {
+				if err := confirmation.PromptDeletion(cmd, "profile", name, ""); err != nil {
 					return err
 				}
 				var cancel context.CancelFunc
@@ -259,36 +257,6 @@ func (a *app) deleteProfileCommand() *cobra.Command {
 			return a.writer.Result(map[string]string{"name": name}, message)
 		},
 	}
-	cmd.Flags().StringVar(&confirm, "confirm", "", "Pass yes to delete without a prompt")
+	cmd.Flags().String("confirm", "", "Pass yes to delete without a prompt")
 	return cmd
-}
-
-func (a *app) confirmDeletion(ctx context.Context, name string) error {
-	if a.nonInteractive || a.format == "json" {
-		return &output.Error{Code: "CONFIRMATION_REQUIRED", Message: "pass --confirm=yes when deleting non-interactively or with --format=json", ExitCode: 2}
-	}
-	if _, err := fmt.Fprintf(a.options.Err, "Delete profile %q? [y/N] ", name); err != nil {
-		return err
-	}
-	answer := make(chan bool, 1)
-	go func() {
-		scanner := bufio.NewScanner(a.options.In)
-		if scanner.Scan() {
-			switch strings.ToLower(strings.TrimSpace(scanner.Text())) {
-			case "y", "yes":
-				answer <- true
-				return
-			}
-		}
-		answer <- false
-	}()
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case confirmed := <-answer:
-		if !confirmed {
-			return &output.Error{Code: "CONFIRMATION_DECLINED", Message: "profile deletion cancelled", ExitCode: 1}
-		}
-		return context.Cause(ctx)
-	}
 }

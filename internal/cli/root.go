@@ -82,11 +82,11 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		commandTimeout = timeout
 	}
 	isTerminal := options.IsTerminal(options.In)
-	interactiveDelete := cmd.CommandPath() == "datalens profiles delete" &&
-		isTerminal && !a.nonInteractive && a.format == "text" && cmd.Flag("confirm").Value.String() == ""
+	interactive := isTerminal && !a.nonInteractive && a.format == "text"
+	waitForConfirmation := interactive && timeoutAfterConfirmation(cmd, hasTimeout)
 	commandContext := ctx
 	var cancelCommand context.CancelFunc
-	if hasTimeout || (cmd.Name() != "setup" && !interactiveDelete) {
+	if !waitForConfirmation && (hasTimeout || cmd.Name() != "setup") {
 		commandContext, cancelCommand = context.WithTimeout(ctx, commandTimeout)
 		defer func() { cancelCommand() }()
 	}
@@ -197,6 +197,21 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		return 1
 	}
 	return failure.ExitCode
+}
+
+func timeoutAfterConfirmation(cmd *cobra.Command, hasTimeout bool) bool {
+	confirm := cmd.Flag("confirm")
+	if confirm == nil || confirm.Value.String() != "" {
+		return false
+	}
+	switch cmd.CommandPath() {
+	case "datalens lakehouse jobs delete":
+		return true
+	case "datalens profiles delete":
+		return !hasTimeout
+	default:
+		return false
+	}
 }
 
 func (a *app) shouldNotifyUpdate() bool {
