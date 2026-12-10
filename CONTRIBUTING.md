@@ -34,7 +34,7 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for n
 
 Start with a type and a short description, such as `fix: preserve the active profile`. For a new feature, use `feat` and optionally name the affected area, as in `feat(rpc): read arguments from stdin`. Other accepted types are `build`, `chore`, `ci`, `docs`, `perf`, `refactor`, `revert`, `style`, and `test`.
 
-For a breaking change, add `!` before the colon, as in `feat(rpc)!: remove the --args flag`, and explain how users can migrate in the PR description. The release maintainer chooses the version and tag according to the [CLI versioning policy](README.md#versioning-and-compatibility).
+For a breaking change, add `!` before the colon, as in `feat(rpc)!: remove the --args flag`, and explain how users can migrate in the PR description. The PR title becomes the squash commit subject, and the [draft release workflow](README.md#release-builds) uses it to calculate the next stable version. A `BREAKING CHANGE` footer alone does not mark the release as breaking.
 
 ## Other questions
 
