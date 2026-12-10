@@ -256,6 +256,21 @@ The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any su
 
 The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
 
+### Get and list Lakehouse JobInstances
+
+Select a Cloud profile whose API exposes Lakehouse JobInstance actions. Get takes the JobInstance ID returned by Execute. List takes the ID of the parent Job. Both commands print indented JSON by default and compact JSON with `--format=json`.
+
+```sh
+datalens lakehouse jobs instances get --profile=work --job-instance-id=JOB_INSTANCE_ID
+datalens lakehouse jobs instances list --profile=work --job-id=JOB_ID --page-size=20
+datalens lakehouse jobs instances list --profile=work --job-id=JOB_ID \
+  --page-size=20 --page-token="$NEXT_PAGE_TOKEN" --format=json
+```
+
+List returns one page and defaults to 10 JobInstances. Use `--page-size` to set a value from 1 to 100. Pass a nonempty `nextPageToken` as `--page-token` with the same Job ID and page size to continue, even when `jobInstances` is empty. An empty token marks the last page.
+
+The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
+
 ### Delete a Lakehouse Job
 
 Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).

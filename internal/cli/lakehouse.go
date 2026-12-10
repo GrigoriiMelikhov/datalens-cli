@@ -10,7 +10,10 @@ import (
 
 func (a *app) lakehouseCommand() *cobra.Command {
 	jobCommands := jobs.NewCommand(a.lakehouseSession, &a.prompter)
-	jobCommands.AddCommand(jobinstance.NewExecuteCommand(a.lakehouseSession))
+	jobCommands.AddCommand(
+		jobinstance.NewExecuteCommand(a.lakehouseSession),
+		jobinstance.NewCommand(a.lakehouseSession),
+	)
 	return lakehouse.NewCommand(jobCommands)
 }
 

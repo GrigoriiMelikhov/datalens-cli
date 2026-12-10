@@ -23,12 +23,7 @@ func TestLakehouseGetUnknownJob(t *testing.T) {
 	options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "unknown"}, http.StatusForbidden,
 		`{"code":"PERMISSION_DENIED","message":"Permission denied","requestId":"request-1"}`)
 	result := execute(t.Context(), options, "lakehouse", "jobs", "get", "--job-id=unknown", "--format=json")
-	assertFailure(t, result, 1, "API_ERROR")
-	failure := document(t, result.stderr)["error"].(map[string]any)
-	if failure["httpStatus"] != float64(http.StatusForbidden) || failure["apiCode"] != "PERMISSION_DENIED" ||
-		failure["apiMessage"] != "Permission denied" || failure["requestId"] != "request-1" {
-		t.Fatalf("unexpected API error details: %#v", failure)
-	}
+	assertJobReadAPIError(t, result, http.StatusForbidden, "PERMISSION_DENIED", "Permission denied")
 }
 
 func TestLakehouseListJobs(t *testing.T) {
@@ -134,4 +129,14 @@ func mockJobRead(t *testing.T, action string, payload map[string]any, status int
 		assertJSONRequest(t, request, payload)
 		return jobHTTPResponse(status, body), nil
 	}))
+}
+
+func assertJobReadAPIError(t *testing.T, result execution, status int, code, message string) {
+	t.Helper()
+	assertFailure(t, result, 1, "API_ERROR")
+	failure := document(t, result.stderr)["error"].(map[string]any)
+	if failure["httpStatus"] != float64(status) || failure["apiCode"] != code ||
+		failure["apiMessage"] != message || failure["requestId"] != "request-1" {
+		t.Fatalf("unexpected API error details: %#v", failure)
+	}
 }
