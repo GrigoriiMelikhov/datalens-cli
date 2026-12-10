@@ -125,10 +125,11 @@ func deleteJob(
 	if completed.Error != nil {
 		session.Output.ErrorOperationID = operationID
 		return &output.Error{
-			Code:       "JOB_DELETE_FAILED",
-			Message:    "Job deletion failed.",
-			APIMessage: completed.Error.DisplayMessage(*session.Client.ExplicitToken),
-			ExitCode:   1,
+			Code:               "JOB_DELETE_FAILED",
+			Message:            "Job deletion failed.",
+			APIMessage:         completed.Error.DisplayMessage(*session.Client.ExplicitToken),
+			OperationErrorCode: completed.Error.Code,
+			ExitCode:           1,
 		}
 	}
 	result := struct {

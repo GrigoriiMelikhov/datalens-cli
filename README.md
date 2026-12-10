@@ -266,7 +266,7 @@ datalens lakehouse jobs delete --profile=work --job-id=JOB_ID --confirm=yes
 
 Omit `--confirm=yes` to confirm interactively. The flag is required in non-interactive mode and with `--format=json`.
 
-The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. The default timeout is 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
+The command reports success only after deletion finishes. It prints the deleted Job ID as text or both `jobId` and `operationId` in JSON. Errors during the wait include the operation ID if available. If the operation fails, the CLI also reports the API operation error code when available (`operationErrorCode` in JSON). The default timeout is 10 minutes. Use `--timeout` to change it. A timeout or interruption stops the CLI's wait and does not cancel an accepted deletion.
 
 The CLI calls `deleteLakehouseJob` once with `jobId`. If the operation is pending, the CLI polls `getLakehouseOperation` until the operation finishes.
 

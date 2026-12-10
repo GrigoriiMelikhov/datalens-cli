@@ -170,6 +170,9 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 				if deletes != 1 || polls != wantPolls || failure["operationId"] != wantOperation {
 					t.Errorf("error = %v, delete requests = %d, polls = %d", failure, deletes, polls)
 				}
+				if test.code == "JOB_DELETE_FAILED" && failure["operationErrorCode"] != float64(13) {
+					t.Errorf("operation error code = %v, want 13", failure["operationErrorCode"])
+				}
 				if detail, _ := failure["apiMessage"].(string); detail != test.apiDetail {
 					t.Errorf("API detail = %q, want %q", detail, test.apiDetail)
 				}
