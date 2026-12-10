@@ -16,6 +16,7 @@ func NewCommand(
 		getJobCommand(openSession),
 		listJobsCommand(openSession),
 		deleteJobCommand(openSession, prompter),
+		downloadFilesCommand(openSession),
 	)
 	return group
 }

@@ -19,9 +19,7 @@ func (preparedFiles *preparedJobFiles) upload(
 	transport http.RoundTripper,
 	uploads []api.FileUpload,
 ) error {
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+	client := newJobObjectStorageClient(transport)
 	for _, upload := range uploads {
 		file, ok := preparedFiles.byHash[strings.ToLower(upload.SHA256)]
 		if !ok {
@@ -41,7 +39,7 @@ func uploadJobFile(
 	upload api.FileUpload,
 ) error {
 	target, err := url.Parse(upload.PresignedURL)
-	if err != nil || isInvalidUploadURL(target) {
+	if err != nil || isInvalidPresignedURL(target) {
 		return badUploadInstructions("Lakehouse returned an invalid HTTPS URL for a Job file.")
 	}
 	body, err := os.Open(file.filename)
@@ -67,7 +65,13 @@ func uploadJobFile(
 	return nil
 }
 
-func isInvalidUploadURL(target *url.URL) bool {
+func newJobObjectStorageClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+func isInvalidPresignedURL(target *url.URL) bool {
 	return target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Fragment != ""
 }
 

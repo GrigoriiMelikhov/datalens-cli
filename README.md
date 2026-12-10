@@ -274,6 +274,18 @@ The CLI calls `deleteLakehouseJob` once with `jobId`. If the operation is pendin
 
 If the connection drops before you receive a response, the server may have accepted the deletion. Check the Job with `datalens lakehouse jobs get --profile=work --job-id=JOB_ID` before retrying. The API can return `403 Permission denied` both when the Job is gone and when you lack access.
 
+### Download a Lakehouse Job's files
+
+Select a Cloud profile configured for your DataLens organization. Pass the Job ID returned by Create and a directory for the Job's input files and local modules.
+
+```sh
+datalens lakehouse jobs download-files --job-id JOB_ID --profile=work --output-dir ./job-files
+```
+
+The CLI creates the destination directory as needed and preserves relative paths. A local module stored as ZIP gets a `.zip` suffix unless its name already has one. A module declared as `.` is saved as `job-module.zip`. If a generated archive name conflicts with another Job path, the CLI adds a number before `.zip`, such as `pkg-2.zip`. The CLI accepts Windows path separators, rejects paths that can escape the destination, and refuses to overwrite existing files. It checks destination collisions case-insensitively before downloading. The CLI downloads up to three files at a time and verifies the size and SHA-256 of each file. If a transfer fails, the CLI stops the other transfers and removes incomplete files. Completed files remain on disk. Use `--timeout` to change the 10-minute limit for the entire command.
+
+If some Job files are unavailable, the CLI downloads the available files and prints one warning on stderr listing the skipped files. With `--format=json`, the result includes `jobId`, `outputDir`, the saved paths in `files`, and any skipped Job paths in `unavailableFiles`. If another transfer fails, a JSON error includes the list in its `warning` field. If the Job has files but none are available, the command exits with an error and reports the skipped paths.
+
 ### Architecture
 
 - [cmd/datalens](cmd/datalens) is the process entry point. [internal/cli](internal/cli) defines the Cobra commands and passes the selected profile and command timeout to the API client.

@@ -14,17 +14,18 @@ import (
 )
 
 type Error struct {
-	Code               string `json:"code"`
-	Message            string `json:"message"`
-	ExitCode           int    `json:"-"`
-	HTTPStatus         int    `json:"httpStatus,omitempty"`
-	APICode            string `json:"apiCode,omitempty"`
-	APIMessage         string `json:"apiMessage,omitempty"`
-	RequestID          string `json:"requestId,omitempty"`
-	OperationID        string `json:"operationId,omitempty"`
-	JobInstanceID      string `json:"jobInstanceId,omitempty"`
-	OperationErrorCode *int   `json:"operationErrorCode,omitempty"`
-	IdempotencyKey     string `json:"idempotencyKey,omitempty"`
+	Code               string   `json:"code"`
+	Message            string   `json:"message"`
+	ExitCode           int      `json:"-"`
+	HTTPStatus         int      `json:"httpStatus,omitempty"`
+	APICode            string   `json:"apiCode,omitempty"`
+	APIMessage         string   `json:"apiMessage,omitempty"`
+	RequestID          string   `json:"requestId,omitempty"`
+	OperationID        string   `json:"operationId,omitempty"`
+	JobInstanceID      string   `json:"jobInstanceId,omitempty"`
+	OperationErrorCode *int     `json:"operationErrorCode,omitempty"`
+	IdempotencyKey     string   `json:"idempotencyKey,omitempty"`
+	UnavailableFiles   []string `json:"unavailableFiles,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -63,6 +64,7 @@ type Writer struct {
 	Diagnostics         *Diagnostics
 	ErrorOperationID    string
 	ErrorIdempotencyKey string
+	ErrorWarning        string
 }
 
 func (w Writer) APIResult(result json.RawMessage) error {
@@ -192,6 +194,11 @@ func (w Writer) Failure(failure *Error) error {
 	}
 	switch w.Format {
 	case "", "text":
+		if w.ErrorWarning != "" {
+			if err := write(w.Err, []byte("Warning: "+w.ErrorWarning+"\n")); err != nil {
+				return err
+			}
+		}
 		if err := write(w.Err, []byte("Error: "+failure.Error()+"\n")); err != nil {
 			return err
 		}
@@ -200,7 +207,8 @@ func (w Writer) Failure(failure *Error) error {
 		result := struct {
 			Error       *Error       `json:"error"`
 			Diagnostics *Diagnostics `json:"diagnostics,omitempty"`
-		}{Error: failure, Diagnostics: w.Diagnostics}
+			Warning     string       `json:"warning,omitempty"`
+		}{Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning}
 		data, err := json.Marshal(result)
 		if err != nil {
 			return err
