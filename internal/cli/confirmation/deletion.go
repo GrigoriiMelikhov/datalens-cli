@@ -47,7 +47,11 @@ func FromFlag(cmd *cobra.Command) (bool, error) {
 	return true, nil
 }
 
-func PromptDeletion(
+type Prompter struct {
+	StartTimeout func(*cobra.Command)
+}
+
+func (p *Prompter) PromptDeletion(
 	cmd *cobra.Command,
 	resourceType string,
 	name string,
@@ -70,7 +74,13 @@ func PromptDeletion(
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Delete %s %q? [y/N] ", resourceType, name); err != nil {
 		return err
 	}
-	return waitForAnswer(cmd.Context(), cmd.InOrStdin(), resourceType)
+	if err := waitForAnswer(cmd.Context(), cmd.InOrStdin(), resourceType); err != nil {
+		return err
+	}
+	if p.StartTimeout != nil {
+		p.StartTimeout(cmd)
+	}
+	return nil
 }
 
 func waitForAnswer(

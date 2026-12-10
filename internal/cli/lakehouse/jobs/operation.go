@@ -115,6 +115,21 @@ func canRetryRequest(err error) bool {
 		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600)
 }
 
+func OperationFailure(
+	client api.LakehouseClient,
+	failure *api.OperationError,
+	code string,
+	message string,
+) *output.Error {
+	return &output.Error{
+		Code:               code,
+		Message:            message,
+		APIMessage:         failure.DisplayMessage(*client.ExplicitToken),
+		OperationErrorCode: failure.Code,
+		ExitCode:           1,
+	}
+}
+
 func InvalidOperationResponse() error {
 	return &output.Error{Code: "API_INVALID_RESPONSE", Message: "Invalid Lakehouse Job operation response.", ExitCode: 1}
 }

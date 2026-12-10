@@ -309,6 +309,48 @@ func TestLakehouseDeleteTimeoutStartsAfterConfirmation(t *testing.T) {
 	}
 }
 
+func TestLakehouseDeleteTimeoutInterruptsBlockedProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/rpc/deleteLakehouseJob" {
+				t.Fatalf("unexpected request %s", r.URL)
+			}
+			return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
+		}))
+		var stderr blockedProgress
+		options.IsTerminal = func(io.Reader) bool { return true }
+		options.In = strings.NewReader("yes\n")
+		options.Err = &stderr
+		args := []string{"lakehouse", "jobs", "delete", "--job-id=job-1", "--timeout=2s"}
+		start := time.Now()
+		code := cli.Execute(t.Context(), args, options)
+		if code != 1 || time.Since(start) != 2*time.Second || !strings.Contains(stderr.String(), "command timed out") ||
+			!strings.Contains(stderr.String(), "delete-op") {
+			t.Fatalf("exit %d after %v, stderr %q", code, time.Since(start), stderr.String())
+		}
+	})
+}
+
+type blockedProgress struct{ bytes.Buffer }
+
+func (w *blockedProgress) WriteContext(ctx context.Context, data []byte) (int, error) {
+	if bytes.HasPrefix(data, []byte("Waiting for Job deletion")) {
+		return (resultPipe{delay: time.Minute}).WriteContext(ctx, data)
+	}
+	return w.Write(data)
+}
+
+func TestLakehouseDeleteKeepsOperationIDOnInvalidResponse(t *testing.T) {
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":"false"}`), nil
+	}))
+	result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json")
+	assertFailure(t, result, 1, "API_INVALID_RESPONSE")
+	if failure := document(t, result.stderr)["error"].(map[string]any); failure["operationId"] != "delete-op" {
+		t.Fatalf("missing operation ID in %v", failure)
+	}
+}
+
 func TestLakehouseDeleteKeepsOperationIDOnOutputFailure(t *testing.T) {
 	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":true}`), nil

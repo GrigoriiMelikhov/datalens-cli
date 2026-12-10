@@ -1,18 +1,19 @@
 package jobs
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli/confirmation"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
-	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
-func deleteJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
+func deleteJobCommand(
+	openSession func(*cobra.Command) (lakehouse.Session, error),
+	prompter *confirmation.Prompter,
+) *cobra.Command {
 	var jobID string
 	cmd := &cobra.Command{
 		Use:     "delete --job-id JOB_ID",
@@ -21,7 +22,7 @@ func deleteJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error
 		Example: "  datalens lakehouse jobs delete --job-id JOB_ID --confirm=yes",
 		Args:    lakehouse.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runDeleteJob(cmd, jobID, openSession)
+			return runDeleteJob(cmd, jobID, openSession, prompter)
 		},
 	}
 	cmd.Flags().StringVar(&jobID, "job-id", "", "Job ID returned by Create (required)")
@@ -34,6 +35,7 @@ func runDeleteJob(
 	cmd *cobra.Command,
 	jobID string,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
+	prompter *confirmation.Prompter,
 ) error {
 	if err := ValidateID(jobID, "--job-id"); err != nil {
 		return err
@@ -44,13 +46,9 @@ func runDeleteJob(
 	}
 	if !confirmed {
 		const warning = "Warning! Deleting this Job will make all of its runs inaccessible."
-		if err := confirmation.PromptDeletion(cmd, "Job", jobID, warning); err != nil {
+		if err := prompter.PromptDeletion(cmd, "Job", jobID, warning); err != nil {
 			return err
 		}
-		timeout, _ := cmd.Flags().GetDuration("timeout")
-		ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
-		defer cancel()
-		cmd.SetContext(ctx)
 	}
 	session, err := openSession(cmd)
 	if err != nil {
@@ -66,11 +64,11 @@ func deleteJob(
 ) error {
 	ctx := cmd.Context()
 	operation, err := session.Client.DeleteJob(ctx, jobID)
+	operationID := strings.TrimSpace(operation.ID)
+	session.Output.ErrorOperationID = operationID
 	if err != nil {
 		return err
 	}
-	operationID := strings.TrimSpace(operation.ID)
-	session.Output.ErrorOperationID = operationID
 	if shouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for Job deletion (operation %q).\n", operationID)
 	}
@@ -79,13 +77,7 @@ func deleteJob(
 		return err
 	}
 	if completed.Error != nil {
-		return &output.Error{
-			Code:               "JOB_DELETE_FAILED",
-			Message:            "Job deletion failed.",
-			APIMessage:         completed.Error.DisplayMessage(*session.Client.ExplicitToken),
-			OperationErrorCode: completed.Error.Code,
-			ExitCode:           1,
-		}
+		return OperationFailure(session.Client, completed.Error, "JOB_DELETE_FAILED", "Job deletion failed.")
 	}
 	result := struct {
 		JobID       string `json:"jobId"`

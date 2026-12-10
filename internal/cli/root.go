@@ -45,6 +45,7 @@ type app struct {
 	nonInteractive        bool
 	debug                 bool
 	writer                output.Writer
+	prompter              confirmation.Prompter
 	withSchemaRefreshTime func(*cobra.Command, func(context.Context) error) error
 }
 
@@ -86,13 +87,24 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	interactive := isTerminal && !a.nonInteractive && a.format == "text"
 	waitForConfirmation := interactive && confirmation.ShouldDeferTimeout(cmd, hasTimeout)
 	commandContext := ctx
-	var cancelCommand context.CancelFunc
-	if !waitForConfirmation && (hasTimeout || cmd.Name() != "setup") {
-		commandContext, cancelCommand = context.WithTimeout(ctx, commandTimeout)
-		defer func() { cancelCommand() }()
-	}
 	stdout := &commandStream{ctx: ctx, dest: options.Out}
-	stderr := &commandStream{ctx: commandContext, dest: options.Err}
+	stderr := &commandStream{ctx: ctx, dest: options.Err}
+	var cancelCommand context.CancelFunc
+	startTimeout := func(cmd *cobra.Command) {
+		commandContext, cancelCommand = context.WithTimeout(ctx, commandTimeout)
+		cmd.SetContext(commandContext)
+		stderr.ctx = commandContext
+	}
+	if waitForConfirmation {
+		a.prompter.StartTimeout = startTimeout
+	} else if hasTimeout || cmd.Name() != "setup" {
+		startTimeout(cmd)
+	}
+	defer func() {
+		if cancelCommand != nil {
+			cancelCommand()
+		}
+	}()
 	a.withSchemaRefreshTime = func(cmd *cobra.Command, refresh func(context.Context) error) error {
 		if err := context.Cause(commandContext); err != nil {
 			return err
@@ -184,10 +196,10 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	if cause := cmp.Or(context.Cause(ctx), context.Cause(commandContext)); cause != nil {
 		err = cause
-		var stop context.CancelFunc
 		// Allow the final error to reach stderr even after the command timed out.
-		stderr.ctx, stop = context.WithTimeout(context.WithoutCancel(commandContext), 100*time.Millisecond)
+		reportCtx, stop := context.WithTimeout(context.WithoutCancel(commandContext), 100*time.Millisecond)
 		defer stop()
+		stderr = &commandStream{ctx: reportCtx, dest: options.Err}
 	}
 	a.writer.Err = stderr
 	failure := classifyFailure(err)

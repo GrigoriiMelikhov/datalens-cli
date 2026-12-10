@@ -167,13 +167,7 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 		return createdJob{}, err
 	}
 	if operation.Error != nil {
-		return createdJob{}, &output.Error{
-			Code:               "JOB_CREATE_FAILED",
-			Message:            "Job creation failed.",
-			APIMessage:         operation.Error.DisplayMessage(*client.ExplicitToken),
-			OperationErrorCode: operation.Error.Code,
-			ExitCode:           1,
-		}
+		return createdJob{}, OperationFailure(client, operation.Error, "JOB_CREATE_FAILED", "Job creation failed.")
 	}
 	if strings.TrimSpace(operation.Response.ID) == "" {
 		return createdJob{}, InvalidOperationResponse()

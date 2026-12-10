@@ -234,19 +234,15 @@ func (a *app) deleteProfileCommand() *cobra.Command {
 			if err := doc.CheckDeletable(name); err != nil {
 				return err
 			}
-			ctx := cmd.Context()
 			var expected *config.SavedProfile
 			if !hasConfirm {
 				profile := doc.Profiles[name]
 				expected = &profile
-				if err := confirmation.PromptDeletion(cmd, "profile", name, ""); err != nil {
+				if err := a.prompter.PromptDeletion(cmd, "profile", name, ""); err != nil {
 					return err
 				}
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, a.timeout)
-				defer cancel()
 			}
-			empty, err := store.Delete(ctx, name, expected)
+			empty, err := store.Delete(cmd.Context(), name, expected)
 			if err != nil {
 				return err
 			}

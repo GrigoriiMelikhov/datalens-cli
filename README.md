@@ -98,7 +98,7 @@ Use `profiles list` to find a profile with invalid settings. You can delete that
 
 ### Scripting
 
-RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. The automatic schema refresh has a separate 30-second allowance. An explicit `--timeout` limits the entire command, including the refresh. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`.
+RPC responses go to stdout as indented JSON. Use `--format=json` for compact JSON and structured errors on stderr. The default `--timeout` is 30 seconds for command operations, including the token command and HTTP request. The automatic schema refresh has a separate 30-second allowance. For RPC calls, an explicit `--timeout` covers the entire command, including the refresh. Once the result is ready, a slow stdout reader can finish at its own pace. Interactive setup and the `profiles delete` confirmation wait for your answers unless you pass `--timeout`. For `lakehouse jobs delete`, even an explicit timeout starts after you confirm.
 
 On an HTTP failure, the structured error includes `httpStatus` and, when available, the API’s code, message, and request ID. For example:
 
@@ -260,7 +260,7 @@ The CLI generates a UUID as the idempotency key unless you provide `--idempotenc
 
 Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).
 
-**After you delete a Job, all of its runs become inaccessible.**
+You can delete a Job only after all of its runs have finished. **Once you delete the Job, all of its runs become inaccessible.**
 
 ```sh
 datalens lakehouse jobs delete --profile=work --job-id=JOB_ID --confirm=yes
