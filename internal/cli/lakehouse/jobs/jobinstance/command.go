@@ -12,6 +12,7 @@ func NewCommand(
 ) *cobra.Command {
 	group := lakehouse.NewCommandGroup("instances", "Manage Lakehouse JobInstances")
 	group.AddCommand(
+		cancelCommand(openSession),
 		getCommand(openSession),
 		listCommand(openSession),
 		deleteCommand(openSession, prompter),

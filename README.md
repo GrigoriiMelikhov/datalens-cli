@@ -271,6 +271,19 @@ List returns one page and defaults to 10 JobInstances. Use `--page-size` to set 
 
 The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
 
+### Cancel a Lakehouse JobInstance
+
+Select a Cloud profile whose API exposes JobInstance cancellation. Pass the JobInstance ID returned by Execute. The default requests immediate termination. Use `--graceful` to apply the run's configured signal and timeout. If the run has no graceful shutdown configuration, the service requests immediate termination.
+
+```sh
+datalens lakehouse jobs instances cancel --profile=work --job-instance-id=JOB_INSTANCE_ID
+datalens lakehouse jobs instances cancel --profile=work --job-instance-id=JOB_INSTANCE_ID --graceful
+```
+
+The CLI sends `cancelLakehouseJobInstance` once with `jobInstanceId` and includes `graceful: true` when requested. A successful response acknowledges the request. With `--format=json`, the CLI prints `jobInstanceId` and `accepted: true`. Check the original Execute operation with `getLakehouseOperation` for the result, or run `datalens lakehouse jobs instances get --profile=work --job-instance-id=JOB_INSTANCE_ID` to inspect the run's status.
+
+A lost response, timeout, or Ctrl+C while sending the request can leave its outcome unknown. Check the run's status before trying again. A repeated request can still be accepted while cancellation is in progress. A run that has already finished rejects cancellation.
+
 ### Download a Lakehouse JobInstance's files
 
 Pass the JobInstance ID returned by Execute. By default, the command downloads saved output files. Use `--with-logs` to include saved logs and `--with-diagnostics` to include diagnostic files.
