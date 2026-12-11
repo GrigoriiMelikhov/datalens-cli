@@ -18,6 +18,22 @@ import (
 
 const gatewayUploadDetail = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.FileUploadsRequired"
 
+func TestLakehouseOperationReadsMixedCaseFields(t *testing.T) {
+	operation, err := decodeJobOperation(json.RawMessage(`{
+		"ID": "operation",
+		"Done": true,
+		"Metadata": {"metadata": {"id": "job-instance"}},
+		"Response": {"id": "created-job"}
+	}`), "getLakehouseOperation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operation.ID != "operation" || !operation.Done ||
+		operation.JobInstanceID() != "job-instance" || operation.CreatedJobID() != "created-job" {
+		t.Fatalf("unexpected operation: %+v", operation)
+	}
+}
+
 func TestLakehouseUploadRequirementsAreLimitedToCreateJob(t *testing.T) {
 	const key = "test-creation-key"
 	const uploadDetails = `"details":{"details":[{"@type":"` + gatewayUploadDetail + `","fileUploads":[{"sha256":"file-hash","presignedUrl":"https://storage.example/file"}]}]}`

@@ -270,12 +270,14 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 			case "/rpc/getLakehouseOperation":
 				polls++
 				assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
-				if polls == 1 {
+				switch polls {
+				case 1:
+					return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+				case 2:
 					response := strings.Replace(pendingJobExecution, `"done":false`, `"done":null`, 1)
 					return jobHTTPResponse(http.StatusOK, response), nil
 				}
-				response := strings.Replace(acceptedJobExecution, `,"done":false`, "", 1)
-				response = strings.Replace(response, `"id":"instance"`, `"id":"  instance  "`, 1)
+				response := strings.Replace(acceptedJobExecution, `"id":"instance"`, `"id":"  instance  "`, 1)
 				return jobHTTPResponse(http.StatusOK, response), nil
 			default:
 				t.Fatalf("unexpected request %s", r.URL)
@@ -285,7 +287,7 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 
 		result := execute(t.Context(), options, executeJobArgs()...)
 		const want = "Started JobInstance instance (operation ID: operation).\n"
-		if result.code != 0 || result.stdout != want || polls != 2 {
+		if result.code != 0 || result.stdout != want || polls != 3 {
 			t.Fatalf("unexpected execution result after %d polls: %#v", polls, result)
 		}
 	})
@@ -336,7 +338,7 @@ func TestLakehouseExecuteOperationFailure(t *testing.T) {
 	const failedAfterAcceptance = `{"id":"operation","done":true,"metadata":{
 		"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.ExecuteJobMetadata",
 		"metadata":{"id":"  instance  ","jobId":"saved-job","status":"FAILED"}},
-		"error":{"code":13.0,"message":"Execution failed.","details":[]}}`
+		"error":{"code":13,"message":"Execution failed.","details":[]}}`
 
 	tests := []struct {
 		name, response, format, apiMessage, instanceID string

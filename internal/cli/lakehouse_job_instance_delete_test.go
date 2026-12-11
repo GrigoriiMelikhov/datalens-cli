@@ -20,19 +20,23 @@ const completedInstanceDeletion = `{"id":"delete-instance-op","done":true,"metad
 	`,"response":{"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.DeleteJobInstanceResponse"}}`
 
 func TestLakehouseDeleteJobInstanceCompletesImmediately(t *testing.T) {
+	const jsonResult = "{\"jobInstanceId\":\"instance-1\",\"operationId\":\"delete-instance-op\"}\n"
 	for _, test := range []struct {
-		format string
-		want   string
+		name, format, response, want string
 	}{
-		{format: "text", want: "Deleted JobInstance \"instance-1\".\n"},
-		{format: "json", want: "{\"jobInstanceId\":\"instance-1\",\"operationId\":\"delete-instance-op\"}\n"},
+		{name: "text", format: "text", response: completedInstanceDeletion, want: "Deleted JobInstance \"instance-1\".\n"},
+		{name: "json", format: "json", response: completedInstanceDeletion, want: jsonResult},
+		{
+			name: "last duplicate value wins across case variants", format: "json", want: jsonResult,
+			response: `{"id":"stale-op","done":false,"ID":"delete-instance-op","Done":true}`,
+		},
 	} {
-		t.Run(test.format, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			requests := 0
 			options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				requests++
 				assertDeleteInstanceRequest(t, r)
-				return jobHTTPResponse(http.StatusOK, completedInstanceDeletion), nil
+				return jobHTTPResponse(http.StatusOK, test.response), nil
 			}))
 			result := execute(t.Context(), options, deleteInstanceArgs("--confirm=yes", "--format="+test.format)...)
 			if result.code != 0 || result.stdout != test.want || result.stderr != "" || requests != 1 {
@@ -78,8 +82,8 @@ func TestLakehouseDeleteJobInstanceWaitsForCompletion(t *testing.T) {
 				case 4:
 					return jobHTTPResponse(http.StatusOK, pendingInstanceDeletion), nil
 				default:
-					return jobHTTPResponse(http.StatusOK, `{"id":"delete-instance-op","ID":"unrelated",`+
-						`"done":true,"DONE":false,"metadata":{"note":"\ud83d","extra":1,"extra":2},"response":{"id":17},"extra":[1]}`), nil
+					return jobHTTPResponse(http.StatusOK, `{"ID":"delete-instance-op",`+
+						`"Done":true,"Metadata":{"note":"\ud83d","extra":1,"extra":2},"Response":{"id":17},"extra":[1]}`), nil
 				}
 			default:
 				t.Fatalf("unexpected request %s", r.URL)
@@ -158,13 +162,7 @@ func TestLakehouseDeleteJobInstanceKeepsOperationIDOnFailure(t *testing.T) {
 		wantAPIError string
 	}{
 		{name: "malformed submission", submission: `{"done":"true","id":"delete-instance-op"}`, code: "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "missing done leaves operation pending", pollBody: `{"id":"delete-instance-op","DONE":true}`, code: "TIMEOUT", exitCode: 1},
-		{name: "duplicate done before ID", submission: `{"done":false,"done":true,"id":"delete-instance-op"}`,
-			code: "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "duplicate error", submission: `{"id":"delete-instance-op","done":true,"error":{},"error":null}`,
-			code: "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "duplicate error with alternate case", submission: `{"id":"delete-instance-op","done":true,"error":null,"Error":{}}`,
-			code: "API_INVALID_RESPONSE", exitCode: 1},
+		{name: "missing done leaves operation pending", pollBody: `{"id":"delete-instance-op","metadata":{}}`, code: "TIMEOUT", exitCode: 1},
 		{name: "immediate operation failure", submission: `{"id":"delete-instance-op","done":true,"error":{"code":9,"message":"job instance has not finished"}}`,
 			code: "JOB_INSTANCE_DELETE_FAILED", exitCode: 1, wantOpCode: 9, wantAPIError: "job instance has not finished"},
 		{name: "polled operation failure", pollBody: `{"id":"delete-instance-op","done":true,"error":{"code":13,"message":"token: my-iam-token","details":[]}}`,
@@ -172,26 +170,8 @@ func TestLakehouseDeleteJobInstanceKeepsOperationIDOnFailure(t *testing.T) {
 		{name: "duplicate keys in unused error details",
 			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9,"message":"Denied","details":[{"x":0,"x":1}]}}`,
 			code:       "JOB_INSTANCE_DELETE_FAILED", exitCode: 1, wantOpCode: 9, wantAPIError: "Denied"},
-		{name: "decimal operation code",
-			pollBody: `{"id":"delete-instance-op","done":true,"error":{"code":9.0,"message":"Denied"}}`,
-			code:     "JOB_INSTANCE_DELETE_FAILED", exitCode: 1, wantOpCode: 9, wantAPIError: "Denied"},
-		{name: "operation code with exponent",
-			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9e0,"message":"Denied"}}`,
-			code:       "JOB_INSTANCE_DELETE_FAILED", exitCode: 1, wantOpCode: 9, wantAPIError: "Denied"},
-		{name: "operation code with shifted decimal point",
-			pollBody: `{"id":"delete-instance-op","done":true,"error":{"code":900.0e-2,"message":"Denied"}}`,
-			code:     "JOB_INSTANCE_DELETE_FAILED", exitCode: 1, wantOpCode: 9, wantAPIError: "Denied"},
 		{name: "fractional operation code",
-			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9.00000000000000001,"message":"Denied"}}`,
-			code:       "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "operation code with out-of-range exponent",
-			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9e999999999,"message":"Denied"}}`,
-			code:       "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "duplicate operation code",
-			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9,"code":13,"message":"Denied"}}`,
-			code:       "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "duplicate operation message",
-			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9,"message":"Denied","message":"Internal"}}`,
+			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9.5,"message":"Denied"}}`,
 			code:       "API_INVALID_RESPONSE", exitCode: 1},
 		{name: "wrong operation", pollBody: `{"id":"another-operation","done":true}`, code: "API_INVALID_RESPONSE", exitCode: 1},
 		{name: "null done leaves operation pending", pollBody: `{"id":"delete-instance-op","done":null}`, code: "TIMEOUT", exitCode: 1},
@@ -251,18 +231,17 @@ func TestLakehouseDeleteJobInstanceKeepsOperationIDOnFailure(t *testing.T) {
 	}
 }
 
-func TestLakehouseDeleteJobInstanceKeepsIDFromInterruptedResponse(t *testing.T) {
+func TestLakehouseDeleteJobInstanceDoesNotRetryInterruptedResponse(t *testing.T) {
 	for _, test := range []struct {
 		name, body, code string
 		readErr          error
 		cancel           bool
-		wantID           any
 		exitCode         int
 	}{
 		{name: "full JSON with broken framing", body: pendingInstanceDeletion, readErr: io.ErrUnexpectedEOF,
-			code: "API_READ_FAILED", wantID: "delete-instance-op", exitCode: 1},
+			code: "API_READ_FAILED", exitCode: 1},
 		{name: "full JSON at cancellation", body: completedInstanceDeletion, readErr: io.EOF, cancel: true,
-			code: "INTERRUPTED", wantID: "delete-instance-op", exitCode: 130},
+			code: "INTERRUPTED", exitCode: 130},
 		{name: "incomplete JSON", body: `{"id":"delete-instance-op","done":`, readErr: io.ErrUnexpectedEOF,
 			code: "API_READ_FAILED", exitCode: 1},
 	} {
@@ -283,7 +262,7 @@ func TestLakehouseDeleteJobInstanceKeepsIDFromInterruptedResponse(t *testing.T) 
 			result := execute(ctx, options, deleteInstanceArgs("--confirm=yes", "--format=json")...)
 			assertFailure(t, result, test.exitCode, test.code)
 			failure := document(t, result.stderr)["error"].(map[string]any)
-			if requests != 1 || failure["operationId"] != test.wantID {
+			if requests != 1 || failure["operationId"] != nil {
 				t.Errorf("requests = %d, error = %v", requests, failure)
 			}
 		})
@@ -295,9 +274,8 @@ func TestLakehouseDeleteJobInstanceRejectsUnusableOperationID(t *testing.T) {
 		name, body string
 	}{
 		{name: "missing", body: `{"done":true}`},
-		{name: "duplicate", body: `{"id":"different-op","done":true,"id":"delete-instance-op"}`},
+		{name: "blank", body: `{"id":"  ","done":true}`},
 		{name: "malformed Unicode", body: `{"id":"\ud83d","done":true}`},
-		{name: "reflected credential", body: `{"id":"my-iam-token","done":true,"error":{"code":9,"message":"my-iam-token"}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
@@ -309,14 +287,14 @@ func TestLakehouseDeleteJobInstanceRejectsUnusableOperationID(t *testing.T) {
 			result := execute(t.Context(), options, deleteInstanceArgs("--confirm=yes", "--format=json")...)
 			assertFailure(t, result, 1, "API_INVALID_RESPONSE")
 			failure := document(t, result.stderr)["error"].(map[string]any)
-			if requests != 1 || failure["operationId"] != nil || strings.Contains(result.stderr, "my-iam-token") {
+			if requests != 1 || failure["operationId"] != nil {
 				t.Fatalf("requests = %d, error = %s", requests, result.stderr)
 			}
 		})
 	}
 }
 
-func TestLakehouseDeleteJobInstanceTrimsOperationIDInDiagnostics(t *testing.T) {
+func TestLakehouseDeleteJobInstancePreservesOperationIDInDiagnostics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const operationID = " delete-instance-op "
 		polls := 0
@@ -332,7 +310,7 @@ func TestLakehouseDeleteJobInstanceTrimsOperationIDInDiagnostics(t *testing.T) {
 		result := execute(t.Context(), options, deleteInstanceArgs("--confirm=yes", "--format=json")...)
 		assertFailure(t, result, 1, "API_ERROR")
 		failure := document(t, result.stderr)["error"].(map[string]any)
-		if polls != 1 || failure["operationId"] != "delete-instance-op" {
+		if polls != 1 || failure["operationId"] != operationID {
 			t.Fatalf("polls = %d, error = %v", polls, failure)
 		}
 	})

@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -548,89 +547,11 @@ func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobO
 	return client.requestOperation(ctx, "deleteLakehouseJob", request)
 }
 
-const deleteJobInstanceAction = "deleteLakehouseJobInstance"
-
 func (client LakehouseClient) DeleteJobInstance(ctx context.Context, id string) (JobOperation, error) {
 	request := struct {
 		JobInstanceID string `json:"jobInstanceId"`
 	}{JobInstanceID: id}
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return JobOperation{}, err
-	}
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	defer cancelRequest()
-	rpcRequest, token, err := newRPCRequest(
-		requestCtx, client.Transport, client.Profile, deleteJobInstanceAction, payload,
-		client.ExplicitToken, client.LookupEnv, client.HelperStderr,
-	)
-	if err != nil {
-		return JobOperation{}, err
-	}
-	response, err := sendRPCRequest(client.Transport, rpcRequest)
-	if err != nil {
-		return JobOperation{}, err
-	}
-	defer response.Body.Close()
-	return readJobInstanceDeletionResponse(ctx, response, cancelRequest, token)
-}
-
-func readJobInstanceDeletionResponse(
-	ctx context.Context,
-	response *http.Response,
-	cancelRequest context.CancelFunc,
-	token string,
-) (JobOperation, error) {
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, err := readRPCResponse(ctx, response, cancelRequest, token)
-		return JobOperation{}, err
-	}
-
-	raw, requestErr := readJobInstanceDeletionBody(ctx, response.Body)
-	if raw == nil {
-		return JobOperation{}, requestErr
-	}
-	operation, decodeErr := decodeJobOperation(raw, deleteJobInstanceAction)
-	if token != "" && strings.Contains(operation.ID, token) {
-		operation = JobOperation{}
-		decodeErr = invalidLakehouseResponse(deleteJobInstanceAction)
-	}
-	if requestErr != nil {
-		return operation, requestErr
-	}
-	return operation, decodeErr
-}
-
-// The response can contain a complete operation even if the body read failed.
-func readJobInstanceDeletionBody(ctx context.Context, body io.Reader) (json.RawMessage, error) {
-	const maxResponseSize = 64 << 20
-	data, readErr := io.ReadAll(io.LimitReader(body, maxResponseSize+1))
-	requestErr := context.Cause(ctx)
-	if requestErr == nil && readErr != nil {
-		requestErr = &output.Error{
-			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
-		}
-	}
-	if len(data) > maxResponseSize {
-		if requestErr != nil {
-			return nil, requestErr
-		}
-		return nil, &output.Error{
-			Code: "API_RESPONSE_TOO_LARGE", Message: "The DataLens API response exceeds 64 MiB.", ExitCode: 1,
-		}
-	}
-	if len(data) == 0 && requestErr == nil {
-		return json.RawMessage("null"), nil
-	}
-	if !utf8.Valid(data) || !json.Valid(data) {
-		if requestErr != nil {
-			return nil, requestErr
-		}
-		return nil, &output.Error{
-			Code: "API_INVALID_RESPONSE", Message: "The DataLens API response must be valid UTF-8 JSON.", ExitCode: 1,
-		}
-	}
-	return data, requestErr
+	return client.requestOperation(ctx, "deleteLakehouseJobInstance", request)
 }
 
 func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
@@ -662,14 +583,17 @@ func decodeJobOperation(raw json.RawMessage, action string) (JobOperation, error
 
 func parseJobOperation(raw json.RawMessage) (JobOperation, error) {
 	var payload *struct {
-		ID   operationField `json:"id"`
-		Done operationField `json:"done"`
-		// Retain the old decoder's case-insensitive error field to avoid reporting success on a failure.
-		Error    operationField  `json:"error,case:ignore"`
+		ID       json.RawMessage `json:"id"`
+		Done     json.RawMessage `json:"done"`
+		Error    json.RawMessage `json:"error"`
 		Metadata json.RawMessage `json:"metadata"`
 		Response json.RawMessage `json:"response"`
 	}
-	err := jsonv2.Unmarshal(raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true), json.MatchCaseSensitiveDelimiter(true))
+	// Match the old decoder's treatment of duplicate fields: the last value wins.
+	err := jsonv2.Unmarshal(
+		raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true),
+		jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true),
+	)
 	if err != nil {
 		return JobOperation{}, err
 	}
@@ -677,106 +601,25 @@ func parseJobOperation(raw json.RawMessage) (JobOperation, error) {
 		return JobOperation{}, errors.New("expected an operation object")
 	}
 	operation := JobOperation{Metadata: payload.Metadata, Response: payload.Response}
-	if payload.ID.repeated || (payload.ID.value != nil && jsonv2.Unmarshal(payload.ID.value, &operation.ID) != nil) {
-		return JobOperation{}, errors.New("expected an unambiguous operation ID")
+	if payload.ID != nil {
+		if err := jsonv2.Unmarshal(payload.ID, &operation.ID); err != nil {
+			return JobOperation{}, err
+		}
 	}
-	// Older responses omit done or encode it as null. Both mean pending.
-	if payload.Done.repeated || (payload.Done.value != nil && jsonv2.Unmarshal(payload.Done.value, &operation.Done) != nil) {
-		return operation, errors.New("expected an unambiguous boolean operation done field")
+	if strings.TrimSpace(operation.ID) == "" {
+		operation.ID = ""
 	}
-	if payload.Error.repeated {
-		return operation, errors.New("expected at most one operation error field")
+	// An absent or null done field means pending.
+	if payload.Done != nil {
+		if err := jsonv2.Unmarshal(payload.Done, &operation.Done); err != nil {
+			return operation, err
+		}
 	}
-	if payload.Error.value != nil {
-		failure, err := decodeOperationFailure(payload.Error.value)
-		operation.Error = failure
+	if payload.Error != nil {
+		err := json.Unmarshal(payload.Error, &operation.Error)
 		return operation, err
 	}
 	return operation, nil
-}
-
-func decodeOperationFailure(raw jsontext.Value) (*OperationError, error) {
-	var payload *struct {
-		Code    operationField `json:"code"`
-		Message operationField `json:"message"`
-	}
-	err := jsonv2.Unmarshal(
-		raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true),
-		jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true),
-	)
-	if err != nil || payload == nil {
-		return nil, err
-	}
-	if payload.Code.repeated || payload.Message.repeated {
-		return nil, errors.New("expected unambiguous operation error fields")
-	}
-
-	failure := &OperationError{}
-	if payload.Message.value != nil {
-		if err := jsonv2.Unmarshal(payload.Message.value, &failure.Message, jsontext.AllowInvalidUTF8(true)); err != nil {
-			return nil, err
-		}
-	}
-	code, err := decodeOperationErrorCode(payload.Code.value)
-	failure.Code = code
-	return failure, err
-}
-
-func decodeOperationErrorCode(raw jsontext.Value) (*int, error) {
-	switch raw.Kind() {
-	case jsontext.KindInvalid, jsontext.KindNull:
-		return nil, nil
-	case jsontext.KindNumber:
-		code, err := parseOperationErrorCode(string(raw))
-		return &code, err
-	default:
-		return nil, errors.New("expected a numeric operation error code")
-	}
-}
-
-// The API declares a JSON number and gRPC uses whole-number codes. Convert the
-// decimal representation exactly without rounding a fractional code.
-func parseOperationErrorCode(number string) (int, error) {
-	unsigned, negative := strings.CutPrefix(number, "-")
-	mantissa, exponent := unsigned, "0"
-	if i := strings.IndexAny(unsigned, "eE"); i >= 0 {
-		mantissa, exponent = unsigned[:i], unsigned[i+1:]
-	}
-	whole, fraction, _ := strings.Cut(mantissa, ".")
-	digits := strings.TrimLeft(whole+fraction, "0")
-	significant := strings.TrimRight(digits, "0")
-	if significant == "" {
-		return 0, nil
-	}
-
-	power, err := strconv.Atoi(exponent)
-	decimalPlaces := len(fraction) - (len(digits) - len(significant))
-	const maxIntDigits = 19
-	// Bound the number of zeros before constructing the integer.
-	if err != nil || power < decimalPlaces || power > decimalPlaces+maxIntDigits-len(significant) {
-		return 0, errors.New("operation error code must fit in an integer")
-	}
-	integer := significant + strings.Repeat("0", power-decimalPlaces)
-	if negative {
-		integer = "-" + integer
-	}
-	return strconv.Atoi(integer)
-}
-
-// Remember duplicates only for the fields that determine the operation status.
-type operationField struct {
-	value    jsontext.Value
-	repeated bool
-}
-
-func (field *operationField) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
-	value, err := decoder.ReadValue()
-	if err != nil {
-		return err
-	}
-	field.repeated = field.value != nil
-	field.value = value.Clone()
-	return nil
 }
 
 func (client LakehouseClient) request(

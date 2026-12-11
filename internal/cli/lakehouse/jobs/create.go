@@ -110,7 +110,7 @@ func createJob(
 	if err != nil {
 		return err
 	}
-	operationID := strings.TrimSpace(operation.ID)
+	operationID := operation.ID
 	if ShouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for Job creation (operation %q).\n", operationID)
 	}

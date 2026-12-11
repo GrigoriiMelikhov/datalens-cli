@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli/confirmation"
@@ -64,7 +63,7 @@ func deleteJob(
 ) error {
 	ctx := cmd.Context()
 	operation, err := session.Client.DeleteJob(ctx, jobID)
-	operationID := strings.TrimSpace(operation.ID)
+	operationID := operation.ID
 	session.Output.ErrorOperationID = operationID
 	if err != nil {
 		return err
