@@ -452,16 +452,27 @@ func TestLakehouseDownloadJobRPCFailures(t *testing.T) {
 			t.Errorf("unexpected API failure %v", failure)
 		}
 	})
-	t.Run("DownloadJobFiles", func(t *testing.T) {
-		reply := jobHTTPResponse(http.StatusBadRequest, `{"code":"FAILED_PRECONDITION","message":"job creation is not complete"}`)
-		options := mockJobFileDownloads(t, []string{jobInputFile}, reply, nil)
-		result := execute(t.Context(), options, downloadJobArgs(t.TempDir())...)
-		assertFailure(t, result, 1, "API_ERROR")
-		if failure := document(t, result.stderr)["error"].(map[string]any); failure["apiCode"] != "FAILED_PRECONDITION" ||
-			failure["httpStatus"] != float64(http.StatusBadRequest) {
-			t.Errorf("unexpected API failure %v", failure)
-		}
-	})
+	const helpMessage = "Job creation is not complete. See https://example.com/jobs/help."
+	for _, test := range []struct {
+		name, apiMessage string
+		wantMessage      any
+	}{
+		{"DownloadJobFiles keeps a documentation link", helpMessage, helpMessage},
+		{"DownloadJobFiles redacts a signed link", "Cannot sign /file?X-Amz-Signature=signed-secret", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"code":"FAILED_PRECONDITION","message":%q,"requestId":"bff-request"}`, test.apiMessage)
+			reply := jobHTTPResponse(http.StatusBadRequest, body)
+			options := mockJobFileDownloads(t, []string{jobInputFile}, reply, nil)
+			result := execute(t.Context(), options, downloadJobArgs(t.TempDir())...)
+			assertFailure(t, result, 1, "API_ERROR")
+			failure := document(t, result.stderr)["error"].(map[string]any)
+			if failure["apiCode"] != "FAILED_PRECONDITION" || failure["requestId"] != "bff-request" ||
+				failure["httpStatus"] != float64(http.StatusBadRequest) || failure["apiMessage"] != test.wantMessage {
+				t.Errorf("unexpected API failure %v", failure)
+			}
+		})
+	}
 }
 
 func TestLakehouseDownloadJobStorageFailures(t *testing.T) {

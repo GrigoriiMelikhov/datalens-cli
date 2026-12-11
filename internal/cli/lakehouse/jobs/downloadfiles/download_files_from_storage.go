@@ -22,6 +22,7 @@ const maxParallelJobDownloads = 3
 
 type jobFileTransfer struct {
 	relativePath string
+	renamedFrom  string
 	signedURL    *url.URL
 	sizeBytes    int64
 	sha256       string

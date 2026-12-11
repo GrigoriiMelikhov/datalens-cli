@@ -280,7 +280,7 @@ datalens lakehouse jobs instances download-files --job-instance-id=JOB_INSTANCE_
 datalens lakehouse jobs instances download-files --job-instance-id=JOB_INSTANCE_ID --output-dir=./run-files --with-logs --with-diagnostics
 ```
 
-The CLI calls `getLakehouseJobInstance` for file metadata and `downloadLakehouseJobInstanceFiles` for links to the selected files. It keeps directories under the destination, so `/first/report.csv` is saved as `first/report.csv`. Saved logs such as `stdout.log` go in the destination directory. The CLI verifies file size and SHA-256 and refuses to overwrite existing files. The default timeout is 10 minutes.
+The CLI calls `getLakehouseJobInstance` for file metadata and `downloadLakehouseJobInstanceFiles` for links to the selected files. It keeps directories under the destination, so `/first/report.csv` is saved as `first/report.csv`. Saved logs such as `stdout.log` go in the destination directory. If a generated ZIP name conflicts with another destination, the CLI adds a suffix such as `-2` and prints a warning. The CLI verifies file size and SHA-256 and refuses to overwrite existing files. The default timeout is 10 minutes.
 
 With `--format=json`, the result includes `jobInstanceId`, `outputDir`, the saved paths in `files`, and any skipped paths in `unavailableFiles`. The CLI warns on stderr when some files are unavailable and exits with an error when none of the selected files are available. When the selected categories are empty, it succeeds with an empty file list.
 
@@ -331,7 +331,7 @@ Select a Cloud profile configured for your DataLens organization and pass the Jo
 datalens lakehouse jobs download-files --job-id JOB_ID --profile=work --output-dir ./job-files
 ```
 
-The CLI saves inputs at their paths relative to the YAML file. For example, an input declared as `data/report.csv` is saved as `./job-files/data/report.csv`. It restores packed modules to their declared paths, so `src/pkg` becomes `./job-files/src/pkg/`. A local path that refers to an existing ZIP file, such as `libs/pkg.zip`, is saved as a ZIP file. A module declared as `.` is restored into the destination directory.
+The CLI saves inputs at their paths relative to the YAML file. For example, an input declared as `data/report.csv` is saved as `./job-files/data/report.csv`. It restores packed modules to their declared paths, so `src/pkg` becomes `./job-files/src/pkg/`. A local path ending in `.zip`, such as `libs/pkg.zip`, is saved as a ZIP file. Use a name without `.zip` for a module directory if you want to restore its contents as a directory. A module declared as `.` is restored into the destination directory.
 
 Edit the saved `job_config.yaml` and pass it to Create. If another file occupies that name, use the configuration filename reported by the command, such as `job_config-2.yaml`. The YAML retains its original contents. For a configuration with absolute paths or paths outside the YAML directory, edit those paths before running Create.
 

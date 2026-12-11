@@ -89,8 +89,13 @@ func (resource Resource) assignJobFileDestinations(candidates []jobFileDownloadC
 			localPath = availableArchivePath(localPath, reservedPaths)
 			reservedPaths[strings.ToLower(localPath)] = true
 		}
+		var renamedFrom string
+		if localPath != candidate.preferredPath {
+			renamedFrom = candidate.preferredPath
+		}
 		transfers[index] = jobFileTransfer{
 			relativePath: localPath,
+			renamedFrom:  renamedFrom,
 			signedURL:    candidate.signedURL,
 			sizeBytes:    candidate.file.SizeBytes,
 			sha256:       candidate.file.SHA256,

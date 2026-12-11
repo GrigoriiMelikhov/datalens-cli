@@ -83,6 +83,40 @@ func TestLakehouseDownloadJobInstanceSelectsFiles(t *testing.T) {
 	}
 }
 
+func TestLakehouseDownloadJobInstanceWarnsWhenRenamingArchive(t *testing.T) {
+	dir := t.TempDir()
+	archive := makeJobZip(t, "report/data.csv", "archived report")
+	other := makeJobZip(t, "data.csv", "another report")
+	archiveFile := jobDownloadDescriptor("report", "REPORT", "ZIP", archive)
+	otherFile := jobDownloadDescriptor("report.zip", "OTHER", "NONE", other)
+	files := []string{archiveFile, otherFile}
+	reply := instanceFilesReply(instanceFileLink(archiveFile, "/archive"), instanceFileLink(otherFile, "/file"))
+	options := mockJobInstanceDownloads(t, instanceManifest(files, nil, nil), files, reply, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/archive":
+			return jobHTTPResponse(http.StatusOK, string(archive)), nil
+		case "/file":
+			return jobHTTPResponse(http.StatusOK, string(other)), nil
+		default:
+			t.Errorf("unexpected Object Storage path %q", r.URL.Path)
+			return nil, errors.New("unexpected download")
+		}
+	})
+	result := execute(t.Context(), options, append(instanceDownloadArgs(dir), "--format=json")...)
+	if result.code != 0 || !reflect.DeepEqual(document(t, result.stdout)["files"], []any{"report-2.zip", "report.zip"}) {
+		t.Fatalf("download = %#v", result)
+	}
+	for name, want := range map[string][]byte{"report-2.zip": archive, "report.zip": other} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != string(want) {
+			t.Fatalf("%s contents = %q, err = %v", name, data, err)
+		}
+	}
+	const warning = `Warning: Saved archive as "report-2.zip" because "report.zip" conflicts with another destination.`
+	if result.stderr != warning+"\n" {
+		t.Fatalf("unexpected warning %q", result.stderr)
+	}
+}
+
 func TestLakehouseDownloadJobInstanceSkipsLinkRequestForNoOutputs(t *testing.T) {
 	log := jobDownloadDescriptor("stdout.log", "", "NONE", []byte("log"))
 	options := mockJobInstanceDownloads(t, instanceManifest(nil, []string{log}, nil), nil, nil, nil)
@@ -140,11 +174,12 @@ func TestLakehouseDownloadJobInstanceReportsUnavailableFiles(t *testing.T) {
 
 func TestLakehouseDownloadJobInstanceRPCFailures(t *testing.T) {
 	t.Run("instance unavailable", func(t *testing.T) {
+		const helpMessage = "Permission denied. See https://example.com/jobs/help."
 		options := mockJobRead(t, "getLakehouseJobInstance", map[string]any{"jobInstanceId": "instance-1"}, http.StatusForbidden,
-			`{"code":"PERMISSION_DENIED","message":"Permission denied"}`)
+			fmt.Sprintf(`{"code":"PERMISSION_DENIED","message":%q}`, helpMessage))
 		result := execute(t.Context(), options, append(instanceDownloadArgs(t.TempDir()), "--format=json")...)
 		assertFailure(t, result, 1, "API_ERROR")
-		if failure := document(t, result.stderr)["error"].(map[string]any); failure["apiCode"] != "PERMISSION_DENIED" {
+		if failure := document(t, result.stderr)["error"].(map[string]any); failure["apiCode"] != "PERMISSION_DENIED" || failure["apiMessage"] != helpMessage {
 			t.Errorf("unexpected API failure %v", failure)
 		}
 	})

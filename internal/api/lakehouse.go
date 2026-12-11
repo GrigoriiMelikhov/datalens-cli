@@ -502,7 +502,7 @@ func (client LakehouseClient) GetJobInstanceFileDownloadLinks(
 ) ([]JobFileDownloadLink, error) {
 	raw, err := client.GetJobInstance(ctx, id)
 	if err != nil {
-		return nil, withoutDownloadURL(err)
+		return nil, err
 	}
 	var instance struct {
 		OutputFiles     []JobFile `json:"outputFiles"`
@@ -520,19 +520,7 @@ func (client LakehouseClient) GetJobInstanceFileDownloadLinks(
 		files = append(files, instance.DiagnosticFiles...)
 	}
 	request := fileDownloadRequest{JobInstanceID: id}
-	links, err := client.getFileDownloadLinks(ctx, getJobInstanceAction, "downloadLakehouseJobInstanceFiles", request, files)
-	return links, withoutDownloadURL(err)
-}
-
-func withoutDownloadURL(err error) error {
-	var failure *output.Error
-	if errors.As(err, &failure) {
-		message := strings.ToLower(failure.APIMessage)
-		if strings.Contains(message, "://") || strings.Contains(message, "x-amz-") || strings.Contains(message, "signature=") {
-			failure.APIMessage = ""
-		}
-	}
-	return err
+	return client.getFileDownloadLinks(ctx, getJobInstanceAction, "downloadLakehouseJobInstanceFiles", request, files)
 }
 
 type fileDownloadRequest struct {
@@ -591,7 +579,7 @@ func (client LakehouseClient) requestFileDownloadURLs(
 		} `json:"downloadFiles"`
 	}
 	if err := client.request(ctx, action, request, &result); err != nil {
-		return nil, err
+		return nil, redactDownloadError(err)
 	}
 	urlsByFile := make(map[jobFileDownloadKey]string, len(request.Files))
 	for _, download := range result.DownloadFiles {
@@ -604,6 +592,23 @@ func (client LakehouseClient) requestFileDownloadURLs(
 		}
 	}
 	return urlsByFile, nil
+}
+
+func redactDownloadError(err error) error {
+	var failure *output.Error
+	if !errors.As(err, &failure) {
+		return err
+	}
+	message := strings.ToLower(failure.APIMessage)
+	for _, parameter := range []string{
+		"x-amz-signature=", "x-amz-credential=", "x-amz-security-token=", "awsaccesskeyid=", "?signature=", "&signature=",
+	} {
+		if strings.Contains(message, parameter) {
+			failure.APIMessage = ""
+			break
+		}
+	}
+	return err
 }
 
 func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobOperation, error) {

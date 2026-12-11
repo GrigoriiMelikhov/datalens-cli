@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -70,7 +71,7 @@ func SaveFiles(
 		return err
 	}
 	unavailable = resource.unavailablePaths(links, transfers)
-	session.Output.ErrorWarning = resource.unavailableWarning(unavailable)
+	session.Output.ErrorWarning = resource.downloadWarning(unavailable, transfers)
 	result.UnavailableFiles = unavailable
 	return resource.report(session.Output, request.ID, result)
 }
@@ -135,6 +136,17 @@ func (resource Resource) unavailablePaths(
 		unavailable = append(unavailable, link.File.FileDescriptor.Path)
 	}
 	return unavailable
+}
+
+func (resource Resource) downloadWarning(unavailable []string, transfers []jobFileTransfer) string {
+	warnings := []string{resource.unavailableWarning(unavailable)}
+	for _, transfer := range transfers {
+		if transfer.renamedFrom != "" {
+			warnings = append(warnings, fmt.Sprintf("Saved archive as %q because %q conflicts with another destination.",
+				filepath.ToSlash(transfer.relativePath), filepath.ToSlash(transfer.renamedFrom)))
+		}
+	}
+	return strings.TrimSpace(strings.Join(warnings, " "))
 }
 
 func (resource Resource) unavailableWarning(paths []string) string {
