@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
-	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -50,7 +48,7 @@ func runCancel(
 		return cause
 	}
 	if err := session.Client.CancelJobInstance(ctx, instanceID, graceful); err != nil {
-		if cancellationAcceptanceUnknown(ctx, err) {
+		if errors.Is(err, context.Cause(ctx)) || submissionOutcomeUnknown(err) {
 			session.Output.ErrorWarning = fmt.Sprintf(
 				"The API may have accepted the cancellation request for JobInstance %q. Check the JobInstance status with instances get "+
 					"or inspect the original Execute operation before retrying.",
@@ -65,19 +63,4 @@ func runCancel(
 		JobInstanceID string `json:"jobInstanceId"`
 		Accepted      bool   `json:"accepted"`
 	}{instanceID, true}, accepted+"\n")
-}
-
-func cancellationAcceptanceUnknown(ctx context.Context, err error) bool {
-	if errors.Is(err, context.Cause(ctx)) {
-		return true
-	}
-	var failure *output.Error
-	if !errors.As(err, &failure) {
-		return false
-	}
-	switch failure.Code {
-	case "API_UNAVAILABLE", "API_READ_FAILED", "API_INVALID_RESPONSE", "API_RESPONSE_TOO_LARGE":
-		return true
-	}
-	return failure.HTTPStatus == http.StatusRequestTimeout || failure.HTTPStatus >= http.StatusInternalServerError
 }

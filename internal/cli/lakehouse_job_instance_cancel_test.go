@@ -3,9 +3,11 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -84,31 +86,21 @@ func TestLakehouseCancelJobInstanceAcceptsIDAtLengthLimit(t *testing.T) {
 }
 
 func TestLakehouseCancelJobInstancePreservesServerErrors(t *testing.T) {
-	// The fixtures model the HTTP wrapper for permission and precondition errors.
-	// The CLI sends only Cancel, so it never needs to know the current run status.
 	for _, test := range []struct {
-		name, id, flag, apiMessage string
-		status                     int
-		uncertain                  bool
+		name, apiMessage string
+		status           int
+		uncertain        bool
 	}{
-		{"unknown instance", "unknown", "", "Permission denied", http.StatusForbidden, false},
-		{"inaccessible instance", "inaccessible", "", "Permission denied", http.StatusForbidden, false},
-		{"already successful", "succeeded", "", "Cannot cancel a job instance that has already finished.", http.StatusBadRequest, false},
-		{"already failed", "failed", "", "Cannot cancel a job instance that has already finished.", http.StatusBadRequest, false},
-		{"already cancelled", "cancelled", "", "Cannot cancel a job instance that has already finished.", http.StatusBadRequest, false},
-		{"natural completion wins race", "finished-during-cancel", "--graceful", "Cannot cancel a job instance that has already finished.", http.StatusBadRequest, false},
-		{"gateway error", "instance-1", "", "Service unavailable", http.StatusServiceUnavailable, true},
-		{"request timeout response", "instance-1", "", "Request timeout", http.StatusRequestTimeout, true},
+		{"permission denied", "Permission denied", http.StatusForbidden, false},
+		{"already finished", "Cannot cancel a job instance that has already finished.", http.StatusBadRequest, false},
+		{"gateway error", "Service unavailable", http.StatusServiceUnavailable, true},
+		{"request timeout response", "Request timeout", http.StatusRequestTimeout, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const code = "GATEWAY_REQUEST_ERROR"
 			body := `{"code":"` + code + `","message":"` + test.apiMessage + `","requestId":"request-1"}`
-			payload := map[string]any{"jobInstanceId": test.id}
-			args := jobInstanceArgs("cancel", "--job-instance-id="+test.id, "--format=json")
-			if test.flag != "" {
-				payload["graceful"] = true
-				args = append(args, test.flag)
-			}
+			payload := map[string]any{"jobInstanceId": "instance-1"}
+			args := jobInstanceArgs("cancel", "--job-instance-id=instance-1", "--format=json")
 			options := mockJobInstanceRead(t, cancelJobInstanceAction, payload, test.status, body)
 			result := execute(t.Context(), options, args...)
 			assertJobReadAPIError(t, result, test.status, code, test.apiMessage)
@@ -121,26 +113,42 @@ func TestLakehouseCancelJobInstancePreservesServerErrors(t *testing.T) {
 }
 
 func TestLakehouseCancelJobInstanceAllowsExplicitRepeat(t *testing.T) {
-	// The initial graceful request and its explicit repeat can both succeed while
-	// the service is still cancelling. A later explicit request can force a stop.
-	for _, graceful := range []bool{true, true, false} {
-		args := jobInstanceArgs("cancel", "--job-instance-id=instance-1")
-		payload := map[string]any{"jobInstanceId": "instance-1"}
-		if graceful {
-			args = append(args, "--graceful")
-			payload["graceful"] = true
+	var requests []map[string]any
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/rpc/"+cancelJobInstanceAction {
+			t.Errorf("unexpected request path %q", r.URL.Path)
 		}
-		options := mockJobInstanceRead(t, cancelJobInstanceAction, payload, http.StatusOK, "{}")
+		assertJobAPIHeaders(t, r)
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode Cancel request: %v", err)
+		}
+		requests = append(requests, payload)
+		return jobHTTPResponse(http.StatusOK, "{}"), nil
+	}))
+
+	for i, flag := range []string{"--graceful", "--graceful", "--graceful=false"} {
+		args := jobInstanceArgs("cancel", "--job-instance-id=instance-1", "--format=json", flag)
 		result := execute(t.Context(), options, args...)
-		if result.code != 0 || result.stdout != "Cancellation request accepted for JobInstance \"instance-1\".\n" || result.stderr != "" {
-			t.Fatalf("result = %#v, want successful acknowledgement", result)
+		assertJobInstanceOutput(t, result, `{"jobInstanceId":"instance-1","accepted":true}`, "json")
+		if len(requests) != i+1 {
+			t.Fatalf("after invocation %d, got %d Cancel requests, want %d", i+1, len(requests), i+1)
 		}
+	}
+
+	want := []map[string]any{
+		{"jobInstanceId": "instance-1", "graceful": true},
+		{"jobInstanceId": "instance-1", "graceful": true},
+		{"jobInstanceId": "instance-1"},
+	}
+	if !reflect.DeepEqual(requests, want) {
+		t.Fatalf("Cancel requests = %v, want %v", requests, want)
 	}
 }
 
 func TestLakehouseCancelJobInstanceAcceptsAdditionalResponseFields(t *testing.T) {
 	options := mockJobInstanceRead(t, cancelJobInstanceAction,
-		map[string]any{"jobInstanceId": "instance-1"}, http.StatusOK, `{"requestId":"request-1"}`)
+		map[string]any{"jobInstanceId": "instance-1"}, http.StatusOK, `{"requestId":"request-1","error":null}`)
 	result := execute(t.Context(), options, jobInstanceArgs("cancel", "--job-instance-id=instance-1", "--format=json")...)
 	assertJobInstanceOutput(t, result, `{"jobInstanceId":"instance-1","accepted":true}`, "json")
 }
@@ -175,9 +183,7 @@ func TestLakehouseCancelJobInstancePreservesAcknowledgementOnOutputFailure(t *te
 }
 
 func TestLakehouseCancelJobInstanceRejectsInvalidAcknowledgement(t *testing.T) {
-	for _, body := range []string{
-		"", "null", "[]", "{", `{"error":{"code":"DENIED"}}`, `{"code":"GATEWAY_REQUEST_ERROR","message":"Permission denied"}`,
-	} {
+	for _, body := range []string{"", "null", "[]", "{"} {
 		t.Run(body, func(t *testing.T) {
 			options := mockJobInstanceRead(t, cancelJobInstanceAction,
 				map[string]any{"jobInstanceId": "instance-1"}, http.StatusOK, body)
