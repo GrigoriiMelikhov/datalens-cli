@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
@@ -19,7 +20,7 @@ func (preparedFiles *preparedJobFiles) upload(
 	transport http.RoundTripper,
 	uploads []api.FileUpload,
 ) error {
-	client := newJobObjectStorageClient(transport)
+	client := lakehouse.NewObjectStorageClient(transport)
 	for _, upload := range uploads {
 		file, ok := preparedFiles.byHash[strings.ToLower(upload.SHA256)]
 		if !ok {
@@ -38,8 +39,8 @@ func uploadJobFile(
 	file preparedJobFile,
 	upload api.FileUpload,
 ) error {
-	target, err := url.Parse(upload.PresignedURL)
-	if err != nil || isInvalidPresignedURL(target) {
+	target, ok := lakehouse.ParsePresignedURL(upload.PresignedURL)
+	if !ok {
 		return badUploadInstructions("Lakehouse returned an invalid HTTPS URL for a Job file.")
 	}
 	body, err := os.Open(file.filename)
@@ -63,16 +64,6 @@ func uploadJobFile(
 		return uploadFailure(file.Path, fmt.Sprintf("Object Storage returned HTTP %d", response.StatusCode))
 	}
 	return nil
-}
-
-func newJobObjectStorageClient(transport http.RoundTripper) *http.Client {
-	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
-}
-
-func isInvalidPresignedURL(target *url.URL) bool {
-	return target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Fragment != ""
 }
 
 func jobUploadRequest(

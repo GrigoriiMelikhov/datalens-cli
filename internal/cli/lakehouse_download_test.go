@@ -17,6 +17,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
@@ -55,11 +56,11 @@ func TestLakehouseDownloadJobFiles(t *testing.T) {
 	}
 	output := document(t, result.stdout)
 	files, _ := output["files"].([]any)
-	if output["jobId"] != "job-1" || output["outputDir"] != dir ||
-		len(files) != 2 || files[0] != "data/input.csv" || files[1] != "modules/pkg.zip" {
+	if output["jobId"] != "job-1" || output["outputDir"] != dir || output["configFile"] != "job_config.yaml" ||
+		len(files) != 2 || files[0] != "data/input.csv" || files[1] != "modules/pkg/__init__.py" {
 		t.Fatalf("unexpected output %v", output)
 	}
-	for name, content := range map[string]string{"data/input.csv": jobInputContents, "modules/pkg.zip": string(archive)} {
+	for name, content := range map[string]string{"data/input.csv": jobInputContents, "modules/pkg/__init__.py": "NUMBER = 42\n", "job_config.yaml": minimalJobYAML} {
 		local, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
 		if err != nil || string(local) != content {
 			t.Errorf("%s contents = %q, err = %v", name, local, err)
@@ -67,18 +68,19 @@ func TestLakehouseDownloadJobFiles(t *testing.T) {
 	}
 }
 
-func TestLakehouseDownloadJobChoosesSafeArchiveNames(t *testing.T) {
-	archive := makeJobZip(t, "greeting.py", "NUMBER = 42\n")
+func TestLakehouseDownloadJobRestoresModulesAtTheirDeclaredPaths(t *testing.T) {
+	const code = "NUMBER = 42\n"
 	for _, test := range []struct {
-		name, modulePath, inputPath, archivePath string
+		name, modulePath, inputPath, entry, restored string
 	}{
-		{"root module", ".", "data/input.csv", "job-module.zip"},
-		{"archive name matches a file", "modules/pkg", "modules/pkg.zip", "modules/pkg-2.zip"},
-		{"archive name matches a file ignoring case", "modules/pkg", "modules/PKG.zip", "modules/pkg-2.zip"},
-		{"archive name matches a directory", "modules/pkg", "modules/pkg.zip/input.csv", "modules/pkg-2.zip"},
+		{"root module", ".", "data/input.csv", "greeting.py", "greeting.py"},
+		{"module next to a ZIP input", "modules/pkg", "modules/pkg.zip", "pkg/greeting.py", "modules/pkg/greeting.py"},
+		{"single-file module", "modules/greeting.py", "data/input.csv", "greeting.py", "modules/greeting.py"},
+		{"absolute input path with alias", "modules/pkg", "/first/report.csv", "pkg/greeting.py", "modules/pkg/greeting.py"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
+			archive := makeJobZip(t, test.entry, code)
 			module := jobDownloadDescriptor(test.modulePath, "", "ZIP", archive)
 			input := jobDownloadDescriptor(test.inputPath, "DATA", "NONE", []byte(jobInputContents))
 			options := mockJobFileDownloads(t, []string{module, input}, nil, func(r *http.Request) (*http.Response, error) {
@@ -97,16 +99,187 @@ func TestLakehouseDownloadJobChoosesSafeArchiveNames(t *testing.T) {
 				t.Fatalf("download = %#v", result)
 			}
 			summary := document(t, result.stdout)
-			if !reflect.DeepEqual(summary["files"], []any{test.archivePath, test.inputPath}) {
+			inputPath := strings.TrimPrefix(test.inputPath, "/")
+			if !reflect.DeepEqual(summary["files"], []any{test.restored, inputPath}) {
 				t.Fatalf("unexpected download summary: %v", summary)
 			}
-			for path, expected := range map[string]string{test.archivePath: string(archive), test.inputPath: jobInputContents} {
+			for path, expected := range map[string]string{test.restored: code, inputPath: jobInputContents} {
 				data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(path)))
 				if err != nil || string(data) != expected {
 					t.Errorf("file %q contents = %q, err = %v", path, data, err)
 				}
 			}
 		})
+	}
+}
+
+func TestLakehouseDownloadJobCanBeCreatedAgain(t *testing.T) {
+	const yaml = "cmd: python src/pkg/start.py\ncloud-instance-types: [c1.4]\ninputs: [data/input.csv]\nenv:\n  python:\n    local-paths: [src/pkg]\n"
+	const moduleSource = "print('hello')\n"
+	const declarations = `{"inputFiles":[{"path":"data/input.csv","aliases":[]}],"localModules":[{"path":"src/pkg","aliases":[]}]}`
+	sourcePath := createJobYAML(t, yaml)
+	writeJobTestFile(t, filepath.Dir(sourcePath), "data/input.csv", jobInputContents)
+	writeJobTestFile(t, filepath.Dir(sourcePath), "src/pkg/start.py", moduleSource)
+
+	var originalFiles *api.JobFilesMetadata
+	var archive []byte
+	recreating := false
+	editedYAML := strings.Replace(yaml, "cmd: python", "cmd: python -u", 1)
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/parseLakehouseJobConfig":
+			expectedYAML := yaml
+			if recreating {
+				expectedYAML = editedYAML
+			}
+			assertJSONRequest(t, r, map[string]any{"yamlConfig": expectedYAML})
+			return jobHTTPResponse(http.StatusOK, declarations), nil
+		case "/rpc/createLakehouseJob":
+			var request api.CreateJobRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Fatal(err)
+			}
+			if request.FilesMetadata == nil || len(request.FilesMetadata.LocalModules) != 1 {
+				t.Fatalf("unexpected file metadata: %#v", request.FilesMetadata)
+			}
+			if recreating {
+				if request.YAMLConfig != editedYAML || !reflect.DeepEqual(request.FilesMetadata, originalFiles) {
+					t.Fatalf("recreated Job has YAML %q and files %#v, want %q and %#v",
+						request.YAMLConfig, request.FilesMetadata, editedYAML, originalFiles)
+				}
+			} else if originalFiles == nil {
+				originalFiles = request.FilesMetadata
+				uploads := gatewayUploadRequirements([]any{map[string]any{
+					"sha256":          originalFiles.LocalModules[0].SHA256,
+					"presignedUrl":    "https://storage.example/put",
+					"requiredHeaders": map[string]string{},
+				}})
+				data, err := json.Marshal(uploads)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return jobHTTPResponse(http.StatusBadRequest, string(data)), nil
+			}
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+		case "/put":
+			var err error
+			archive, err = io.ReadAll(r.Body)
+			if err != nil || r.Method != http.MethodPut {
+				t.Fatalf("unexpected module upload: %s %v", r.Method, err)
+			}
+			return jobHTTPResponse(http.StatusNoContent, ""), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	}))
+	assertCreatedJob(t, execute(t.Context(), options, jobArgs(sourcePath, "--format=json")...))
+
+	module := jobDownloadDescriptor("src/pkg", "", "ZIP", archive)
+	descriptors := []string{jobInputFile, module}
+	download := mockJobFileDownloadWithConfig(t, yaml, descriptors, descriptors, nil, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/module" {
+			return jobHTTPResponse(http.StatusOK, string(archive)), nil
+		}
+		return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+	})
+	dir := t.TempDir()
+	result := execute(t.Context(), download, downloadJobArgs(dir)...)
+	if result.code != 0 || result.stderr != "" {
+		t.Fatalf("download = %#v", result)
+	}
+	config, ok := document(t, result.stdout)["configFile"].(string)
+	if !ok || config != "job_config.yaml" {
+		t.Fatalf("unexpected config name %q", config)
+	}
+	configPath := filepath.Join(dir, config)
+	if data, err := os.ReadFile(configPath); err != nil || string(data) != yaml {
+		t.Fatalf("downloaded YAML = %q, err = %v", data, err)
+	}
+	writeJobTestFile(t, dir, config, editedYAML)
+	recreating = true
+	assertCreatedJob(t, execute(t.Context(), options, jobArgs(configPath, "--format=json")...))
+}
+
+func TestLakehouseDownloadJobRestoresSharedInputAndModuleFile(t *testing.T) {
+	for _, test := range []struct {
+		name, moduleContents string
+	}{
+		{"same contents", jobInputContents},
+		{"different contents", "different"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			archive := makeJobZip(t, "data/input.csv", test.moduleContents)
+			module := jobDownloadDescriptor("data", "", "ZIP", archive)
+			options := mockJobFileDownloads(t, []string{jobInputFile, module}, nil, func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/module" {
+					return jobHTTPResponse(http.StatusOK, string(archive)), nil
+				}
+				return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+			})
+			result := execute(t.Context(), options, downloadJobArgs(dir)...)
+			if test.moduleContents == jobInputContents {
+				if result.code != 0 || !reflect.DeepEqual(document(t, result.stdout)["files"], []any{"data/input.csv"}) {
+					t.Fatalf("download = %#v", result)
+				}
+			} else {
+				assertFailure(t, result, 1, "JOB_DOWNLOAD_FAILED")
+				if !strings.Contains(result.stderr, "multiple Job files conflict") {
+					t.Fatalf("unexpected error %q", result.stderr)
+				}
+			}
+		})
+	}
+}
+
+func TestLakehouseDownloadJobKeepsInputNamedJobConfigYAML(t *testing.T) {
+	dir := t.TempDir()
+	descriptor := jobDownloadDescriptor("job_config.yaml", "INPUT_CONFIG", "NONE", []byte("input config"))
+	options := mockJobFileDownloads(t, []string{descriptor}, nil, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, "input config"), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 || document(t, result.stdout)["configFile"] != "job_config-2.yaml" {
+		t.Fatalf("download = %#v", result)
+	}
+	for name, want := range map[string]string{"job_config.yaml": "input config", "job_config-2.yaml": minimalJobYAML} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != want {
+			t.Fatalf("%s = %q, err = %v", name, data, err)
+		}
+	}
+}
+
+func TestLakehouseDownloadJobReusesMatchingYAMLFromRootModule(t *testing.T) {
+	const yaml = "cmd: date\ncloud-instance-types: [c1.4]\nenv:\n  python:\n    local-paths: [.]\n"
+	dir := t.TempDir()
+	archive := makeJobZip(t, "job_config.yaml", yaml)
+	module := jobDownloadDescriptor(".", "", "ZIP", archive)
+	files := []string{module}
+	options := mockJobFileDownloadWithConfig(t, yaml, files, files, nil, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, string(archive)), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 || document(t, result.stdout)["configFile"] != "job_config.yaml" {
+		t.Fatalf("download = %#v", result)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "job_config.yaml" {
+		t.Fatalf("restored root module contains %v, err = %v", entries, err)
+	}
+}
+
+func TestLakehouseDownloadJobRejectsZIPEntryOutsideDestination(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "restored")
+	archive := makeJobZip(t, "../outside.txt", "unexpected")
+	module := jobDownloadDescriptor(".", "", "ZIP", archive)
+	options := mockJobFileDownloads(t, []string{module}, nil, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, string(archive)), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	assertFailure(t, result, 1, "JOB_DOWNLOAD_FAILED")
+	if _, err := os.Stat(filepath.Join(parent, "outside.txt")); !os.IsNotExist(err) {
+		t.Fatalf("ZIP wrote outside the destination: %v", err)
 	}
 }
 
@@ -134,11 +307,15 @@ func TestLakehouseDownloadJobRejectsUnexpectedContents(t *testing.T) {
 }
 
 func TestLakehouseDownloadJobWithNoFiles(t *testing.T) {
-	for _, manifest := range []string{jobDownloadManifest(`[]`), `{"id":"job-1"}`} {
+	for _, manifest := range []string{jobDownloadManifest(`[]`), fmt.Sprintf(`{"id":"job-1","yamlConfig":%q}`, minimalJobYAML)} {
 		options := mockJobRead(t, "getLakehouseJob", map[string]any{"jobId": "job-1"}, http.StatusOK, manifest)
-		result := execute(t.Context(), options, downloadJobArgs(t.TempDir())...)
+		dir := t.TempDir()
+		result := execute(t.Context(), options, downloadJobArgs(dir)...)
 		if result.code != 0 || result.stderr != "" || !strings.Contains(result.stdout, `"files":[]`) {
 			t.Fatalf("empty download = %#v", result)
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "job_config.yaml")); err != nil || string(data) != minimalJobYAML {
+			t.Fatalf("saved configuration = %q, err = %v", data, err)
 		}
 	}
 }
@@ -165,19 +342,47 @@ func TestLakehouseDownloadJobToleratesOmittedAndUnknownCompression(t *testing.T)
 	}
 }
 
-func TestLakehouseDownloadJobSupportsWindowsPaths(t *testing.T) {
+func TestLakehouseDownloadJobCanBeCreatedAgainWithWindowsPath(t *testing.T) {
+	const inputPath = `data\input.csv`
+	const yaml = "cmd: cat data/input.csv\ncloud-instance-types: [c1.4]\ninputs: ['" + inputPath + "']\n"
 	dir := t.TempDir()
-	descriptor := jobDownloadDescriptor(`data\input.csv`, "DATA", "NONE", []byte(jobInputContents))
-	options := mockJobFileDownloads(t, []string{descriptor}, nil, func(*http.Request) (*http.Response, error) {
+	descriptor := jobDownloadDescriptor(inputPath, "", "NONE", []byte(jobInputContents))
+	files := []string{descriptor}
+	download := mockJobFileDownloadWithConfig(t, yaml, files, files, nil, func(*http.Request) (*http.Response, error) {
 		return jobHTTPResponse(http.StatusOK, jobInputContents), nil
 	})
-	result := execute(t.Context(), options, downloadJobArgs(dir)...)
-	if result.code != 0 || !reflect.DeepEqual(document(t, result.stdout)["files"], []any{"data/input.csv"}) {
+	result := execute(t.Context(), download, downloadJobArgs(dir)...)
+	if result.code != 0 {
 		t.Fatalf("download = %#v", result)
 	}
+	summary := document(t, result.stdout)
+	if !reflect.DeepEqual(summary["files"], []any{"data/input.csv"}) || summary["configFile"] != "job_config.yaml" {
+		t.Fatalf("unexpected download summary: %v", summary)
+	}
+	create := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/parseLakehouseJobConfig":
+			assertJSONRequest(t, r, map[string]any{"yamlConfig": yaml})
+			declarations := fmt.Sprintf(`{"inputFiles":[{"path":%q,"aliases":[]}],"localModules":[]}`, inputPath)
+			return jobHTTPResponse(http.StatusOK, declarations), nil
+		case "/rpc/createLakehouseJob":
+			assertJobMutationJSONRequest(t, r, map[string]any{
+				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env", "name": "Example Job",
+				"filesMetadata": map[string]any{"inputFiles": []any{map[string]any{
+					"path": inputPath, "sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(jobInputContents))),
+					"sizeBytes": fmt.Sprint(len(jobInputContents)),
+				}}},
+			})
+			return jobHTTPResponse(http.StatusOK, `{"id":"operation","done":true,"response":{"id":"created-job"}}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	}))
+	assertCreatedJob(t, execute(t.Context(), create, jobArgs(filepath.Join(dir, "job_config.yaml"), "--format=json")...))
 }
 
-func TestLakehouseDownloadJobDeduplicatesInputAndZIPModule(t *testing.T) {
+func TestLakehouseDownloadJobSavesFileDeclaredAsInputAndLocalPath(t *testing.T) {
 	dir := t.TempDir()
 	archive := makeJobZip(t, "greeting.py", "NUMBER = 42\n")
 	input := jobDownloadDescriptor("pkg.zip", "DATA", "NONE", archive)
@@ -190,6 +395,9 @@ func TestLakehouseDownloadJobDeduplicatesInputAndZIPModule(t *testing.T) {
 	result := execute(t.Context(), options, downloadJobArgs(dir)...)
 	if result.code != 0 || downloads.Load() != 1 || !reflect.DeepEqual(document(t, result.stdout)["files"], []any{"pkg.zip"}) {
 		t.Fatalf("download = %#v, transfers = %d", result, downloads.Load())
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "pkg.zip")); err != nil || !bytes.Equal(data, archive) {
+		t.Errorf("saved ZIP contents = %q, err = %v", data, err)
 	}
 }
 
@@ -375,12 +583,12 @@ func TestLakehouseDownloadJobReportsUnavailableFilesAndSavesTheRest(t *testing.T
 				t.Fatalf("download = %#v", result)
 			}
 			summary := document(t, result.stdout)
-			if !reflect.DeepEqual(summary["files"], []any{"modules/pkg.zip"}) ||
+			if !reflect.DeepEqual(summary["files"], []any{"modules/pkg/__init__.py"}) ||
 				!reflect.DeepEqual(summary["unavailableFiles"], []any{"data/input.csv"}) {
 				t.Fatalf("unexpected download summary: %v", summary)
 			}
-			localFile, err := os.ReadFile(filepath.Join(dir, "modules", "pkg.zip"))
-			if err != nil || string(localFile) != string(archive) {
+			localFile, err := os.ReadFile(filepath.Join(dir, "modules", "pkg", "__init__.py"))
+			if err != nil || string(localFile) != "NUMBER = 42\n" {
 				t.Fatalf("available file contents = %q, err = %v", localFile, err)
 			}
 			assertNoDownloadedFile(t, dir)
@@ -388,13 +596,13 @@ func TestLakehouseDownloadJobReportsUnavailableFilesAndSavesTheRest(t *testing.T
 	}
 }
 
-func TestLakehouseDownloadJobReservesUnavailableFilePaths(t *testing.T) {
+func TestLakehouseDownloadJobRestoresModuleWhenReadyArchiveIsUnavailable(t *testing.T) {
 	dir := t.TempDir()
-	archive := makeJobZip(t, "greeting.py", "NUMBER = 42\n")
+	archive := makeJobZip(t, "pkg/greeting.py", "NUMBER = 42\n")
 	module := jobDownloadDescriptor("modules/pkg", "", "ZIP", archive)
-	input := jobDownloadDescriptor("modules/pkg.zip", "DATA", "NONE", []byte(jobInputContents))
+	unavailable := jobDownloadDescriptor("modules/pkg.zip", "", "ZIP", []byte("existing ZIP"))
 	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+module+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
-	options := mockJobFileDownloads(t, []string{module, input}, reply, func(*http.Request) (*http.Response, error) {
+	options := mockJobFileDownloads(t, []string{module, unavailable}, reply, func(*http.Request) (*http.Response, error) {
 		return jobHTTPResponse(http.StatusOK, string(archive)), nil
 	})
 	result := execute(t.Context(), options, downloadJobArgs(dir)...)
@@ -402,8 +610,27 @@ func TestLakehouseDownloadJobReservesUnavailableFilePaths(t *testing.T) {
 		t.Fatalf("download = %#v", result)
 	}
 	summary := document(t, result.stdout)
-	if !reflect.DeepEqual(summary["files"], []any{"modules/pkg-2.zip"}) ||
+	if !reflect.DeepEqual(summary["files"], []any{"modules/pkg/greeting.py"}) ||
 		!reflect.DeepEqual(summary["unavailableFiles"], []any{"modules/pkg.zip"}) {
+		t.Fatalf("unexpected summary: %v", summary)
+	}
+}
+
+func TestLakehouseDownloadJobReportsMissingModuleWhenInputHasSameArchiveName(t *testing.T) {
+	dir := t.TempDir()
+	module := jobDownloadDescriptor("modules/pkg", "", "ZIP", []byte("archive"))
+	input := jobDownloadDescriptor("modules/pkg.zip", "DATA", "NONE", []byte(jobInputContents))
+	reply := jobHTTPResponse(http.StatusOK, `{"downloadFiles":[{"file":`+input+`,"downloadUrl":"`+jobDownloadURL+`"}]}`)
+	options := mockJobFileDownloads(t, []string{input, module}, reply, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(http.StatusOK, jobInputContents), nil
+	})
+	result := execute(t.Context(), options, downloadJobArgs(dir)...)
+	if result.code != 0 || result.stderr != "Warning: Could not download Job files \"modules/pkg\".\n" {
+		t.Fatalf("download = %#v", result)
+	}
+	summary := document(t, result.stdout)
+	if !reflect.DeepEqual(summary["files"], []any{"modules/pkg.zip"}) ||
+		!reflect.DeepEqual(summary["unavailableFiles"], []any{"modules/pkg"}) {
 		t.Fatalf("unexpected summary: %v", summary)
 	}
 }
@@ -580,7 +807,7 @@ func TestLakehouseDownloadJobCancelsOtherTransfersOnFailure(t *testing.T) {
 		if !strings.Contains(result.stderr, "HTTP 403") {
 			t.Fatalf("unexpected error %q", result.stderr)
 		}
-		if _, err := os.Stat(filepath.Join(dir, "modules", "pkg.zip")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(dir, "modules", "pkg")); !os.IsNotExist(err) {
 			t.Fatalf("canceled transfer left a file on disk: %v", err)
 		}
 	})
@@ -598,6 +825,18 @@ func mockJobFileDownloads(
 
 func mockJobFileDownloadResponses(
 	t *testing.T,
+	files []string,
+	requestFiles []string,
+	downloadReply *http.Response,
+	get func(*http.Request) (*http.Response, error),
+) cli.Options {
+	t.Helper()
+	return mockJobFileDownloadWithConfig(t, minimalJobYAML, files, requestFiles, downloadReply, get)
+}
+
+func mockJobFileDownloadWithConfig(
+	t *testing.T,
+	yaml string,
 	files []string,
 	requestFiles []string,
 	downloadReply *http.Response,
@@ -635,7 +874,7 @@ func mockJobFileDownloadResponses(
 			calls = append(calls, r.URL.Path)
 			assertJobAPIHeaders(t, r)
 			assertJSONRequest(t, r, map[string]any{"jobId": "job-1"})
-			return jobHTTPResponse(http.StatusOK, jobDownloadManifest(manifestFiles)), nil
+			return jobHTTPResponse(http.StatusOK, jobDownloadManifestWithConfig(yaml, manifestFiles)), nil
 		case "/rpc/downloadLakehouseJobFiles":
 			calls = append(calls, r.URL.Path)
 			assertJobAPIHeaders(t, r)
@@ -662,8 +901,12 @@ func jobDownloadDescriptor(
 }
 
 func jobDownloadManifest(files string) string {
+	return jobDownloadManifestWithConfig(minimalJobYAML, files)
+}
+
+func jobDownloadManifestWithConfig(yaml, files string) string {
 	return `{"id":"job-1","name":"Example","description":"","collectionId":"collection","cloudEnvironmentId":"cloud-env",` +
-		`"yamlConfig":"cmd: date","createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":` + files + `}`
+		fmt.Sprintf(`"yamlConfig":%q,"createdById":"user","createdAt":{"seconds":"1796119200","nanos":0},"files":%s}`, yaml, files)
 }
 
 func assertJobDownloadRequest(t *testing.T, r *http.Request) {
