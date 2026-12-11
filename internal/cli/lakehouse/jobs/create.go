@@ -162,15 +162,16 @@ type createdJob struct {
 }
 
 func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.JobOperation) (createdJob, error) {
-	operation, err := WaitForCompletion(ctx, client.GetOperation, operation)
+	operation, err := WaitForCompletion(ctx, client, operation)
 	if err != nil {
 		return createdJob{}, err
 	}
 	if operation.Error != nil {
 		return createdJob{}, OperationFailure(client, operation.Error, "JOB_CREATE_FAILED", "Job creation failed.")
 	}
-	if strings.TrimSpace(operation.Response.ID) == "" {
+	jobID := operation.CreatedJobID()
+	if strings.TrimSpace(jobID) == "" {
 		return createdJob{}, InvalidOperationResponse()
 	}
-	return createdJob{JobID: operation.Response.ID, OperationID: operation.ID}, nil
+	return createdJob{JobID: jobID, OperationID: operation.ID}, nil
 }

@@ -119,9 +119,18 @@ type JobOperation struct {
 	Done     bool            `json:"done"`
 	Error    *OperationError `json:"error"`
 	Metadata json.RawMessage `json:"metadata"`
-	Response struct {
+	Response json.RawMessage `json:"response"`
+}
+
+// CreatedJobID reads the Job ID from the Create operation response.
+func (operation JobOperation) CreatedJobID() string {
+	var payload struct {
 		ID string `json:"id"`
-	} `json:"response"`
+	}
+	if err := json.Unmarshal(operation.Response, &payload); err != nil {
+		return ""
+	}
+	return payload.ID
 }
 
 // JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
@@ -163,9 +172,7 @@ func (client LakehouseClient) CreateJob(
 	if err != nil {
 		return JobOperation{}, err
 	}
-	var result JobOperation
-	err = decodeLakehouseResponse(raw, "createLakehouseJob", &result)
-	return result, err
+	return decodeJobOperation(raw, "createLakehouseJob")
 }
 
 func (client LakehouseClient) callCreateJob(
@@ -409,9 +416,7 @@ func IsBlankLakehouseID(id string) bool {
 }
 
 func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJobRequest) (JobOperation, error) {
-	var result JobOperation
-	err := client.request(ctx, "executeLakehouseJob", request, &result)
-	return result, err
+	return client.requestOperation(ctx, "executeLakehouseJob", request)
 }
 
 type JobFile struct {
@@ -540,74 +545,145 @@ func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobO
 	request := struct {
 		JobID string `json:"jobId"`
 	}{JobID: jobID}
-	var result JobOperation
-	err := client.request(ctx, "deleteLakehouseJob", request, &result)
-	return result, err
+	return client.requestOperation(ctx, "deleteLakehouseJob", request)
 }
+
+const deleteJobInstanceAction = "deleteLakehouseJobInstance"
 
 func (client LakehouseClient) DeleteJobInstance(ctx context.Context, id string) (JobOperation, error) {
 	request := struct {
 		JobInstanceID string `json:"jobInstanceId"`
 	}{JobInstanceID: id}
-	return client.requestOperationStatus(ctx, "deleteLakehouseJobInstance", request)
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return JobOperation{}, err
+	}
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	rpcRequest, token, err := newRPCRequest(
+		requestCtx, client.Transport, client.Profile, deleteJobInstanceAction, payload,
+		client.ExplicitToken, client.LookupEnv, client.HelperStderr,
+	)
+	if err != nil {
+		return JobOperation{}, err
+	}
+	response, err := sendRPCRequest(client.Transport, rpcRequest)
+	if err != nil {
+		return JobOperation{}, err
+	}
+	defer response.Body.Close()
+	return readJobInstanceDeletionResponse(ctx, response, cancelRequest, token)
 }
 
-type getOperationRequest struct {
-	OperationID string `json:"operationId"`
+func readJobInstanceDeletionResponse(
+	ctx context.Context,
+	response *http.Response,
+	cancelRequest context.CancelFunc,
+	token string,
+) (JobOperation, error) {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_, err := readRPCResponse(ctx, response, cancelRequest, token)
+		return JobOperation{}, err
+	}
+
+	raw, requestErr := readJobInstanceDeletionBody(ctx, response.Body)
+	if raw == nil {
+		return JobOperation{}, requestErr
+	}
+	operation, decodeErr := decodeJobOperation(raw, deleteJobInstanceAction)
+	if token != "" && strings.Contains(operation.ID, token) {
+		operation = JobOperation{}
+		decodeErr = invalidLakehouseResponse(deleteJobInstanceAction)
+	}
+	if requestErr != nil {
+		return operation, requestErr
+	}
+	return operation, decodeErr
+}
+
+// The response can contain a complete operation even if the body read failed.
+func readJobInstanceDeletionBody(ctx context.Context, body io.Reader) (json.RawMessage, error) {
+	const maxResponseSize = 64 << 20
+	data, readErr := io.ReadAll(io.LimitReader(body, maxResponseSize+1))
+	requestErr := context.Cause(ctx)
+	if requestErr == nil && readErr != nil {
+		requestErr = &output.Error{
+			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
+		}
+	}
+	if len(data) > maxResponseSize {
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		return nil, &output.Error{
+			Code: "API_RESPONSE_TOO_LARGE", Message: "The DataLens API response exceeds 64 MiB.", ExitCode: 1,
+		}
+	}
+	if len(data) == 0 && requestErr == nil {
+		return json.RawMessage("null"), nil
+	}
+	if !utf8.Valid(data) || !json.Valid(data) {
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		return nil, &output.Error{
+			Code: "API_INVALID_RESPONSE", Message: "The DataLens API response must be valid UTF-8 JSON.", ExitCode: 1,
+		}
+	}
+	return data, requestErr
 }
 
 func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
-	var result JobOperation
-	err := client.request(ctx, "getLakehouseOperation", getOperationRequest{OperationID: id}, &result)
-	return result, err
+	request := struct {
+		OperationID string `json:"operationId"`
+	}{OperationID: id}
+	return client.requestOperation(ctx, "getLakehouseOperation", request)
 }
 
-func (client LakehouseClient) GetOperationStatus(ctx context.Context, id string) (JobOperation, error) {
-	return client.requestOperationStatus(ctx, "getLakehouseOperation", getOperationRequest{OperationID: id})
-}
-
-func (client LakehouseClient) requestOperationStatus(
+func (client LakehouseClient) requestOperation(
 	ctx context.Context,
 	action string,
 	request any,
 ) (JobOperation, error) {
-	raw, token, requestErr := client.call(ctx, action, request)
-	// Recover an operation ID only from a complete JSON document.
-	if requestErr != nil && !validRPCJSON(raw) {
-		return JobOperation{}, requestErr
+	raw, err := client.call(ctx, action, request)
+	if err != nil {
+		return JobOperation{}, err
 	}
-	operation, decodeErr := decodeOperationStatus(raw, token)
-	if requestErr != nil {
-		return operation, requestErr
-	}
-	if decodeErr != nil {
+	return decodeJobOperation(raw, action)
+}
+
+func decodeJobOperation(raw json.RawMessage, action string) (JobOperation, error) {
+	operation, err := parseJobOperation(raw)
+	if err != nil {
 		return operation, invalidLakehouseResponse(action)
 	}
 	return operation, nil
 }
 
-// decodeOperationStatus reads the fields needed to confirm deletion. The API's
-// metadata and response can include fields that the CLI does not use.
-func decodeOperationStatus(raw json.RawMessage, token string) (JobOperation, error) {
-	var payload struct {
-		ID    operationField `json:"id"`
-		Done  operationField `json:"done"`
-		Error operationField `json:"error"`
+func parseJobOperation(raw json.RawMessage) (JobOperation, error) {
+	var payload *struct {
+		ID   operationField `json:"id"`
+		Done operationField `json:"done"`
+		// Retain the old decoder's case-insensitive error field to avoid reporting success on a failure.
+		Error    operationField  `json:"error,case:ignore"`
+		Metadata json.RawMessage `json:"metadata"`
+		Response json.RawMessage `json:"response"`
 	}
-	if err := jsonv2.Unmarshal(raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
+	err := jsonv2.Unmarshal(raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true), json.MatchCaseSensitiveDelimiter(true))
+	if err != nil {
 		return JobOperation{}, err
 	}
-	var id string
-	if err := jsonv2.Unmarshal(payload.ID.value, &id); err != nil || payload.ID.repeated ||
-		strings.TrimSpace(id) == "" || (token != "" && strings.Contains(id, token)) {
+	if payload == nil {
+		return JobOperation{}, errors.New("expected an operation object")
+	}
+	operation := JobOperation{Metadata: payload.Metadata, Response: payload.Response}
+	if payload.ID.repeated || (payload.ID.value != nil && jsonv2.Unmarshal(payload.ID.value, &operation.ID) != nil) {
 		return JobOperation{}, errors.New("expected an unambiguous operation ID")
 	}
-	operation := JobOperation{ID: id}
-	var done *bool
-	if err := jsonv2.Unmarshal(payload.Done.value, &done); err != nil || done == nil || payload.Done.repeated {
+	// Older responses omit done or encode it as null. Both mean pending.
+	if payload.Done.repeated || (payload.Done.value != nil && jsonv2.Unmarshal(payload.Done.value, &operation.Done) != nil) {
 		return operation, errors.New("expected an unambiguous boolean operation done field")
 	}
-	operation.Done = *done
 	if payload.Error.repeated {
 		return operation, errors.New("expected at most one operation error field")
 	}
@@ -624,7 +700,11 @@ func decodeOperationFailure(raw jsontext.Value) (*OperationError, error) {
 		Code    operationField `json:"code"`
 		Message operationField `json:"message"`
 	}
-	if err := jsonv2.Unmarshal(raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil || payload == nil {
+	err := jsonv2.Unmarshal(
+		raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true),
+		jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true),
+	)
+	if err != nil || payload == nil {
 		return nil, err
 	}
 	if payload.Code.repeated || payload.Message.repeated {
@@ -705,19 +785,19 @@ func (client LakehouseClient) request(
 	request,
 	response any,
 ) error {
-	raw, _, err := client.call(ctx, action, request)
+	raw, err := client.call(ctx, action, request)
 	if err != nil {
 		return err
 	}
 	return decodeLakehouseResponse(raw, action, response)
 }
 
-func (client LakehouseClient) call(ctx context.Context, action string, request any) (json.RawMessage, string, error) {
+func (client LakehouseClient) call(ctx context.Context, action string, request any) (json.RawMessage, error) {
 	payload, err := json.Marshal(request)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return callRPC(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
+	return Call(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
 }
 
 func decodeLakehouseResponse(raw json.RawMessage, action string, response any) error {

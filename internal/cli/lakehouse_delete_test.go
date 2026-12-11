@@ -54,7 +54,7 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 					if delay != 8*time.Second {
 						t.Errorf("poll delay after HTTP 408 = %v, want 8s", delay)
 					}
-					return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
+					return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":null}`), nil
 				}
 				return jobHTTPResponse(http.StatusOK, done), nil
 			default:
@@ -120,7 +120,11 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 		},
 		{
 			name: "operation fails", code: "JOB_DELETE_FAILED", exitCode: 1, apiDetail: "Internal error",
-			pollBody: `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"error":{"code":13,"message":"Internal error","details":[]}}`,
+			pollBody: `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"error":{"code":13.0,"message":"Internal error","details":[{"future":1,"future":2}]}}`,
+		},
+		{
+			name: "case-insensitive operation error", code: "JOB_DELETE_FAILED", exitCode: 1, apiDetail: "Internal error",
+			pollBody: `{"id":"delete-op","done":true,"Error":{"Code":13,"Message":"Internal error"}}`,
 		},
 		{
 			name: "operation error echoes token", code: "JOB_DELETE_FAILED", exitCode: 1,

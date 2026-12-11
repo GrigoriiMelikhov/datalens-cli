@@ -73,7 +73,7 @@ func deleteInstance(
 	if jobs.ShouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for JobInstance deletion (operation %q).\n", operationID)
 	}
-	completed, err := jobs.WaitForCompletion(ctx, session.Client.GetOperationStatus, operation)
+	completed, err := jobs.WaitForCompletion(ctx, session.Client, operation)
 	if err != nil {
 		return err
 	}

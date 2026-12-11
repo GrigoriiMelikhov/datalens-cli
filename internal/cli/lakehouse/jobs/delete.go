@@ -72,7 +72,7 @@ func deleteJob(
 	if ShouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for Job deletion (operation %q).\n", operationID)
 	}
-	completed, err := WaitForCompletion(ctx, session.Client.GetOperation, operation)
+	completed, err := WaitForCompletion(ctx, session.Client, operation)
 	if err != nil {
 		return err
 	}

@@ -271,9 +271,11 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 				polls++
 				assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
 				if polls == 1 {
-					return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+					response := strings.Replace(pendingJobExecution, `"done":false`, `"done":null`, 1)
+					return jobHTTPResponse(http.StatusOK, response), nil
 				}
-				response := strings.Replace(acceptedJobExecution, `"id":"instance"`, `"id":"  instance  "`, 1)
+				response := strings.Replace(acceptedJobExecution, `,"done":false`, "", 1)
+				response = strings.Replace(response, `"id":"instance"`, `"id":"  instance  "`, 1)
 				return jobHTTPResponse(http.StatusOK, response), nil
 			default:
 				t.Fatalf("unexpected request %s", r.URL)
@@ -334,7 +336,7 @@ func TestLakehouseExecuteOperationFailure(t *testing.T) {
 	const failedAfterAcceptance = `{"id":"operation","done":true,"metadata":{
 		"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.ExecuteJobMetadata",
 		"metadata":{"id":"  instance  ","jobId":"saved-job","status":"FAILED"}},
-		"error":{"code":13,"message":"Execution failed.","details":[]}}`
+		"error":{"code":13.0,"message":"Execution failed.","details":[]}}`
 
 	tests := []struct {
 		name, response, format, apiMessage, instanceID string

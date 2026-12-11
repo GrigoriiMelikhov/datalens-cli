@@ -67,7 +67,10 @@ func TestLakehouseDeleteJobInstanceWaitsForCompletion(t *testing.T) {
 				lastRequest = time.Now()
 				switch polls {
 				case 1:
-					return nil, io.ErrUnexpectedEOF
+					body := deletionBodyReader(func(p []byte) (int, error) {
+						return copy(p, completedInstanceDeletion), io.ErrUnexpectedEOF
+					})
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
 				case 2:
 					return jobHTTPResponse(http.StatusRequestTimeout, `{}`), nil
 				case 3:
@@ -155,10 +158,12 @@ func TestLakehouseDeleteJobInstanceKeepsOperationIDOnFailure(t *testing.T) {
 		wantAPIError string
 	}{
 		{name: "malformed submission", submission: `{"done":"true","id":"delete-instance-op"}`, code: "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "missing done", submission: `{"id":"delete-instance-op","DONE":true}`, code: "API_INVALID_RESPONSE", exitCode: 1},
+		{name: "missing done leaves operation pending", pollBody: `{"id":"delete-instance-op","DONE":true}`, code: "TIMEOUT", exitCode: 1},
 		{name: "duplicate done before ID", submission: `{"done":false,"done":true,"id":"delete-instance-op"}`,
 			code: "API_INVALID_RESPONSE", exitCode: 1},
 		{name: "duplicate error", submission: `{"id":"delete-instance-op","done":true,"error":{},"error":null}`,
+			code: "API_INVALID_RESPONSE", exitCode: 1},
+		{name: "duplicate error with alternate case", submission: `{"id":"delete-instance-op","done":true,"error":null,"Error":{}}`,
 			code: "API_INVALID_RESPONSE", exitCode: 1},
 		{name: "immediate operation failure", submission: `{"id":"delete-instance-op","done":true,"error":{"code":9,"message":"job instance has not finished"}}`,
 			code: "JOB_INSTANCE_DELETE_FAILED", exitCode: 1, wantOpCode: 9, wantAPIError: "job instance has not finished"},
@@ -189,7 +194,7 @@ func TestLakehouseDeleteJobInstanceKeepsOperationIDOnFailure(t *testing.T) {
 			submission: `{"id":"delete-instance-op","done":true,"error":{"code":9,"message":"Denied","message":"Internal"}}`,
 			code:       "API_INVALID_RESPONSE", exitCode: 1},
 		{name: "wrong operation", pollBody: `{"id":"another-operation","done":true}`, code: "API_INVALID_RESPONSE", exitCode: 1},
-		{name: "malformed poll", pollBody: `{"id":"delete-instance-op","done":null}`, code: "API_INVALID_RESPONSE", exitCode: 1},
+		{name: "null done leaves operation pending", pollBody: `{"id":"delete-instance-op","done":null}`, code: "TIMEOUT", exitCode: 1},
 		{name: "poll forbidden", pollStatus: 403, pollBody: `{"code":"PERMISSION_DENIED","message":"Permission denied."}`,
 			code: "API_ERROR", exitCode: 1, wantAPICode: "PERMISSION_DENIED", wantAPIError: "Permission denied."},
 		{name: "timeout during retry", pollStatus: 503, pollBody: `{}`, code: "TIMEOUT", exitCode: 1},
@@ -223,7 +228,7 @@ func TestLakehouseDeleteJobInstanceKeepsOperationIDOnFailure(t *testing.T) {
 						return nil, nil
 					}
 				}))
-				result := execute(ctx, options, deleteInstanceArgs("--confirm=yes", "--format=json", "--timeout=2s")...)
+				result := execute(ctx, options, deleteInstanceArgs("--confirm=yes", "--format=json", "--timeout=1500ms")...)
 				assertFailure(t, result, test.exitCode, test.code)
 				failure := document(t, result.stderr)["error"].(map[string]any)
 				wantPolls := 1

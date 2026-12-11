@@ -47,7 +47,7 @@ func ShouldReportProgress(operation api.JobOperation, format string) bool {
 
 func WaitForCompletion(
 	ctx context.Context,
-	getOperation func(context.Context, string) (api.JobOperation, error),
+	client api.LakehouseClient,
 	operation api.JobOperation,
 ) (api.JobOperation, error) {
 	if strings.TrimSpace(operation.ID) == "" {
@@ -56,14 +56,14 @@ func WaitForCompletion(
 	if operation.Done {
 		return operation, nil
 	}
-	return PollOperation(ctx, getOperation, operation.ID, func(operation api.JobOperation) bool {
+	return PollOperation(ctx, client, operation.ID, func(operation api.JobOperation) bool {
 		return !operation.Done
 	})
 }
 
 func PollOperation(
 	ctx context.Context,
-	getOperation func(context.Context, string) (api.JobOperation, error),
+	client api.LakehouseClient,
 	operationID string,
 	shouldContinue func(api.JobOperation) bool,
 ) (api.JobOperation, error) {
@@ -72,7 +72,7 @@ func PollOperation(
 		if err := waitForRequest(ctx, delay); err != nil {
 			return api.JobOperation{}, err
 		}
-		operation, err := getOperation(ctx, operationID)
+		operation, err := client.GetOperation(ctx, operationID)
 		if err != nil {
 			if !canRetryPoll(err) {
 				return api.JobOperation{}, err

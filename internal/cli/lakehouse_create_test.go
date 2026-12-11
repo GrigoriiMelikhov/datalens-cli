@@ -143,7 +143,7 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 				"yamlConfig": yaml, "collectionId": "collection", "cloudEnvironmentId": "cloud-env",
 				"name": "Example Job", "description": "Example description",
 			})
-			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false, "metadata": []any{}})
+			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "metadata": []any{}})
 		case "/rpc/getLakehouseOperation":
 			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
 			operation := finishedJob()
@@ -423,7 +423,7 @@ func TestLakehouseCreateErrors(t *testing.T) {
 		{"permission denied", 403, `{"message":"permission denied"}`, "", "API_ERROR", "permission denied", 1},
 		{"missing input", 200, `{"inputFiles":[{"path":"missing.txt","aliases":[]}],"localModules":[]}`, "", "JOB_FILE_INVALID", "missing.txt", 2},
 		{"outside YAML directory", 200, `{"inputFiles":[{"path":"../outside.txt","aliases":[]}],"localModules":[]}`, "", "JOB_FILE_INVALID", "relative to the YAML directory", 2},
-		{"operation error", 200, emptyJobFileDeclarations, `{"id":"op","done":true,"metadata":{},"error":{"code":13,"message":"Jobs storage failed"}}`, "JOB_CREATE_FAILED", "Jobs storage failed", 1},
+		{"operation error", 200, emptyJobFileDeclarations, `{"id":"op","done":true,"metadata":{},"error":{"code":13e0,"message":"Jobs storage failed"}}`, "JOB_CREATE_FAILED", "Jobs storage failed", 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {

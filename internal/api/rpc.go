@@ -46,37 +46,18 @@ func Call(
 	lookupEnv func(string) string,
 	helperStderr io.Writer,
 ) (json.RawMessage, error) {
-	raw, _, err := callRPC(ctx, transport, profile, action, args, explicitToken, lookupEnv, helperStderr)
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
-}
-
-// callRPC can return buffered bytes alongside a read or cancellation error.
-func callRPC(
-	ctx context.Context,
-	transport http.RoundTripper,
-	profile config.Profile,
-	action string,
-	args json.RawMessage,
-	explicitToken *string,
-	lookupEnv func(string) string,
-	helperStderr io.Writer,
-) (json.RawMessage, string, error) {
 	requestCtx, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
 	request, token, err := newRPCRequest(requestCtx, transport, profile, action, args, explicitToken, lookupEnv, helperStderr)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	response, err := sendRPCRequest(transport, request)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	defer response.Body.Close()
-	raw, err := readRPCResponse(ctx, response, cancelRequest, token)
-	return raw, token, err
+	return readRPCResponse(ctx, response, cancelRequest, token)
 }
 
 func newRPCRequest(
@@ -158,32 +139,22 @@ func readRPCResponse(
 	}
 	const maxResponseSize = 64 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	tooLarge := len(data) > maxResponseSize
-	if tooLarge {
-		data = nil
-	}
 	if cause := context.Cause(ctx); cause != nil {
-		return data, cause
+		return nil, cause
 	}
 	if err != nil {
-		return data, &output.Error{
-			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
-		}
+		return nil, &output.Error{Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1}
 	}
-	if tooLarge {
+	if len(data) > maxResponseSize {
 		return nil, &output.Error{Code: "API_RESPONSE_TOO_LARGE", Message: "The DataLens API response exceeds 64 MiB.", ExitCode: 1}
 	}
 	if len(data) == 0 {
 		return json.RawMessage("null"), nil
 	}
-	if !validRPCJSON(data) {
+	if !utf8.Valid(data) || !json.Valid(data) {
 		return nil, &output.Error{Code: "API_INVALID_RESPONSE", Message: "The DataLens API response must be valid UTF-8 JSON.", ExitCode: 1}
 	}
 	return data, nil
-}
-
-func validRPCJSON(data []byte) bool {
-	return utf8.Valid(data) && json.Valid(data)
 }
 
 func rpcHTTPError(statusCode int) *output.Error {
