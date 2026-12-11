@@ -271,6 +271,19 @@ List returns one page and defaults to 10 JobInstances. Use `--page-size` to set 
 
 The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
 
+### Download a Lakehouse JobInstance's files
+
+Pass the JobInstance ID returned by Execute. By default, the command downloads saved output files. Use `--with-logs` to include saved logs and `--with-diagnostics` to include diagnostic files.
+
+```sh
+datalens lakehouse jobs instances download-files --job-instance-id=JOB_INSTANCE_ID --output-dir=./run-files
+datalens lakehouse jobs instances download-files --job-instance-id=JOB_INSTANCE_ID --output-dir=./run-files --with-logs --with-diagnostics
+```
+
+The CLI calls `getLakehouseJobInstance` for file metadata and `downloadLakehouseJobInstanceFiles` for links to the selected files. It keeps directories under the destination, so `/first/report.csv` is saved as `first/report.csv`. Saved logs such as `stdout.log` go in the destination directory. If a generated ZIP name conflicts with another destination, the CLI adds a suffix such as `-2` and prints a warning. The CLI verifies file size and SHA-256 and refuses to overwrite existing files. The default timeout is 10 minutes.
+
+With `--format=json`, the result includes `jobInstanceId`, `outputDir`, the saved paths in `files`, and any skipped paths in `unavailableFiles`. The CLI warns on stderr when some files are unavailable and exits with an error when none of the selected files are available. When the selected categories are empty, it succeeds with an empty file list.
+
 ### Delete a Lakehouse JobInstance
 
 Select a Cloud profile configured for your DataLens organization and pass the ID returned by Execute. You can delete a run after it succeeds, fails, or is cancelled. Deletion requires access to the DataLens instance and delete permission on the parent Job. Once deleted, the run, its logs, and its output files are inaccessible through the JobInstance API.
@@ -312,15 +325,25 @@ If the connection drops before you receive a response, the server may have accep
 
 ### Download a Lakehouse Job's files
 
-Select a Cloud profile configured for your DataLens organization. Pass the Job ID returned by Create and a directory for the Job's input files and local modules.
+Select a Cloud profile configured for your DataLens organization and pass the Job ID returned by Create. The CLI saves the Job's YAML and restores its input files and local modules under the destination directory.
 
 ```sh
 datalens lakehouse jobs download-files --job-id JOB_ID --profile=work --output-dir ./job-files
 ```
 
-The CLI creates the destination directory as needed and preserves relative paths. A local module stored as ZIP gets a `.zip` suffix unless its name already has one. A module declared as `.` is saved as `job-module.zip`. If a generated archive name conflicts with another Job path, the CLI adds a number before `.zip`, such as `pkg-2.zip`. The CLI accepts Windows path separators, rejects paths that can escape the destination, and refuses to overwrite existing files. It checks destination collisions case-insensitively before downloading. The CLI downloads up to three files at a time and verifies the size and SHA-256 of each file. If a transfer fails, the CLI stops the other transfers and removes incomplete files. Completed files remain on disk. Use `--timeout` to change the 10-minute limit for the entire command.
+The CLI saves inputs at their paths relative to the YAML file. For example, an input declared as `data/report.csv` is saved as `./job-files/data/report.csv`. It restores packed modules to their declared paths, so `src/pkg` becomes `./job-files/src/pkg/`. A local path ending in `.zip`, such as `libs/pkg.zip`, is saved as a ZIP file. Use a name without `.zip` for a module directory if you want to restore its contents as a directory. A module declared as `.` is restored into the destination directory.
 
-If some Job files are unavailable, the CLI downloads the available files and prints one warning on stderr listing the skipped files. With `--format=json`, the result includes `jobId`, `outputDir`, the saved paths in `files`, and any skipped Job paths in `unavailableFiles`. If another transfer fails, a JSON error includes the list in its `warning` field. If the Job has files but none are available, the command exits with an error and reports the skipped paths.
+Edit the saved `job_config.yaml` and pass it to Create. If another file occupies that name, use the configuration filename reported by the command, such as `job_config-2.yaml`. The YAML retains its original contents. For a configuration with absolute paths or paths outside the YAML directory, edit those paths before running Create.
+
+```sh
+datalens lakehouse jobs create --profile=work --config ./job-files/job_config.yaml \
+  --collection-id=COLLECTION_ID --cloud-environment-id=CLOUD_ENVIRONMENT_ID \
+  --name="Restored Job"
+```
+
+The CLI downloads up to three files at a time and verifies each download's size and SHA-256. It protects existing files and reports conflicts when restored files with different contents share a destination. If a transfer fails, it stops the other transfers and removes incomplete files. Completed files remain on disk. Use `--timeout` to change the 10-minute limit for the entire command.
+
+With `--format=json`, the result includes `jobId`, `outputDir`, the YAML path in `configFile`, restored file paths in `files`, and skipped Job paths in `unavailableFiles`. The CLI warns on stderr when some files are unavailable and exits with an error when the Job has files but none are available.
 
 ### Architecture
 

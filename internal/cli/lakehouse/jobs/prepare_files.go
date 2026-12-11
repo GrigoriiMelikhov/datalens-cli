@@ -116,7 +116,7 @@ func snapshotJobFile(
 	if isInvalidJobFilePath(path) {
 		return preparedJobFile{}, fmt.Errorf("expected a path relative to the YAML directory")
 	}
-	info, err := root.Stat(path)
+	sourcePath, info, err := resolveJobFileSource(root, path)
 	if err != nil {
 		return preparedJobFile{}, err
 	}
@@ -134,10 +134,10 @@ func snapshotJobFile(
 
 	hash := sha256.New()
 	writer := &jobFileWriter{ctx: ctx, target: io.MultiWriter(file, hash)}
-	if needsModuleZip(path, info, module) {
-		err = writeModuleZip(root, path, snapshotDir, info.IsDir(), writer)
+	if needsModuleZip(sourcePath, info, module) {
+		err = writeModuleZip(root, sourcePath, snapshotDir, info.IsDir(), writer)
 	} else {
-		err = copyJobFile(root, path, writer)
+		err = copyJobFile(root, sourcePath, writer)
 	}
 	if err != nil {
 		return preparedJobFile{}, err
@@ -149,6 +149,20 @@ func snapshotJobFile(
 		JobFileMetadata: api.JobFileMetadata{Path: path, SHA256: hex.EncodeToString(hash.Sum(nil)), SizeBytes: writer.size},
 		filename:        file.Name(),
 	}, nil
+}
+
+func resolveJobFileSource(root *os.Root, path string) (string, fs.FileInfo, error) {
+	info, err := root.Stat(path)
+	if !os.IsNotExist(err) {
+		return path, info, err
+	}
+	// Download saves relative Windows paths using local separators.
+	localPath := strings.ReplaceAll(path, "\\", string(filepath.Separator))
+	if localPath == path || isInvalidJobFilePath(localPath) || strings.ContainsRune(localPath, ':') {
+		return path, info, err
+	}
+	info, err = root.Stat(localPath)
+	return localPath, info, err
 }
 
 func isInvalidJobFilePath(path string) bool {

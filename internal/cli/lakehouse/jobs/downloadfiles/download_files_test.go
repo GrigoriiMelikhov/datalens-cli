@@ -1,4 +1,4 @@
-package jobs
+package downloadfiles
 
 import (
 	"context"
@@ -34,7 +34,7 @@ func TestWriteJobDownloadKeepsVerifiedFileAfterCancellation(t *testing.T) {
 		sha256:       fmt.Sprintf("%x", sha256.Sum256([]byte(contents))),
 	}
 
-	if err := writeJobDownload(ctx, root, transfer, source); err != nil {
+	if err := Job.writeJobDownload(ctx, root, transfer, source); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, transfer.relativePath))
@@ -43,7 +43,7 @@ func TestWriteJobDownloadKeepsVerifiedFileAfterCancellation(t *testing.T) {
 	}
 }
 
-func TestWriteJobDownloadPreservesCancellationWhenCleanupFails(t *testing.T) {
+func TestWriteJobDownloadPreservesCancellation(t *testing.T) {
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			root, err := os.OpenRoot(t.TempDir())
@@ -62,16 +62,59 @@ func TestWriteJobDownloadPreservesCancellationWhenCleanupFails(t *testing.T) {
 				return 0, cause
 			})
 			transfer := jobFileTransfer{relativePath: "file.txt", sizeBytes: 1}
-			if err := writeJobDownload(ctx, root, transfer, source); !errors.Is(err, cause) {
+			if err := Job.writeJobDownload(ctx, root, transfer, source); !errors.Is(err, cause) {
 				t.Fatalf("download error = %v, want %v", err, cause)
 			}
 		})
 	}
 }
 
+func TestWriteJobDownloadCleansUpInTheOriginalDirectory(t *testing.T) {
+	dir := t.TempDir()
+	original, other := filepath.Join(dir, "original"), filepath.Join(dir, "other")
+	for _, subdir := range []string{original, other} {
+		if err := os.Mkdir(subdir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(dir, "data")
+	if err := os.Symlink("original", alias); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	existing := filepath.Join(other, "file.txt")
+	if err := os.WriteFile(existing, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	source := jobDownloadTestReader(func([]byte) (int, error) {
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("other", alias); err != nil {
+			t.Fatal(err)
+		}
+		return 0, io.ErrUnexpectedEOF
+	})
+	transfer := jobFileTransfer{relativePath: filepath.Join("data", "file.txt"), sizeBytes: 1}
+	if err := Job.writeJobDownload(t.Context(), root, transfer, source); err == nil {
+		t.Fatal("download succeeded after a read error")
+	}
+	if _, err := os.Stat(filepath.Join(original, "file.txt")); !os.IsNotExist(err) {
+		t.Fatalf("incomplete file remains in the original directory: %v", err)
+	}
+	if data, err := os.ReadFile(existing); err != nil || string(data) != "existing" {
+		t.Fatalf("existing file contents = %q, err = %v", data, err)
+	}
+}
+
 func TestCopyAndVerifyJobFileDistinguishesReadAndWriteErrors(t *testing.T) {
 	transfer := jobFileTransfer{sizeBytes: 1}
-	readErr := copyAndVerifyJobFile(io.Discard, iotest.ErrReader(errors.New("private URL")), transfer)
+	readErr := Job.copyAndVerifyJobFile(io.Discard, iotest.ErrReader(errors.New("private URL")), transfer)
 	if readErr == nil || readErr.Error() != "cannot read the file from Object Storage" {
 		t.Fatalf("read error = %v", readErr)
 	}
@@ -80,7 +123,7 @@ func TestCopyAndVerifyJobFileDistinguishesReadAndWriteErrors(t *testing.T) {
 	destination := jobDownloadTestWriter(func([]byte) (int, error) {
 		return 0, &os.PathError{Op: "write", Path: "file.txt", Err: diskFull}
 	})
-	writeErr := copyAndVerifyJobFile(destination, strings.NewReader("a"), transfer)
+	writeErr := Job.copyAndVerifyJobFile(destination, strings.NewReader("a"), transfer)
 	if !errors.Is(writeErr, diskFull) || !strings.Contains(writeErr.Error(), "cannot write the file: disk full") {
 		t.Fatalf("write error = %v", writeErr)
 	}

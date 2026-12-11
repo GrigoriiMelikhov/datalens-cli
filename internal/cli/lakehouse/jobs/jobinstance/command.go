@@ -11,6 +11,11 @@ func NewCommand(
 	prompter *confirmation.Prompter,
 ) *cobra.Command {
 	group := lakehouse.NewCommandGroup("instances", "Manage Lakehouse JobInstances")
-	group.AddCommand(getCommand(openSession), listCommand(openSession), deleteCommand(openSession, prompter))
+	group.AddCommand(
+		getCommand(openSession),
+		listCommand(openSession),
+		deleteCommand(openSession, prompter),
+		downloadFilesCommand(openSession),
+	)
 	return group
 }

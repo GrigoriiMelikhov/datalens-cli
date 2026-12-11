@@ -364,18 +364,19 @@ func (instances *jobInstanceList) UnmarshalJSONFrom(decoder *jsontext.Decoder) e
 	return nil
 }
 
+const getJobInstanceAction = "getLakehouseJobInstance"
+
 func (client LakehouseClient) GetJobInstance(ctx context.Context, id string) (json.RawMessage, error) {
-	const action = "getLakehouseJobInstance"
 	request := struct {
 		JobInstanceID string `json:"jobInstanceId"`
 	}{JobInstanceID: id}
 	var result json.RawMessage
-	if err := client.request(ctx, action, request, &result); err != nil {
+	if err := client.request(ctx, getJobInstanceAction, request, &result); err != nil {
 		return nil, err
 	}
 	identity, ok := readJobInstanceIdentity(result)
 	if !ok || identity.ID != id {
-		return nil, invalidLakehouseResponse(action)
+		return nil, invalidLakehouseResponse(getJobInstanceAction)
 	}
 	return result, nil
 }
@@ -460,74 +461,127 @@ type JobFileDownloadLink struct {
 	DownloadURL string
 }
 
-// GetJobFileDownloadLinks returns one entry per saved file, with an empty URL for unavailable files.
-func (client LakehouseClient) GetJobFileDownloadLinks(ctx context.Context, jobID string) ([]JobFileDownloadLink, error) {
+type JobDownload struct {
+	YAMLConfig string
+	Files      []JobFileDownloadLink
+}
+
+// GetJobDownload returns the saved YAML and file links for a Job.
+func (client LakehouseClient) GetJobDownload(ctx context.Context, jobID string) (JobDownload, error) {
 	const getAction = "getLakehouseJob"
 	raw, err := client.GetJob(ctx, jobID)
 	if err != nil {
-		return nil, err
+		return JobDownload{}, err
 	}
 	var job struct {
-		ID    string    `json:"id"`
-		Files []JobFile `json:"files"`
+		ID         string    `json:"id"`
+		YAMLConfig string    `json:"yamlConfig"`
+		Files      []JobFile `json:"files"`
 	}
 	if err := decodeLakehouseResponse(raw, getAction, &job); err != nil {
-		return nil, err
+		return JobDownload{}, err
 	}
-	if job.ID != jobID {
-		return nil, invalidLakehouseResponse(getAction)
+	if job.ID != jobID || strings.TrimSpace(job.YAMLConfig) == "" {
+		return JobDownload{}, invalidLakehouseResponse(getAction)
 	}
 
-	supportedFiles := make([]JobFile, 0, len(job.Files))
-	for index, file := range job.Files {
+	request := fileDownloadRequest{JobID: jobID}
+	links, err := client.getFileDownloadLinks(ctx, getAction, "downloadLakehouseJobFiles", request, job.Files)
+	if err != nil {
+		return JobDownload{}, err
+	}
+	return JobDownload{YAMLConfig: job.YAMLConfig, Files: links}, nil
+}
+
+// GetJobInstanceFileDownloadLinks returns links for saved outputs and any requested logs or diagnostics.
+func (client LakehouseClient) GetJobInstanceFileDownloadLinks(
+	ctx context.Context,
+	id string,
+	withLogs bool,
+	withDiagnostics bool,
+) ([]JobFileDownloadLink, error) {
+	raw, err := client.GetJobInstance(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var instance struct {
+		OutputFiles     []JobFile `json:"outputFiles"`
+		LogFiles        []JobFile `json:"logFiles"`
+		DiagnosticFiles []JobFile `json:"diagnosticFiles"`
+	}
+	if err := decodeLakehouseResponse(raw, getJobInstanceAction, &instance); err != nil {
+		return nil, err
+	}
+	files := instance.OutputFiles
+	if withLogs {
+		files = append(files, instance.LogFiles...)
+	}
+	if withDiagnostics {
+		files = append(files, instance.DiagnosticFiles...)
+	}
+	request := fileDownloadRequest{JobInstanceID: id}
+	return client.getFileDownloadLinks(ctx, getJobInstanceAction, "downloadLakehouseJobInstanceFiles", request, files)
+}
+
+type fileDownloadRequest struct {
+	JobID         string    `json:"jobId,omitempty"`
+	JobInstanceID string    `json:"jobInstanceId,omitempty"`
+	Files         []JobFile `json:"files"`
+}
+
+func (client LakehouseClient) getFileDownloadLinks(
+	ctx context.Context,
+	getAction string,
+	downloadAction string,
+	request fileDownloadRequest,
+	files []JobFile,
+) ([]JobFileDownloadLink, error) {
+	supportedFiles := make([]JobFile, 0, len(files))
+	links := make([]JobFileDownloadLink, 0, len(files))
+	for _, file := range files {
 		if file.hasInvalidDownloadDescriptor() {
 			return nil, invalidLakehouseResponse(getAction)
 		}
 		if file.CompressionType == "" {
 			file.CompressionType = "FILE_COMPRESSION_TYPE_UNSPECIFIED"
-			job.Files[index] = file
 		}
+		links = append(links, JobFileDownloadLink{File: file})
 		if file.supportsDownloadCompression() {
 			supportedFiles = append(supportedFiles, file)
 		}
 	}
-	urlsByFile, err := client.requestJobFileDownloadURLs(ctx, jobID, supportedFiles)
+	if len(supportedFiles) == 0 {
+		return links, nil
+	}
+
+	request.Files = supportedFiles
+	urlsByFile, err := client.requestFileDownloadURLs(ctx, downloadAction, request)
 	if err != nil {
 		return nil, err
 	}
-	links := make([]JobFileDownloadLink, 0, len(job.Files))
-	for _, file := range job.Files {
-		link := JobFileDownloadLink{File: file}
-		if file.supportsDownloadCompression() {
-			link.DownloadURL = urlsByFile[file.downloadKey()]
+	for i, link := range links {
+		if link.File.supportsDownloadCompression() {
+			links[i].DownloadURL = urlsByFile[link.File.downloadKey()]
 		}
-		links = append(links, link)
 	}
 	return links, nil
 }
 
-func (client LakehouseClient) requestJobFileDownloadURLs(
+func (client LakehouseClient) requestFileDownloadURLs(
 	ctx context.Context,
-	jobID string,
-	files []JobFile,
+	action string,
+	request fileDownloadRequest,
 ) (map[jobFileDownloadKey]string, error) {
-	if len(files) == 0 {
-		return nil, nil
-	}
-	request := struct {
-		JobID string    `json:"jobId"`
-		Files []JobFile `json:"files"`
-	}{JobID: jobID, Files: files}
 	var result struct {
 		DownloadFiles []struct {
 			File        *JobFile `json:"file"`
 			DownloadURL string   `json:"downloadUrl"`
 		} `json:"downloadFiles"`
 	}
-	if err := client.request(ctx, "downloadLakehouseJobFiles", request, &result); err != nil {
-		return nil, err
+	if err := client.request(ctx, action, request, &result); err != nil {
+		return nil, redactDownloadError(err)
 	}
-	urlsByFile := make(map[jobFileDownloadKey]string, len(files))
+	urlsByFile := make(map[jobFileDownloadKey]string, len(request.Files))
 	for _, download := range result.DownloadFiles {
 		if download.File == nil || strings.TrimSpace(download.DownloadURL) == "" {
 			continue
@@ -538,6 +592,23 @@ func (client LakehouseClient) requestJobFileDownloadURLs(
 		}
 	}
 	return urlsByFile, nil
+}
+
+func redactDownloadError(err error) error {
+	var failure *output.Error
+	if !errors.As(err, &failure) {
+		return err
+	}
+	message := strings.ToLower(failure.APIMessage)
+	for _, parameter := range []string{
+		"x-amz-signature=", "x-amz-credential=", "x-amz-security-token=", "awsaccesskeyid=", "?signature=", "&signature=",
+	} {
+		if strings.Contains(message, parameter) {
+			failure.APIMessage = ""
+			break
+		}
+	}
+	return err
 }
 
 func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobOperation, error) {
