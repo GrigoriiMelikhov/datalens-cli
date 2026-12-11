@@ -55,6 +55,8 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 						t.Errorf("poll delay after HTTP 408 = %v, want 8s", delay)
 					}
 					return jobHTTPResponse(http.StatusOK, pendingJobDeletion), nil
+				case 5:
+					return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":null}`), nil
 				}
 				return jobHTTPResponse(http.StatusOK, done), nil
 			default:
@@ -63,7 +65,7 @@ func TestLakehouseDeleteWaitsForOperation(t *testing.T) {
 			}
 		}))
 		result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id", "job-1", "--confirm=yes", "--format=json")
-		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 5 {
+		if result.code != 0 || result.stderr != "" || deletes != 1 || polls != 6 {
 			t.Fatalf("unexpected deletion result: %#v (delete requests %d, polls %d)", result, deletes, polls)
 		}
 		parsed := document(t, result.stdout)
@@ -121,6 +123,10 @@ func TestLakehouseDeleteFailures(t *testing.T) {
 		{
 			name: "operation fails", code: "JOB_DELETE_FAILED", exitCode: 1, apiDetail: "Internal error",
 			pollBody: `{"id":"delete-op","done":true,"metadata":` + deleteJobMetadata + `,"error":{"code":13,"message":"Internal error","details":[]}}`,
+		},
+		{
+			name: "case-insensitive operation error", code: "JOB_DELETE_FAILED", exitCode: 1, apiDetail: "Internal error",
+			pollBody: `{"id":"delete-op","done":true,"Error":{"Code":13,"Message":"Internal error"}}`,
 		},
 		{
 			name: "operation error echoes token", code: "JOB_DELETE_FAILED", exitCode: 1,
@@ -342,11 +348,11 @@ func (w *blockedProgress) WriteContext(ctx context.Context, data []byte) (int, e
 
 func TestLakehouseDeleteKeepsOperationIDOnInvalidResponse(t *testing.T) {
 	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return jobHTTPResponse(http.StatusOK, `{"id":"delete-op","done":"false"}`), nil
+		return jobHTTPResponse(http.StatusOK, `{"id":" delete-op ","done":"false"}`), nil
 	}))
 	result := execute(t.Context(), options, "lakehouse", "jobs", "delete", "--job-id=job-1", "--confirm=yes", "--format=json")
 	assertFailure(t, result, 1, "API_INVALID_RESPONSE")
-	if failure := document(t, result.stderr)["error"].(map[string]any); failure["operationId"] != "delete-op" {
+	if failure := document(t, result.stderr)["error"].(map[string]any); failure["operationId"] != " delete-op " {
 		t.Fatalf("missing operation ID in %v", failure)
 	}
 }

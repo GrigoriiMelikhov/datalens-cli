@@ -40,7 +40,8 @@ func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error
 	}
 }
 
-func shouldReportProgress(operation api.JobOperation, format string) bool {
+// ShouldReportProgress reports whether to print a text update for a pending operation.
+func ShouldReportProgress(operation api.JobOperation, format string) bool {
 	return strings.TrimSpace(operation.ID) != "" && !operation.Done && format == "text"
 }
 

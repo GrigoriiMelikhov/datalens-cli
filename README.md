@@ -271,6 +271,27 @@ List returns one page and defaults to 10 JobInstances. Use `--page-size` to set 
 
 The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
 
+### Delete a Lakehouse JobInstance
+
+Select a Cloud profile configured for your DataLens organization and pass the ID returned by Execute. You can delete a run after it succeeds, fails, or is cancelled. Deletion requires access to the DataLens instance and delete permission on the parent Job. Once deleted, the run, its logs, and its output files are inaccessible through the JobInstance API.
+
+```sh
+datalens lakehouse jobs instances delete --profile=work --job-instance-id=JOB_INSTANCE_ID
+datalens lakehouse jobs instances delete --profile=work --job-instance-id=JOB_INSTANCE_ID --confirm=yes --format=json
+```
+
+Omit `--confirm=yes` to confirm interactively. The flag is required in non-interactive mode and with `--format=json`. The timeout starts after confirmation and defaults to 10 minutes. Use `--timeout` to change it.
+
+The CLI calls `deleteLakehouseJobInstance` once with `jobInstanceId` and polls `getLakehouseOperation` if deletion is still in progress. It reports success after the operation finishes, printing the deleted ID as text or `jobInstanceId` and `operationId` in JSON. Errors include the operation ID once available and the operation error code when returned by the API.
+
+A timeout or interruption stops the CLI's wait while an accepted deletion can continue on the server. If you have the operation ID, check its status:
+
+```sh
+datalens rpc getLakehouseOperation --profile=work '{"operationId":"OPERATION_ID"}'
+```
+
+If you lose the response before receiving an operation ID, the deletion may still be in progress. With read permission on the parent Job, you can check whether the run is still visible using `datalens lakehouse jobs instances get --profile=work --job-instance-id=JOB_INSTANCE_ID`. A visible run may already be pending deletion. The API can return the same permission error for a missing or deleted run and for a run you cannot access.
+
 ### Delete a Lakehouse Job
 
 Select a Cloud profile configured for your DataLens organization. Pass the ID of an existing Job (up to 50 characters).

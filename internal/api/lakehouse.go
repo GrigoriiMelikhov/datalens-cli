@@ -118,9 +118,18 @@ type JobOperation struct {
 	Done     bool            `json:"done"`
 	Error    *OperationError `json:"error"`
 	Metadata json.RawMessage `json:"metadata"`
-	Response struct {
+	Response json.RawMessage `json:"response"`
+}
+
+// CreatedJobID reads the Job ID from the Create operation response.
+func (operation JobOperation) CreatedJobID() string {
+	var payload struct {
 		ID string `json:"id"`
-	} `json:"response"`
+	}
+	if err := json.Unmarshal(operation.Response, &payload); err != nil {
+		return ""
+	}
+	return payload.ID
 }
 
 // JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
@@ -162,9 +171,7 @@ func (client LakehouseClient) CreateJob(
 	if err != nil {
 		return JobOperation{}, err
 	}
-	var result JobOperation
-	err = decodeLakehouseResponse(raw, "createLakehouseJob", &result)
-	return result, err
+	return decodeJobOperation(raw, "createLakehouseJob")
 }
 
 func (client LakehouseClient) callCreateJob(
@@ -408,9 +415,7 @@ func IsBlankLakehouseID(id string) bool {
 }
 
 func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJobRequest) (JobOperation, error) {
-	var result JobOperation
-	err := client.request(ctx, "executeLakehouseJob", request, &result)
-	return result, err
+	return client.requestOperation(ctx, "executeLakehouseJob", request)
 }
 
 type JobFile struct {
@@ -539,18 +544,82 @@ func (client LakehouseClient) DeleteJob(ctx context.Context, jobID string) (JobO
 	request := struct {
 		JobID string `json:"jobId"`
 	}{JobID: jobID}
-	var result JobOperation
-	err := client.request(ctx, "deleteLakehouseJob", request, &result)
-	return result, err
+	return client.requestOperation(ctx, "deleteLakehouseJob", request)
+}
+
+func (client LakehouseClient) DeleteJobInstance(ctx context.Context, id string) (JobOperation, error) {
+	request := struct {
+		JobInstanceID string `json:"jobInstanceId"`
+	}{JobInstanceID: id}
+	return client.requestOperation(ctx, "deleteLakehouseJobInstance", request)
 }
 
 func (client LakehouseClient) GetOperation(ctx context.Context, id string) (JobOperation, error) {
 	request := struct {
 		OperationID string `json:"operationId"`
-	}{id}
-	var result JobOperation
-	err := client.request(ctx, "getLakehouseOperation", request, &result)
-	return result, err
+	}{OperationID: id}
+	return client.requestOperation(ctx, "getLakehouseOperation", request)
+}
+
+func (client LakehouseClient) requestOperation(
+	ctx context.Context,
+	action string,
+	request any,
+) (JobOperation, error) {
+	raw, err := client.call(ctx, action, request)
+	if err != nil {
+		return JobOperation{}, err
+	}
+	return decodeJobOperation(raw, action)
+}
+
+func decodeJobOperation(raw json.RawMessage, action string) (JobOperation, error) {
+	operation, err := parseJobOperation(raw)
+	if err != nil {
+		return operation, invalidLakehouseResponse(action)
+	}
+	return operation, nil
+}
+
+func parseJobOperation(raw json.RawMessage) (JobOperation, error) {
+	var payload *struct {
+		ID       json.RawMessage `json:"id"`
+		Done     json.RawMessage `json:"done"`
+		Error    json.RawMessage `json:"error"`
+		Metadata json.RawMessage `json:"metadata"`
+		Response json.RawMessage `json:"response"`
+	}
+	// Match the old decoder's treatment of duplicate fields: the last value wins.
+	err := jsonv2.Unmarshal(
+		raw, &payload, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true),
+		jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true),
+	)
+	if err != nil {
+		return JobOperation{}, err
+	}
+	if payload == nil {
+		return JobOperation{}, errors.New("expected an operation object")
+	}
+	operation := JobOperation{Metadata: payload.Metadata, Response: payload.Response}
+	if payload.ID != nil {
+		if err := jsonv2.Unmarshal(payload.ID, &operation.ID); err != nil {
+			return JobOperation{}, err
+		}
+	}
+	if strings.TrimSpace(operation.ID) == "" {
+		operation.ID = ""
+	}
+	// An absent or null done field means pending.
+	if payload.Done != nil {
+		if err := jsonv2.Unmarshal(payload.Done, &operation.Done); err != nil {
+			return operation, err
+		}
+	}
+	if payload.Error != nil {
+		err := json.Unmarshal(payload.Error, &operation.Error)
+		return operation, err
+	}
+	return operation, nil
 }
 
 func (client LakehouseClient) request(
@@ -559,15 +628,19 @@ func (client LakehouseClient) request(
 	request,
 	response any,
 ) error {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return err
-	}
-	raw, err := Call(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
+	raw, err := client.call(ctx, action, request)
 	if err != nil {
 		return err
 	}
 	return decodeLakehouseResponse(raw, action, response)
+}
+
+func (client LakehouseClient) call(ctx context.Context, action string, request any) (json.RawMessage, error) {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	return Call(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
 }
 
 func decodeLakehouseResponse(raw json.RawMessage, action string, response any) error {

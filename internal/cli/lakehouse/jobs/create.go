@@ -110,8 +110,8 @@ func createJob(
 	if err != nil {
 		return err
 	}
-	operationID := strings.TrimSpace(operation.ID)
-	if shouldReportProgress(operation, session.Output.Format) {
+	operationID := operation.ID
+	if ShouldReportProgress(operation, session.Output.Format) {
 		cmd.PrintErrf("Waiting for Job creation (operation %q).\n", operationID)
 	}
 	result, err := waitForJob(ctx, session.Client, operation)
@@ -169,8 +169,9 @@ func waitForJob(ctx context.Context, client api.LakehouseClient, operation api.J
 	if operation.Error != nil {
 		return createdJob{}, OperationFailure(client, operation.Error, "JOB_CREATE_FAILED", "Job creation failed.")
 	}
-	if strings.TrimSpace(operation.Response.ID) == "" {
+	jobID := operation.CreatedJobID()
+	if strings.TrimSpace(jobID) == "" {
 		return createdJob{}, InvalidOperationResponse()
 	}
-	return createdJob{JobID: operation.Response.ID, OperationID: operation.ID}, nil
+	return createdJob{JobID: jobID, OperationID: operation.ID}, nil
 }

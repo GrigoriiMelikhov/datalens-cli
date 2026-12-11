@@ -146,6 +146,10 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 			writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "done": false, "metadata": []any{}})
 		case "/rpc/getLakehouseOperation":
 			assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
+			if len(calls) == 3 {
+				writeJobJSON(t, w, http.StatusOK, map[string]any{"id": "operation", "metadata": []any{}})
+				return
+			}
 			operation := finishedJob()
 			operation["metadata"] = "unused metadata"
 			writeJobJSON(t, w, http.StatusOK, operation)
@@ -161,7 +165,9 @@ func TestLakehouseCreateWithoutFiles(t *testing.T) {
 		jobArgs(configPath, "--format=json", "--description=Example description")...)
 	server.Close()
 	assertCreatedJob(t, result)
-	if !reflect.DeepEqual(calls, []string{"/rpc/parseLakehouseJobConfig", "/rpc/createLakehouseJob", "/rpc/getLakehouseOperation"}) {
+	if !reflect.DeepEqual(calls, []string{
+		"/rpc/parseLakehouseJobConfig", "/rpc/createLakehouseJob", "/rpc/getLakehouseOperation", "/rpc/getLakehouseOperation",
+	}) {
 		t.Errorf("wrong call order: %v", calls)
 	}
 }
@@ -460,7 +466,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body, err := json.Marshal(map[string]any{
-				"id": "operation", "done": true, "metadata": map[string]any{},
+				"id": " operation ", "done": true, "metadata": map[string]any{},
 				"error": map[string]any{"code": 13, "message": test.apiMessage},
 			})
 			if err != nil {
@@ -482,7 +488,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 			assertFailure(t, result, 1, "JOB_CREATE_FAILED")
 			failure := document(t, result.stderr)["error"].(map[string]any)
 			detail, _ := failure["apiMessage"].(string)
-			if detail != test.wantDetail || failure["operationId"] != "operation" || failure["operationErrorCode"] != float64(13) {
+			if detail != test.wantDetail || failure["operationId"] != " operation " || failure["operationErrorCode"] != float64(13) {
 				t.Fatalf("unexpected JSON error: %v", failure)
 			}
 			result = execute(t.Context(), options, jobArgs(configPath)...)
@@ -490,7 +496,7 @@ func TestLakehouseCreateFiltersOperationError(t *testing.T) {
 			if test.wantDetail != "" {
 				wantText += " " + test.wantDetail
 			}
-			wantText += " (operation error code: 13) (operation ID: \"operation\")\n"
+			wantText += " (operation error code: 13) (operation ID: \" operation \")\n"
 			if result.code != 1 || result.stdout != "" || result.stderr != wantText {
 				t.Fatalf("unexpected text error: %#v", result)
 			}

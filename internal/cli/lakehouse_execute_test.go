@@ -270,8 +270,12 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 			case "/rpc/getLakehouseOperation":
 				polls++
 				assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
-				if polls == 1 {
+				switch polls {
+				case 1:
 					return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
+				case 2:
+					response := strings.Replace(pendingJobExecution, `"done":false`, `"done":null`, 1)
+					return jobHTTPResponse(http.StatusOK, response), nil
 				}
 				response := strings.Replace(acceptedJobExecution, `"id":"instance"`, `"id":"  instance  "`, 1)
 				return jobHTTPResponse(http.StatusOK, response), nil
@@ -283,7 +287,7 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 
 		result := execute(t.Context(), options, executeJobArgs()...)
 		const want = "Started JobInstance instance (operation ID: operation).\n"
-		if result.code != 0 || result.stdout != want || polls != 2 {
+		if result.code != 0 || result.stdout != want || polls != 3 {
 			t.Fatalf("unexpected execution result after %d polls: %#v", polls, result)
 		}
 	})

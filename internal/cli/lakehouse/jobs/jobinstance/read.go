@@ -7,12 +7,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func NewCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
-	group := lakehouse.NewCommandGroup("instances", "Read Lakehouse JobInstances")
-	group.AddCommand(getCommand(openSession), listCommand(openSession))
-	return group
-}
-
 func getCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var instanceID string
 	get := &cobra.Command{
