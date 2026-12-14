@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
@@ -235,15 +236,44 @@ func write(destination io.Writer, data []byte) error {
 	return err
 }
 
+type contextWriter interface {
+	WriteContext(context.Context, []byte) (int, error)
+}
+
+// WriteContext checks cancellation before writing. Only destinations supporting
+// WriteContext can interrupt a write that is already in progress.
+func WriteContext(
+	ctx context.Context,
+	destination io.Writer,
+	data []byte,
+) (int, error) {
+	if err := context.Cause(ctx); err != nil {
+		return 0, err
+	}
+	if writer, ok := destination.(contextWriter); ok {
+		bytesWritten, err := writer.WriteContext(ctx, data)
+		return bytesWritten, writeError(bytesWritten, len(data), err)
+	}
+	return checkedWriter{destination}.Write(data)
+}
+
 type checkedWriter struct{ io.Writer }
 
 func (w checkedWriter) Write(data []byte) (int, error) {
 	if w.Writer == nil {
 		return 0, errors.New("output stream is not configured")
 	}
-	n, err := w.Writer.Write(data)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
+	bytesWritten, err := w.Writer.Write(data)
+	return bytesWritten, writeError(bytesWritten, len(data), err)
+}
+
+func writeError(
+	bytesWritten int,
+	expected int,
+	err error,
+) error {
+	if err == nil && bytesWritten != expected {
+		return io.ErrShortWrite
 	}
-	return n, err
+	return err
 }

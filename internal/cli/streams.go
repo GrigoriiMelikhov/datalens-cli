@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+
+	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
 type commandStream struct {
@@ -23,23 +25,11 @@ func (stream *commandStream) WriteContext(ctx context.Context, data []byte) (int
 	if stream.err != nil {
 		return 0, stream.err
 	}
-	bytesWritten, err := stream.writeToDestination(ctx, data)
-	if bytesWritten != len(data) && err == nil {
-		err = io.ErrShortWrite
-	}
+	bytesWritten, err := output.WriteContext(ctx, stream.dest, data)
 	if cause := context.Cause(ctx); bytesWritten == 0 && cause != nil && errors.Is(err, cause) {
 		// A caller with another context can still finish writing an intact prefix.
 		return bytesWritten, err
 	}
 	stream.err = err
 	return bytesWritten, err
-}
-
-func (stream *commandStream) writeToDestination(ctx context.Context, data []byte) (int, error) {
-	if writer, ok := stream.dest.(interface {
-		WriteContext(context.Context, []byte) (int, error)
-	}); ok {
-		return writer.WriteContext(ctx, data)
-	}
-	return stream.dest.Write(data)
 }

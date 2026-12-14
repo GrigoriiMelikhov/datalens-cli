@@ -144,10 +144,10 @@ func (writer *logOutput) write(ctx context.Context, record api.JobLogRecord) err
 		return writer.writeJSON(ctx, record.JSON)
 	}
 	if record.Stream == "OUT" {
-		_, err := writeLogBytes(ctx, writer.Out, record.Content)
+		_, err := output.WriteContext(ctx, writer.Out, record.Content)
 		return err
 	}
-	_, err := writeLogBytes(ctx, writer.Err, record.Content)
+	_, err := output.WriteContext(ctx, writer.Err, record.Content)
 	if err == nil && len(record.Content) > 0 {
 		writer.stderrNeedsNewline = record.Content[len(record.Content)-1] != '\n'
 	}
@@ -164,7 +164,7 @@ func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) err
 	if err := json.Compact(&entry, raw); err != nil {
 		return err
 	}
-	bytesWritten, err := writeLogBytes(ctx, writer.Out, entry.Bytes())
+	bytesWritten, err := output.WriteContext(ctx, writer.Out, entry.Bytes())
 	if bytesWritten == entry.Len() {
 		writer.jsonArrayStarted = true
 	} else if bytesWritten > 0 {
@@ -173,33 +173,13 @@ func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) err
 	return err
 }
 
-func writeLogBytes(
-	ctx context.Context,
-	dst io.Writer,
-	data []byte,
-) (int, error) {
-	if err := context.Cause(ctx); err != nil {
-		return 0, err
-	}
-	if writer, ok := dst.(interface {
-		WriteContext(context.Context, []byte) (int, error)
-	}); ok {
-		return writer.WriteContext(ctx, data)
-	}
-	bytesWritten, err := dst.Write(data)
-	if err == nil && bytesWritten != len(data) {
-		err = io.ErrShortWrite
-	}
-	return bytesWritten, err
-}
-
 func (writer *logOutput) finish(ctx context.Context, readErr error) error {
 	if readErr != nil {
 		// Best effort only. Preserve the read error even if the final write fails.
 		closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
 		defer cancel()
 		if writer.stderrNeedsNewline {
-			_, _ = writeLogBytes(closing, writer.Err, []byte("\n"))
+			_, _ = output.WriteContext(closing, writer.Err, []byte("\n"))
 		}
 		if writer.shouldFinishJSON(readErr) {
 			_ = writer.closeJSONArray(closing)
@@ -225,7 +205,7 @@ func (writer *logOutput) closeJSONArray(ctx context.Context) error {
 	if writer.jsonArrayStarted {
 		closing = "\n]\n"
 	}
-	_, err := writeLogBytes(ctx, writer.Out, []byte(closing))
+	_, err := output.WriteContext(ctx, writer.Out, []byte(closing))
 	return err
 }
 
