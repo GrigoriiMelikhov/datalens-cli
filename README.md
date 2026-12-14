@@ -271,6 +271,28 @@ List returns one page and defaults to 10 JobInstances. Use `--page-size` to set 
 
 The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
 
+### Read Lakehouse JobInstance logs
+
+Use the JobInstance ID returned by Execute. By default, the command reads from the beginning. It calls `readLakehouseJobInstanceLogs` until it receives an empty batch or prints the final batch. The run can still be active when the command exits.
+
+```sh
+datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID
+```
+
+If more logs may appear, the command prints the last received offset and the offset to use when reading logs again. This message goes to stderr and appears only if the command read at least one record. For example, after record 42 it prints `Last offset: 42. Continue with --offset=43.` The starting offset is inclusive, so `--offset=42` would print record 42 again.
+
+```sh
+datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID --offset=43
+```
+
+In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. It keeps spaces and line breaks as written by the program. Records from log files and records with no recognized stream go to stderr along with CLI messages.
+
+With `--format=json`, the CLI writes all records to stdout as one JSON array in the order received. Each record stores the message as a list of bytes in `content.data`. For example, `[79,75,10]` represents `OK` followed by a newline. When there is a continuation, stderr contains the two offsets as JSON, such as `{"lastOffset":"42","nextOffset":"43"}`.
+
+The exit code reports whether reading succeeded. It does not report the run's status. A failed read can leave earlier records in the output. Interrupting a write can leave an incomplete JSON array.
+
+There is no overall time limit by default. Each request for a log batch has a 30-second limit. Set `--timeout` to limit the entire command, including authentication. Ctrl+C stops local reading and leaves the JobInstance running.
+
 ### Cancel a Lakehouse JobInstance
 
 Select a Cloud profile whose API exposes Lakehouse JobInstance actions. Pass the JobInstance ID returned by Execute. The default requests immediate termination. Use `--graceful` to apply the run's configured signal and timeout. If the run has no graceful shutdown configuration, the service requests immediate termination.

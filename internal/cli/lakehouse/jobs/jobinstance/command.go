@@ -15,6 +15,7 @@ func NewCommand(
 		cancelCommand(openSession),
 		getCommand(openSession),
 		listCommand(openSession),
+		logsCommand(openSession),
 		deleteCommand(openSession, prompter),
 		downloadFilesCommand(openSession),
 	)

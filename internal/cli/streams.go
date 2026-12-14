@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 )
 
@@ -11,20 +12,34 @@ type commandStream struct {
 	err  error
 }
 
-func (s *commandStream) Write(p []byte) (int, error) {
-	if s.err != nil {
-		return 0, s.err
+func (stream *commandStream) Write(data []byte) (int, error) {
+	bytesWritten, err := stream.WriteContext(stream.ctx, data)
+	stream.err = err
+	return bytesWritten, err
+}
+
+// WriteContext lets a streaming command apply its deadline to a blocked write.
+func (stream *commandStream) WriteContext(ctx context.Context, data []byte) (int, error) {
+	if stream.err != nil {
+		return 0, stream.err
 	}
-	var n int
-	if writer, ok := s.dest.(interface {
+	bytesWritten, err := stream.writeToDestination(ctx, data)
+	if bytesWritten != len(data) && err == nil {
+		err = io.ErrShortWrite
+	}
+	if cause := context.Cause(ctx); bytesWritten == 0 && cause != nil && errors.Is(err, cause) {
+		// A caller with another context can still finish writing an intact prefix.
+		return bytesWritten, err
+	}
+	stream.err = err
+	return bytesWritten, err
+}
+
+func (stream *commandStream) writeToDestination(ctx context.Context, data []byte) (int, error) {
+	if writer, ok := stream.dest.(interface {
 		WriteContext(context.Context, []byte) (int, error)
 	}); ok {
-		n, s.err = writer.WriteContext(s.ctx, p)
-	} else {
-		n, s.err = s.dest.Write(p)
+		return writer.WriteContext(ctx, data)
 	}
-	if n != len(p) && s.err == nil {
-		s.err = io.ErrShortWrite
-	}
-	return n, s.err
+	return stream.dest.Write(data)
 }

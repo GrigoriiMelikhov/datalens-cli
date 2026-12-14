@@ -80,7 +80,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	cmd, flagArgs, findErr := root.Find(args)
 	commandTimeout := a.timeout
 	hasTimeout := readOutputFlags(cmd, flagArgs)
-	if timeout, err := cmd.Flags().GetDuration("timeout"); err == nil && timeout > 0 {
+	if timeout, err := cmd.Flags().GetDuration("timeout"); err == nil {
 		commandTimeout = timeout
 	}
 	isTerminal := options.IsTerminal(options.In)
@@ -97,7 +97,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	if waitForConfirmation {
 		a.prompter.StartTimeout = startTimeout
-	} else if hasTimeout || cmd.Name() != "setup" {
+	} else if commandTimeout > 0 && (hasTimeout || cmd.Name() != "setup") {
 		startTimeout(cmd)
 	}
 	defer func() {
@@ -166,7 +166,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		if a.format != "text" && a.format != "json" {
 			return usageError("format must be text or json")
 		}
-		if timeout, _ := cmd.Flags().GetDuration("timeout"); timeout <= 0 {
+		if timeout, _ := cmd.Flags().GetDuration("timeout"); cmd.Flags().Changed("timeout") && timeout <= 0 {
 			return usageError("timeout must be greater than zero")
 		}
 		a.nonInteractive = a.nonInteractive || !isTerminal
@@ -185,7 +185,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		err = cause
-	} else if closedOutputPipe(stdout.err) {
+	} else if closedOutputPipe(stdout.err) && closedOutputPipe(err) {
 		return 0
 	}
 	if err == nil {
