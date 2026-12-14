@@ -1,0 +1,440 @@
+package cli_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/datalens-tech/datalens-cli/internal/cli"
+)
+
+func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entry := logRecord("OUT", "same")
+		pages := []string{logBatch("0", false), logBatch("43", false, entry), logBatch("0", false), logBatch("44", true, entry, logRecord("ERR", "tail"))}
+		offsets := []string{"42", "42", "44", "44"}
+		reads, polls := 0, 0
+		options := attachOptions(t, func(r *http.Request) (*http.Response, error) {
+			polls++
+			if polls == 1 {
+				return instanceState("EXECUTING"), nil
+			}
+			return instanceState("SUCCESS"), nil
+		}, func(r *http.Request, offset string) (*http.Response, error) {
+			if reads >= len(pages) || offset != offsets[reads] {
+				t.Fatalf("read %d, offset=%q", reads, offset)
+			}
+			reads++
+			return jobHTTPResponse(200, pages[reads-1]), nil
+		})
+		start := time.Now()
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=042")...)
+		const want = "tail\nJobInstance \"instance\" finished with status SUCCESS.\n"
+		if got.code != 0 || got.stdout != "samesame" || got.stderr != want || reads != 4 || polls != 2 || time.Since(start) != 2*time.Second {
+			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
+		}
+	})
+}
+
+func TestLakehouseAttachWaitsForStatusAfterLogs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		states := []string{"STATUS_UNSPECIFIED", "CREATED", "PREPARING", "EXECUTING", "CANCELLING", "UPLOADING_OUTPUT", "SUCCESS"}
+		polls, reads := 0, 0
+		options := attachOptions(t, func(r *http.Request) (*http.Response, error) {
+			polls++
+			switch polls {
+			case 1:
+				return jobHTTPResponse(200, `{"id":"instance","jobId":"job","state":null}`), nil
+			case 2:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			case 3:
+				return jobHTTPResponse(503, "{}"), nil
+			}
+			return instanceState(states[polls-4]), nil
+		}, func(r *http.Request, offset string) (*http.Response, error) {
+			reads++
+			if offset != "" {
+				t.Errorf("unexpected offset %q", offset)
+			}
+			return jobHTTPResponse(200, logBatch("0", true)), nil
+		})
+		start := time.Now()
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json")...)
+		assertLogsJSON(t, got.stdout, "[]")
+		if got.code != 0 || got.stderr != "{\"jobInstanceId\":\"instance\",\"status\":\"SUCCESS\"}\n" ||
+			reads != 1 || polls != 10 || time.Since(start) != 40*time.Second {
+			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
+		}
+	})
+}
+
+func TestLakehouseAttachTerminalStatus(t *testing.T) {
+	for _, status := range []string{"SUCCESS", "ERROR", "CANCELLED"} {
+		t.Run(status, func(t *testing.T) {
+			entry := logRecord("OUT", "  <тест>&%\n")
+			options := attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState(status), nil },
+				func(r *http.Request, offset string) (*http.Response, error) {
+					return jobHTTPResponse(200, logBatch("0", true, entry)), nil
+				})
+			got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json")...)
+			assertLogsJSON(t, got.stdout, "["+entry+"]")
+			result := document(t, got.stderr)
+			wantCode := 0
+			if status != "SUCCESS" {
+				wantCode = 1
+				result = result["error"].(map[string]any)
+				if result["code"] != "JOB_EXECUTE_FAILED" {
+					t.Fatalf("error=%v", result)
+				}
+			}
+			if got.code != wantCode || result["status"] != status || result["jobInstanceId"] != "instance" || result["operationId"] != nil {
+				t.Fatalf("got=%#v", got)
+			}
+		})
+	}
+}
+
+func TestLakehouseAttachFailureWithoutFinalMarker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		polls, reads := 0, 0
+		options := attachOptions(t, func(*http.Request) (*http.Response, error) {
+			polls++
+			if polls == 1 {
+				return instanceState("PREPARING"), nil
+			}
+			return instanceState("ERROR"), nil
+		}, func(r *http.Request, offset string) (*http.Response, error) {
+			reads++
+			if reads == 1 {
+				return jobHTTPResponse(200, logBatch("10", false, logRecord("OUT", "before"))), nil
+			}
+			if offset != "11" {
+				t.Errorf("offset=%q", offset)
+			}
+			return jobHTTPResponse(200, logBatch("0", false)), nil
+		})
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--timeout=5s")...)
+		if got.code != 1 || got.stdout != "before" || !strings.Contains(got.stderr, "status ERROR") ||
+			!strings.Contains(got.stderr, "Logs may be incomplete") || !strings.Contains(got.stderr, "--offset=11") ||
+			strings.Contains(got.stderr, "timed out") || polls != 2 {
+			t.Fatalf("got=%#v reads=%d polls=%d", got, reads, polls)
+		}
+	})
+}
+
+func TestLakehouseAttachAcceptsExecuteResumeCommand(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/executeLakehouseJob", "/rpc/getLakehouseOperation":
+			return jobHTTPResponse(200, acceptedJobExecution), nil
+		case jobLogsPath:
+			if checkLogRequest(t, r) == "" {
+				return jobHTTPResponse(200, logBatch("42", false, logRecord("OUT", "first"))), nil
+			}
+			cancel()
+			return nil, ctx.Err()
+		}
+		t.Errorf("unexpected call %s", r.URL)
+		return jobHTTPResponse(400, "{}"), nil
+	}))
+	first := execute(ctx, options, executeJobArgs("--profile=jobs")...)
+	_, hint, ok := strings.Cut(first.stderr, "Resume with:\n")
+	if first.code != 130 || first.stdout != "first" || !ok {
+		t.Fatalf("execute=%#v", first)
+	}
+	options = attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState("SUCCESS"), nil },
+		func(r *http.Request, offset string) (*http.Response, error) {
+			if offset != "43" {
+				t.Fatalf("offset=%q", offset)
+			}
+			return jobHTTPResponse(200, logBatch("44", true, logRecord("OUT", "second"))), nil
+		})
+	second := execute(t.Context(), options, strings.Fields(hint)[1:]...)
+	if second.code != 0 || second.stdout != "second" || !strings.Contains(second.stderr, "SUCCESS") {
+		t.Fatalf("attach=%#v", second)
+	}
+}
+
+func TestLakehouseAttachInterruptAndTimeout(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reads := 0
+			options := attachOptions(t, func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}, func(r *http.Request, offset string) (*http.Response, error) {
+				reads++
+				if reads == 1 {
+					return jobHTTPResponse(200, logBatch("9007199254740993", false, logRecord("OUT", "x"))), nil
+				}
+				if offset != "9007199254740994" {
+					t.Fatalf("offset=%q", offset)
+				}
+				if !timeout {
+					cancel()
+				}
+				return jobHTTPResponse(200, logBatch("0", false)), nil
+			})
+			got := execute(ctx, options, jobInstanceArgs("attach", logInstanceFlag, "--profile=jobs", "--format=json", "--timeout=500ms")...)
+			assertLogsJSON(t, got.stdout, "["+logRecord("OUT", "x")+"]")
+			data := document(t, got.stderr)
+			want, code := "INTERRUPTED", 130
+			if timeout {
+				want, code = "TIMEOUT", 1
+			}
+			if got.code != code || reads != 2 || data["error"].(map[string]any)["code"] != want ||
+				data["resumeCommand"] != "datalens lakehouse jobs instances attach --profile=jobs --job-instance-id=instance --offset=9007199254740994" {
+				t.Fatalf("got=%#v reads=%d", got, reads)
+			}
+		})
+	}
+}
+
+func TestLakehouseAttachRetriesLogsAndPreservesPartialOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entry := logRecord("OUT", "ok")
+		reads := 0
+		options := attachOptions(t, func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}, func(r *http.Request, offset string) (*http.Response, error) {
+			reads++
+			if reads == 1 {
+				return jobHTTPResponse(200, logBatch("1", false, entry)), nil
+			}
+			if offset != "2" {
+				t.Errorf("offset=%q", offset)
+			}
+			if reads == 2 {
+				return jobHTTPResponse(503, "{}"), nil
+			}
+			return jobHTTPResponse(403, `{"code":"GATEWAY_REQUEST_ERROR","message":"Access denied"}`), nil
+		})
+		start := time.Now()
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json")...)
+		assertLogsJSON(t, got.stdout, "["+entry+"]")
+		failure := document(t, got.stderr)["error"].(map[string]any)
+		if got.code != 1 || reads != 3 || time.Since(start) != time.Second || failure["httpStatus"] != float64(403) || failure["jobInstanceId"] != "instance" {
+			t.Fatalf("got=%#v reads=%d", got, reads)
+		}
+	})
+}
+
+func TestLakehouseAttachReadsWhileStatusRequestIsPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logsStarted, statusStarted := make(chan struct{}), make(chan struct{})
+		options := attachOptions(t, func(r *http.Request) (*http.Response, error) {
+			close(statusStarted)
+			select {
+			case <-logsStarted:
+				return instanceState("CANCELLED"), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}, func(r *http.Request, offset string) (*http.Response, error) {
+			close(logsStarted)
+			select {
+			case <-statusStarted:
+				return jobHTTPResponse(200, logBatch("0", true)), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json", "--timeout=2s")...)
+		assertLogsJSON(t, got.stdout, "[]")
+		if got.code != 1 || document(t, got.stderr)["error"].(map[string]any)["status"] != "CANCELLED" {
+			t.Fatalf("got=%#v", got)
+		}
+	})
+}
+
+func TestLakehouseAttachRejectsBadStatus(t *testing.T) {
+	for _, body := range []string{
+		`{"id":"another","jobId":"job","state":{"status":"SUCCESS"}}`,
+		`{"id":"instance","jobId":"job"}`,
+		`{"id":"instance","jobId":"job","state":{"status":null}}`,
+		`{"id":"instance","jobId":"job","state":{"Status":"SUCCESS"}}`,
+		`{"id":"instance","jobId":"job","state":{"status":"NEW_VALUE"}}`,
+		`{"id":"instance","jobId":"job","state":{"status":"ERROR","status":"SUCCESS"}}`,
+	} {
+		options := attachOptions(t, func(*http.Request) (*http.Response, error) { return jobHTTPResponse(200, body), nil },
+			func(r *http.Request, offset string) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json", "--timeout=2s")...)
+		assertFailure(t, got, 1, "API_INVALID_RESPONSE")
+	}
+}
+
+func TestLakehouseAttachValidatesBeforeOpeningProfile(t *testing.T) {
+	for _, args := range [][]string{
+		{}, {"--job-instance-id= "}, {"--job-instance-id=" + strings.Repeat("x", 51)},
+		{logInstanceFlag, "--offset=-1"}, {logInstanceFlag, "--offset=9223372036854775808"},
+		{logInstanceFlag, "--timeout=0"}, {logInstanceFlag, "--follow"},
+		{logInstanceFlag, "--async"}, {logInstanceFlag, "positional"},
+	} {
+		options := testOptions(nil)
+		options.UserConfigDir = func() (string, error) { t.Fatal("opened profile"); return "", nil }
+		got := execute(t.Context(), options, jobInstanceArgs(append([]string{"attach", "--format=json"}, args...)...)...)
+		assertFailure(t, got, 2, "INVALID_USAGE")
+	}
+}
+
+func TestLakehouseAttachResumeDuringAuthentication(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request %s", r.URL)
+		return nil, nil
+	}))
+	lookup := options.LookupEnv
+	options.LookupEnv = func(name string) string {
+		if name == "DATALENS_TOKEN" {
+			cancel()
+			return ""
+		}
+		return lookup(name)
+	}
+	got := execute(ctx, options, jobInstanceArgs("attach", logInstanceFlag, "--profile=jobs", "--offset=43", "--format=json")...)
+	assertFailure(t, got, 130, "INTERRUPTED")
+	result := document(t, got.stderr)
+	const hint = "datalens lakehouse jobs instances attach --profile=jobs --job-instance-id=instance --offset=43"
+	if result["error"].(map[string]any)["jobInstanceId"] != "instance" || result["resumeCommand"] != hint {
+		t.Fatalf("missing resume information: %s", got.stderr)
+	}
+}
+
+func TestLakehouseAttachDrainsFailedRun(t *testing.T) {
+	for _, status := range []string{"ERROR", "CANCELLED"} {
+		t.Run(status, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, last := logRecord("OUT", "one"), logRecord("OUT", "two")
+				reads := 0
+				options := attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState(status), nil },
+					func(r *http.Request, offset string) (*http.Response, error) {
+						reads++
+						if reads == 1 {
+							synctest.Wait()
+							return jobHTTPResponse(200, logBatch("1", false, first)), nil
+						}
+						if offset != "2" {
+							t.Fatalf("offset=%q", offset)
+						}
+						switch reads {
+						case 2:
+							return jobHTTPResponse(503, "{}"), nil
+						case 3:
+							return jobHTTPResponse(408, "{}"), nil
+						case 4:
+							return jobHTTPResponse(429, "{}"), nil
+						case 5:
+							return jobHTTPResponse(200, logBatch("2", true, last)), nil
+						}
+						t.Fatalf("unexpected read %d", reads)
+						return nil, nil
+					})
+				got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json")...)
+				assertLogsJSON(t, got.stdout, "["+first+","+last+"]")
+				data := document(t, got.stderr)
+				if got.code != 1 || reads != 5 || data["error"].(map[string]any)["status"] != status || data["warning"] != nil || data["resumeCommand"] != nil {
+					t.Fatalf("result=%#v reads=%d", got, reads)
+				}
+			})
+		})
+	}
+}
+
+func TestLakehouseAttachReportsBothFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		options := attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState("CANCELLED"), nil },
+			func(r *http.Request, offset string) (*http.Response, error) {
+				synctest.Wait()
+				return jobHTTPResponse(403, "{}"), nil
+			})
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json", "--offset=23")...)
+		assertFailure(t, got, 1, "API_ERROR")
+		result := document(t, got.stderr)
+		failure := result["error"].(map[string]any)
+		run, _ := result["executionError"].(map[string]any)
+		const hint = "datalens lakehouse jobs instances attach --job-instance-id=instance --offset=23"
+		if failure["httpStatus"] != float64(403) || run["status"] != "CANCELLED" || result["resumeCommand"] != hint {
+			t.Fatalf("failure=%v", result)
+		}
+	})
+}
+
+func TestLakehouseAttachAndExecuteCloseJSONBeforeWaitingForStatus(t *testing.T) {
+	for _, command := range []string{"attach", "execute"} {
+		for _, empty := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/empty=%t", command, empty), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					entry := logRecord("OUT", "done")
+					batch, want := logBatch("0", true, entry), "["+entry+"]"
+					if empty {
+						batch, want = logBatch("0", true), "[]"
+					}
+					options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						switch r.URL.Path {
+						case "/rpc/executeLakehouseJob":
+							return jobHTTPResponse(200, acceptedJobExecution), nil
+						case jobLogsPath:
+							return jobHTTPResponse(200, batch), nil
+						case "/rpc/getLakehouseJobInstance", "/rpc/getLakehouseOperation":
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+						t.Errorf("unexpected request %s", r.URL)
+						return jobHTTPResponse(400, "{}"), nil
+					}))
+					args := jobInstanceArgs("attach", logInstanceFlag)
+					if command == "execute" {
+						args = executeJobArgs()
+					}
+					got := execute(t.Context(), options, append(args, "--format=json", "--timeout=2s")...)
+					assertLogsJSON(t, got.stdout, want)
+					if got.code != 1 || document(t, got.stderr)["error"].(map[string]any)["code"] != "TIMEOUT" {
+						t.Fatalf("got=%#v", got)
+					}
+				})
+			})
+		}
+	}
+}
+
+func attachOptions(
+	t *testing.T,
+	get roundTripFunc,
+	logs func(*http.Request, string) (*http.Response, error),
+) cli.Options {
+	t.Helper()
+	return mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/getLakehouseJobInstance":
+			assertJobAPIHeaders(t, r)
+			assertJSONRequest(t, r, map[string]any{"jobInstanceId": "instance"})
+			if r.URL.RawQuery != "" || r.Header.Get("Idempotency-Key") != "" ||
+				r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Accept") != "application/json" {
+				t.Error("unexpected status RPC headers or query")
+			}
+			return get(r)
+		case jobLogsPath:
+			return logs(r, checkLogRequest(t, r))
+		}
+		t.Errorf("unexpected RPC %s", r.URL)
+		return jobHTTPResponse(400, "{}"), nil
+	}))
+}
+
+func instanceState(status string) *http.Response {
+	return jobHTTPResponse(200, fmt.Sprintf(`{"id":"instance","jobId":"job","state":{"status":%q}}`, status))
+}

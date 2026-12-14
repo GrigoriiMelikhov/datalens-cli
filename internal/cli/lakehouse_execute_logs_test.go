@@ -259,7 +259,7 @@ func TestLakehouseExecuteReportsNonzeroReturnCode(t *testing.T) {
 	}
 }
 
-func TestLakehouseExecuteChecksOperationWhileWaitingForLogs(t *testing.T) {
+func TestLakehouseExecuteReportsFailedRunWithoutFinalLogMarker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		polled := make(chan struct{})
 		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -277,15 +277,21 @@ func TestLakehouseExecuteChecksOperationWhileWaitingForLogs(t *testing.T) {
 			t.Fatalf("unexpected request %s", r.URL)
 			return nil, nil
 		}))
-		got := execute(t.Context(), options, executeJobArgs("--timeout=2s", "--format=json")...)
-		assertFailure(t, got, 1, "TIMEOUT")
+		got := execute(t.Context(), options, executeJobArgs("--timeout=5s", "--format=json")...)
+		assertLogsJSON(t, got.stdout, "[]")
+		if got.code != 1 {
+			t.Fatalf("unexpected exit code %d", got.code)
+		}
 		failure := document(t, got.stderr)
 		select {
 		case <-polled:
 		default:
 			t.Fatal("no status request before the log deadline")
 		}
-		operationError, _ := failure["executionError"].(map[string]any)
+		if failure["warning"] == nil || failure["resumeCommand"] != "datalens lakehouse jobs instances attach --job-instance-id=instance --offset=0" {
+			t.Fatalf("missing continuation: %#v", failure)
+		}
+		operationError, _ := failure["error"].(map[string]any)
 		if operationError["apiMessage"] != "could not create journal" || operationError["operationErrorCode"] != float64(13) {
 			t.Fatalf("lost execution error: %#v", failure)
 		}
@@ -402,6 +408,17 @@ func TestLakehouseExecutePrefersCancellationState(t *testing.T) {
 }
 
 func TestLakehouseExecutePreservesStatusErrorWithClosedPipe(t *testing.T) {
+	first := logRecord("OUT", "first")
+	t.Run("second record", func(t *testing.T) {
+		checkStatusErrorWithClosedPipe(t, logBatch("1", true, first, logRecord("OUT", "second")))
+	})
+	t.Run("end of array", func(t *testing.T) {
+		checkStatusErrorWithClosedPipe(t, logBatch("0", true, first))
+	})
+}
+
+func checkStatusErrorWithClosedPipe(t *testing.T, batch string) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		secondWrite := make(chan struct{})
 		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -409,7 +426,7 @@ func TestLakehouseExecutePreservesStatusErrorWithClosedPipe(t *testing.T) {
 			case "/rpc/executeLakehouseJob":
 				return jobHTTPResponse(200, acceptedJobExecution), nil
 			case jobLogsPath:
-				return jobHTTPResponse(200, logBatch("1", true, logRecord("OUT", "first"), logRecord("OUT", "second"))), nil
+				return jobHTTPResponse(200, batch), nil
 			case "/rpc/getLakehouseOperation":
 				<-secondWrite
 				return jobHTTPResponse(403, `{"code":"DENIED","message":"Status denied"}`), nil

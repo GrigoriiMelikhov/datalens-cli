@@ -414,6 +414,39 @@ func (client LakehouseClient) GetJobInstance(ctx context.Context, id string) (js
 	return result, nil
 }
 
+// GetJobInstanceStatus reads only the state needed for attach. The API allows a null state.
+func (client LakehouseClient) GetJobInstanceStatus(ctx context.Context, id string) (string, error) {
+	raw, err := client.GetJobInstance(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	var instance struct {
+		State jsontext.Value `json:"state"`
+	}
+	if err := jsonv2.Unmarshal(raw, &instance); err != nil || instance.State == nil {
+		return "", invalidLakehouseResponse(getJobInstanceAction)
+	}
+	if instance.State.Kind() == 'n' {
+		return "STATUS_UNSPECIFIED", nil
+	}
+	return decodeJobInstanceStatus(instance.State)
+}
+
+func decodeJobInstanceStatus(raw jsontext.Value) (string, error) {
+	var state struct {
+		Status string `json:"status"`
+	}
+	if err := jsonv2.Unmarshal(raw, &state); err != nil {
+		return "", invalidLakehouseResponse(getJobInstanceAction)
+	}
+	switch state.Status {
+	case "STATUS_UNSPECIFIED", "CREATED", "PREPARING", "EXECUTING", "UPLOADING_OUTPUT", "CANCELLING",
+		"SUCCESS", "ERROR", "CANCELLED":
+		return state.Status, nil
+	}
+	return "", invalidLakehouseResponse(getJobInstanceAction)
+}
+
 func (client LakehouseClient) ListJobInstances(ctx context.Context, request ListJobInstancesRequest) (ListJobInstancesResponse, error) {
 	const action = "listLakehouseJobInstances"
 	var result ListJobInstancesResponse

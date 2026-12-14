@@ -24,6 +24,7 @@ type Error struct {
 	RequestID          string   `json:"requestId,omitempty"`
 	OperationID        string   `json:"operationId,omitempty"`
 	JobInstanceID      string   `json:"jobInstanceId,omitempty"`
+	JobInstanceStatus  string   `json:"status,omitempty"`
 	OperationErrorCode *int     `json:"operationErrorCode,omitempty"`
 	IdempotencyKey     string   `json:"idempotencyKey,omitempty"`
 	UnavailableFiles   []string `json:"unavailableFiles,omitempty"`

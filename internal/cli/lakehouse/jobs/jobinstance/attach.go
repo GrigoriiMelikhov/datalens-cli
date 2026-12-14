@@ -1,0 +1,80 @@
+package jobinstance
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
+	"github.com/datalens-tech/datalens-cli/internal/output"
+	"github.com/spf13/cobra"
+)
+
+func attachCommand(
+	openSession func(*cobra.Command) (lakehouse.Session, error),
+	out *output.Writer,
+) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "attach --job-instance-id=JOB_INSTANCE_ID",
+		Short: "Follow logs and report the status of an existing Lakehouse JobInstance",
+		Long: "Read logs from the beginning or the specified offset and wait for the run's result. " +
+			"Ctrl+C stops local reading without cancelling the run and prints a command to resume.",
+		Example: "  datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID\n" +
+			"  datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID --offset=43",
+	}
+	bindLogFlags(cmd, func(cmd *cobra.Command, reader *logReader) error {
+		out.ErrorJobInstanceID = reader.instanceID
+		defer reader.resumeOnInterrupt(cmd, out)
+		session, err := openSession(cmd)
+		if err != nil {
+			return err
+		}
+		reader.client = session.Client
+		return runAttach(cmd, session, reader)
+	})
+	return cmd
+}
+
+func runAttach(
+	cmd *cobra.Command,
+	session lakehouse.Session,
+	reader *logReader,
+) error {
+	writer, err := reader.followRun(cmd, session.Output, reader.waitForInstance)
+	if err != nil {
+		return err
+	}
+	result := struct {
+		JobInstanceID string `json:"jobInstanceId"`
+		Status        string `json:"status"`
+	}{reader.instanceID, "SUCCESS"}
+	return writer.reportSuccess(result, fmt.Sprintf("JobInstance %q finished with status SUCCESS.\n", reader.instanceID))
+}
+
+func (reader *logReader) waitForInstance(ctx context.Context) error {
+	for {
+		status, err := reader.instanceStatus(ctx)
+		if err != nil {
+			return err
+		}
+		switch status {
+		case "SUCCESS":
+			return nil
+		case "ERROR", "CANCELLED":
+			failure := runFailure(fmt.Sprintf("JobInstance finished with status %s.", status))
+			failure.JobInstanceStatus = status
+			return failure
+		}
+		if err := jobs.WaitForNextRead(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func (reader *logReader) instanceStatus(ctx context.Context) (string, error) {
+	return jobs.RetryRead(ctx, func() (string, error) {
+		requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+		return reader.client.GetJobInstanceStatus(requestCtx, reader.instanceID)
+	})
+}

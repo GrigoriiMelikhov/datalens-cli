@@ -21,27 +21,28 @@ func followExecution(
 	operation api.JobOperation,
 ) error {
 	instanceID := operation.JobInstanceID()
-	reader := logReader{client: session.Client, instanceID: instanceID, follow: true}
-	defer func() {
-		if context.Cause(cmd.Context()) != nil {
-			profile, _ := cmd.Flags().GetString("profile")
-			session.Output.ResumeCommand = reader.generateAttachUserCommand(profile)
-		}
-	}()
-	writer := logOutput{Writer: *session.Output}
-	writer.Err = cmd.ErrOrStderr()
-	if writer.Format == "text" {
-		if _, err := fmt.Fprintf(writer.Err, "Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID); err != nil {
+	reader := logReader{client: session.Client, instanceID: instanceID}
+	defer reader.resumeOnInterrupt(cmd, session.Output)
+	if session.Output.Format == "text" {
+		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID); err != nil {
 			return err
 		}
 	}
-	err := watchExecution(cmd.Context(), &reader, &writer, operation)
-	session.Output.ErrorWarning = writer.ErrorWarning
-	session.Output.ExecutionError = writer.ExecutionError
+	writer, err := reader.followRun(cmd, session.Output, func(ctx context.Context) error {
+		return waitForExecutionResult(ctx, session.Client, operation)
+	})
 	if err != nil {
 		return err
 	}
-	return writer.reportSuccess(executionIDs{JobInstanceID: instanceID, OperationID: operation.ID})
+	ids := executionIDs{JobInstanceID: instanceID, OperationID: operation.ID}
+	return writer.reportSuccess(ids, fmt.Sprintf("JobInstance %q completed successfully.\n", instanceID))
+}
+
+func (reader *logReader) resumeOnInterrupt(cmd *cobra.Command, out *output.Writer) {
+	if context.Cause(cmd.Context()) != nil {
+		profile, _ := cmd.Flags().GetString("profile")
+		out.ResumeCommand = reader.generateAttachUserCommand(profile)
+	}
 }
 
 // Build a copyable command using the first offset that has not been fully printed.
@@ -66,33 +67,68 @@ func shellArgument(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
+func (reader *logReader) followRun(
+	cmd *cobra.Command,
+	out *output.Writer,
+	waitForResult func(context.Context) error,
+) (*logOutput, error) {
+	reader.follow = true
+	writer := &logOutput{Writer: *out}
+	writer.Err = cmd.ErrOrStderr()
+	err := watchExecution(cmd.Context(), reader, writer, waitForResult)
+	out.ErrorWarning = writer.ErrorWarning
+	out.ExecutionError = writer.ExecutionError
+	if !reader.finished && (executionFailure(err) != nil || writer.ExecutionError != nil) {
+		out.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
+		profile, _ := cmd.Flags().GetString("profile")
+		out.ResumeCommand = reader.generateAttachUserCommand(profile)
+	}
+	return writer, err
+}
+
 func watchExecution(
 	parent context.Context,
 	reader *logReader,
 	writer *logOutput,
-	operation api.JobOperation,
+	waitForResult func(context.Context) error,
 ) error {
 	ctx, stop := context.WithCancelCause(parent)
 	defer stop(nil)
 
-	// Poll the operation in the background while this goroutine prints log batches.
-	executionDone := make(chan error, 1)
-	go func() {
-		err := waitForExecutionResult(ctx, reader.client, operation)
-		// A failed job can still have pending logs. Only a failed status request stops reading.
-		if err != nil && executionFailure(err) == nil {
-			stop(err)
-		}
-		executionDone <- err
-	}()
-
+	executionDone := reader.startStatusCheck(ctx, stop, waitForResult)
 	readErr := reader.read(ctx, writer)
+	if writer.Format == "json" {
+		// The array belongs to the log stream. Close it before waiting for the run status.
+		readErr = writer.finish(ctx, readErr)
+	}
 	if readErr != nil {
 		stop(readErr)
 	}
 	runErr := <-executionDone
 	result := combineExecutionErrors(&writer.Writer, readErr, runErr)
+	if writer.Format == "json" {
+		return result
+	}
 	return writer.finish(parent, result)
+}
+
+func (reader *logReader) startStatusCheck(
+	ctx context.Context,
+	stop context.CancelCauseFunc,
+	waitForResult func(context.Context) error,
+) <-chan error {
+	executionDone := make(chan error, 1)
+	go func() {
+		err := waitForResult(ctx)
+		if executionFailure(err) != nil {
+			// A failed run may have no final marker. Keep reading until an empty batch.
+			reader.runFailed.Store(true)
+		} else if err != nil {
+			stop(err)
+		}
+		executionDone <- err
+	}()
+	return executionDone
 }
 
 func waitForExecutionResult(
@@ -166,12 +202,12 @@ func executionFailure(err error) *output.Error {
 	return nil
 }
 
-func (writer *logOutput) reportSuccess(ids executionIDs) error {
+func (writer *logOutput) reportSuccess(result any, message string) error {
 	if writer.stderrNeedsNewline {
 		if _, err := fmt.Fprintln(writer.Err); err != nil {
 			return err
 		}
 	}
 	writer.Out = writer.Err
-	return writer.Result(ids, fmt.Sprintf("JobInstance %q completed successfully.\n", ids.JobInstanceID))
+	return writer.Result(result, message)
 }

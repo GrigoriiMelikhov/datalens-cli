@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -19,7 +20,6 @@ import (
 const requestTimeout = 30 * time.Second
 
 func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
-	var instanceID, from string
 	cmd := &cobra.Command{
 		Use:   "logs --job-instance-id=JOB_INSTANCE_ID",
 		Short: "Read available Lakehouse JobInstance logs",
@@ -27,36 +27,38 @@ func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *c
 			"or after printing the final batch. If the command read any records and more logs " +
 			"may appear, it prints the last offset and the next --offset to stderr.",
 		Example: "  datalens lakehouse jobs instances logs --job-instance-id=JOB_INSTANCE_ID",
-		Args:    lakehouse.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runLogs(cmd, instanceID, from, openSession)
-		},
 	}
+	bindLogFlags(cmd, func(cmd *cobra.Command, reader *logReader) error {
+		session, err := openSession(cmd)
+		if err != nil {
+			return err
+		}
+		reader.client = session.Client
+		return printAvailableLogs(cmd, session, reader)
+	})
+	return cmd
+}
+
+func bindLogFlags(
+	cmd *cobra.Command,
+	run func(*cobra.Command, *logReader) error,
+) {
+	var instanceID, from string
 	flags := cmd.Flags()
 	flags.StringVar(&instanceID, "job-instance-id", "", "JobInstance ID returned by Execute (required)")
 	flags.StringVar(&from, "offset", "0", "Start reading at this offset, inclusive (nonnegative decimal)")
 	flags.Duration("timeout", 0, "Time limit for the entire command (unlimited by default)")
-	return cmd
-}
-
-func runLogs(
-	cmd *cobra.Command,
-	instanceID string,
-	from string,
-	openSession func(*cobra.Command) (lakehouse.Session, error),
-) error {
-	if err := jobs.ValidateID(instanceID, "--job-instance-id"); err != nil {
-		return err
+	cmd.Args = lakehouse.NoArgs
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		if err := jobs.ValidateID(instanceID, "--job-instance-id"); err != nil {
+			return err
+		}
+		offset, err := api.ParseJobLogOffset(from)
+		if err != nil {
+			return lakehouse.UsageError("Provide a nonnegative decimal offset up to 9223372036854775807 for --offset.")
+		}
+		return run(cmd, &logReader{instanceID: instanceID, offset: offset})
 	}
-	offset, err := api.ParseJobLogOffset(from)
-	if err != nil {
-		return lakehouse.UsageError("Provide a nonnegative decimal offset up to 9223372036854775807 for --offset.")
-	}
-	session, err := openSession(cmd)
-	if err != nil {
-		return err
-	}
-	return printAvailableLogs(cmd, session, instanceID, offset)
 }
 
 type logOutput struct {
@@ -74,19 +76,18 @@ type logContinuation struct {
 func printAvailableLogs(
 	cmd *cobra.Command,
 	session lakehouse.Session,
-	instanceID string,
-	offset int64,
+	reader *logReader,
 ) error {
 	ctx := cmd.Context()
 	writer := logOutput{Writer: *session.Output}
 	writer.Err = cmd.ErrOrStderr()
-	reader := logReader{client: session.Client, instanceID: instanceID, offset: offset}
+	startOffset := reader.offset
 	readErr := reader.read(ctx, &writer)
 	if finishErr := writer.finish(ctx, readErr); finishErr != nil {
 		return finishErr
 	}
 	var continuation *logContinuation
-	if !reader.finished && reader.offset > offset {
+	if !reader.finished && reader.offset > startOffset {
 		continuation = &logContinuation{LastOffset: reader.offset - 1, NextOffset: reader.offset}
 	}
 	return writer.writeSummary(continuation)
@@ -96,8 +97,9 @@ type logReader struct {
 	client     api.LakehouseClient
 	instanceID string
 	offset     int64
-	follow     bool
 	finished   bool
+	follow     bool
+	runFailed  atomic.Bool // Set by the status poller. Only affects waiting after an empty batch.
 }
 
 func (reader *logReader) read(ctx context.Context, writer *logOutput) error {
@@ -114,7 +116,7 @@ func (reader *logReader) read(ctx context.Context, writer *logOutput) error {
 			reader.offset = batch.LastOffset + 1
 		}
 		reader.finished = batch.Finished
-		if len(batch.Records) == 0 && !reader.follow {
+		if len(batch.Records) == 0 {
 			break
 		}
 	}
@@ -130,7 +132,7 @@ func (reader *logReader) nextBatch(ctx context.Context) (api.JobLogBatch, error)
 	}
 	for {
 		batch, err := jobs.RetryRead(ctx, read)
-		if err != nil || batch.Finished || len(batch.Records) != 0 {
+		if err != nil || batch.Finished || len(batch.Records) != 0 || reader.runFailed.Load() {
 			return batch, err
 		}
 		if err := jobs.WaitForNextRead(ctx); err != nil {
