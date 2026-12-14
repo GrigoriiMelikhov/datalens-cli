@@ -1,21 +1,25 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli"
+	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
 func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entry := logRecord("OUT", "same")
-		pages := []string{logBatch("0", false), logBatch("43", false, entry), logBatch("0", false), logBatch("44", true, entry, logRecord("ERR", "tail"))}
+		pages := []string{logBatch("0", false), logBatch("43", false, entry), logBatch("0", false), logBatch("45", true, entry, logRecord("ERR", "tail"))}
 		offsets := []string{"42", "42", "44", "44"}
 		reads, polls := 0, 0
 		options := attachOptions(t, func(r *http.Request) (*http.Response, error) {
@@ -356,7 +360,9 @@ func TestLakehouseAttachDrainsFailedRun(t *testing.T) {
 
 func TestLakehouseAttachReportsBothFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		options := attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState("CANCELLED"), nil },
+		options := attachOptions(t, func(*http.Request) (*http.Response, error) {
+			return instanceWithDetails("CANCELLED", "cancel requested"), nil
+		},
 			func(r *http.Request, offset string) (*http.Response, error) {
 				synctest.Wait()
 				return jobHTTPResponse(403, "{}"), nil
@@ -367,7 +373,8 @@ func TestLakehouseAttachReportsBothFailures(t *testing.T) {
 		failure := result["error"].(map[string]any)
 		run, _ := result["executionError"].(map[string]any)
 		const hint = "datalens lakehouse jobs instances attach --job-instance-id=instance --offset=23"
-		if failure["httpStatus"] != float64(403) || run["status"] != "CANCELLED" || result["resumeCommand"] != hint {
+		if failure["httpStatus"] != float64(403) || run["status"] != "CANCELLED" ||
+			run["apiMessage"] != "cancel requested" || result["resumeCommand"] != hint {
 			t.Fatalf("failure=%v", result)
 		}
 	})
@@ -383,24 +390,8 @@ func TestLakehouseAttachAndExecuteCloseJSONBeforeWaitingForStatus(t *testing.T) 
 					if empty {
 						batch, want = logBatch("0", true), "[]"
 					}
-					options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-						switch r.URL.Path {
-						case "/rpc/executeLakehouseJob":
-							return jobHTTPResponse(200, acceptedJobExecution), nil
-						case jobLogsPath:
-							return jobHTTPResponse(200, batch), nil
-						case "/rpc/getLakehouseJobInstance", "/rpc/getLakehouseOperation":
-							<-r.Context().Done()
-							return nil, r.Context().Err()
-						}
-						t.Errorf("unexpected request %s", r.URL)
-						return jobHTTPResponse(400, "{}"), nil
-					}))
-					args := jobInstanceArgs("attach", logInstanceFlag)
-					if command == "execute" {
-						args = executeJobArgs()
-					}
-					got := execute(t.Context(), options, append(args, "--format=json", "--timeout=2s")...)
+					options := followOutputOptions(t, batch, nil)
+					got := execute(t.Context(), options, followArgs(command, "json")...)
 					assertLogsJSON(t, got.stdout, want)
 					if got.code != 1 || document(t, got.stderr)["error"].(map[string]any)["code"] != "TIMEOUT" {
 						t.Fatalf("got=%#v", got)
@@ -409,6 +400,178 @@ func TestLakehouseAttachAndExecuteCloseJSONBeforeWaitingForStatus(t *testing.T) 
 			})
 		}
 	}
+}
+
+func TestLakehouseAttachReportsStatusDetails(t *testing.T) {
+	for _, test := range []struct {
+		status, details, want string
+	}{
+		{"ERROR", "worker\n failed", "worker failed"},
+		{"CANCELLED", "stopped by user", "stopped by user"},
+		{"ERROR", "token my-iam-token", ""},
+		{"ERROR", "bad\x1b[31m", ""},
+	} {
+		for _, format := range []string{"text", "json"} {
+			t.Run(test.status+"/"+format, func(t *testing.T) {
+				options := attachOptions(t, func(*http.Request) (*http.Response, error) {
+					return instanceWithDetails(test.status, test.details), nil
+				}, func(*http.Request, string) (*http.Response, error) {
+					return jobHTTPResponse(200, logBatch("0", true)), nil
+				})
+				got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format="+format)...)
+				if got.code != 1 || strings.Contains(got.stderr, "my-iam-token") || strings.Contains(got.stderr, "bad") {
+					t.Fatalf("unexpected failure: %#v", got)
+				}
+				if format == "text" {
+					if !strings.Contains(got.stderr, test.status) || !strings.Contains(got.stderr, test.want) || got.stdout != "" {
+						t.Fatalf("result=%#v", got)
+					}
+					return
+				}
+				assertLogsJSON(t, got.stdout, "[]")
+				failure := document(t, got.stderr)["error"].(map[string]any)
+				details, _ := failure["apiMessage"].(string)
+				if failure["status"] != test.status || details != test.want {
+					t.Fatalf("failure=%v", failure)
+				}
+			})
+		}
+	}
+}
+
+func TestLakehouseFollowClosedOutput(t *testing.T) {
+	for _, command := range []string{"attach", "execute"} {
+		for _, format := range []string{"text", "json"} {
+			t.Run(command+"/"+format, func(t *testing.T) {
+				batch := logBatch("1", true, logRecord("OUT", "one"), logRecord("OUT", "two"))
+				options := followOutputOptions(t, batch, nil)
+				var stdout, stderr bytes.Buffer
+				options.Err = &stderr
+				options.Out = probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
+					if stdout.Len() > 0 {
+						return 0, syscall.EPIPE
+					}
+					return stdout.Write(data)
+				}}
+				code := cli.Execute(t.Context(), followArgs(command, format), options)
+				if code != 1 || !strings.Contains(stderr.String(), "closed") || !strings.Contains(stderr.String(), "--offset=0") {
+					t.Fatalf("exit=%d stderr=%s", code, &stderr)
+				}
+			})
+		}
+	}
+}
+
+func TestLakehouseFollowInterruptedJSONClosing(t *testing.T) {
+	for _, command := range []string{"attach", "execute"} {
+		for _, scenario := range []string{"status error", "timeout", "partial", "pending", "blocked"} {
+			t.Run(command+"/"+scenario, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					checkInterruptedClosing(t, command, scenario)
+				})
+			})
+		}
+	}
+}
+
+func followOutputOptions(
+	t *testing.T,
+	batch string,
+	denyStatus <-chan struct{},
+) cli.Options {
+	t.Helper()
+	return mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/executeLakehouseJob":
+			return jobHTTPResponse(200, acceptedJobExecution), nil
+		case jobLogsPath:
+			return jobHTTPResponse(200, batch), nil
+		case "/rpc/getLakehouseJobInstance", "/rpc/getLakehouseOperation":
+			select {
+			case <-denyStatus:
+				return jobHTTPResponse(403, "{}"), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		t.Errorf("unexpected request %s", r.URL)
+		return jobHTTPResponse(400, "{}"), nil
+	}))
+}
+
+func followArgs(command, format string) []string {
+	flags := []string{"--format=" + format, "--timeout=2s"}
+	if command == "execute" {
+		return executeJobArgs(flags...)
+	}
+	return append(jobInstanceArgs("attach", logInstanceFlag), flags...)
+}
+
+func checkInterruptedClosing(
+	t *testing.T,
+	command string,
+	scenario string,
+) {
+	t.Helper()
+	entry := logRecord("OUT", "first")
+	denyStatus := make(chan struct{})
+	options := followOutputOptions(t, logBatch("0", true, entry), denyStatus)
+	var stdout, stderr bytes.Buffer
+	options.Err = &stderr
+	options.Out = interruptedClosingWriter(&stdout, denyStatus, scenario)
+	start := time.Now()
+	code := cli.Execute(t.Context(), followArgs(command, "json"), options)
+	failure := document(t, stderr.String())["error"].(map[string]any)
+	if code != 1 || time.Since(start) > 2100*time.Millisecond {
+		t.Fatalf("exit=%d elapsed=%v stderr=%s", code, time.Since(start), &stderr)
+	}
+	if scenario == "status error" {
+		if failure["httpStatus"] != float64(403) {
+			t.Fatalf("lost status error: %v", failure)
+		}
+	} else if failure["code"] != "TIMEOUT" {
+		t.Fatalf("lost timeout: %v", failure)
+	}
+	if scenario == "blocked" {
+		if time.Since(start) != 2100*time.Millisecond || strings.HasSuffix(stdout.String(), "]\n") {
+			t.Fatalf("pending write duplicated or abandoned early: %s", &stdout)
+		}
+		return
+	}
+	assertLogsJSON(t, stdout.String(), "["+entry+"]")
+}
+
+func interruptedClosingWriter(
+	stdout *bytes.Buffer,
+	denyStatus chan struct{},
+	scenario string,
+) probeLogWriter {
+	writes := 0
+	return probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
+		writes++
+		if writes != 2 {
+			return stdout.Write(data)
+		}
+		if scenario == "status error" {
+			close(denyStatus)
+		}
+		<-ctx.Done()
+		switch scenario {
+		case "partial":
+			stdout.Write(data[:2])
+			return 2, context.Cause(ctx)
+		case "pending", "blocked":
+			done := make(chan struct{})
+			if scenario == "pending" {
+				time.AfterFunc(10*time.Millisecond, func() {
+					stdout.Write(data)
+					close(done)
+				})
+			}
+			return 0, &output.PendingWrite{Cause: context.Cause(ctx), Done: done}
+		}
+		return 0, context.Cause(ctx)
+	}}
 }
 
 func attachOptions(
@@ -436,5 +599,15 @@ func attachOptions(
 }
 
 func instanceState(status string) *http.Response {
-	return jobHTTPResponse(200, fmt.Sprintf(`{"id":"instance","jobId":"job","state":{"status":%q}}`, status))
+	return instanceWithDetails(status, "")
+}
+
+func instanceWithDetails(status, details string) *http.Response {
+	rawDetails, _ := json.Marshal(details)
+	body := strings.NewReplacer(
+		"instance-1", "instance",
+		"EXECUTING", status,
+		`"statusDetails":""`, `"statusDetails":`+string(rawDetails),
+	).Replace(jobInstanceResponse)
+	return jobHTTPResponse(200, body)
 }

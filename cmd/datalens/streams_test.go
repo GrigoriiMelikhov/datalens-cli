@@ -7,6 +7,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
 func TestProcessWriterStopsOnFullPipe(t *testing.T) {
@@ -24,6 +26,30 @@ func TestProcessWriterStopsOnFullPipe(t *testing.T) {
 	_, err = (processWriter{writer}).WriteContext(ctx, bytes.Repeat([]byte("x"), 4<<20))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("write to full pipe: %v", err)
+	}
+}
+
+func TestProcessWriterSignalsWhenPendingWriteEnds(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	defer reader.Close()
+
+	// The pipe cannot accept the entire write until the reader drains it.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = (processWriter{writer}).writeChunk(ctx, make([]byte, 4<<20))
+	pending, ok := errors.AsType[*output.PendingWrite](err)
+	if !ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected a pending write after cancellation, got %v", err)
+	}
+	reader.Close()
+	select {
+	case <-pending.Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write did not finish after closing the pipe")
 	}
 }
 

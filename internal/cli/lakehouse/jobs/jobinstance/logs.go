@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -94,12 +95,13 @@ func printAvailableLogs(
 }
 
 type logReader struct {
-	client     api.LakehouseClient
-	instanceID string
-	offset     int64
-	finished   bool
-	follow     bool
-	runFailed  atomic.Bool // Set by the status poller. Only affects waiting after an empty batch.
+	client             api.LakehouseClient
+	instanceID         string
+	offset             int64
+	finished           bool
+	follow             bool
+	needsResumeCommand bool
+	runFailed          atomic.Bool // Set by the status poller. Only affects waiting after an empty batch.
 }
 
 func (reader *logReader) read(ctx context.Context, writer *logOutput) error {
@@ -201,23 +203,25 @@ func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) err
 	return err
 }
 
+const logCleanupTimeout = 100 * time.Millisecond
+
 func (writer *logOutput) finish(ctx context.Context, readErr error) error {
-	if readErr != nil {
-		// Best effort only. Preserve the read error even if the final write fails.
-		closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
-		defer cancel()
-		if writer.stderrNeedsNewline {
-			_, _ = output.WriteContext(closing, writer.Err, []byte("\n"))
+	if readErr == nil {
+		if writer.shouldFinishJSON(nil) {
+			return writer.finishJSONArray(ctx)
 		}
-		if writer.shouldFinishJSON(readErr) {
-			_ = writer.closeJSONArray(closing)
-		}
-		return readErr
+		return nil
+	}
+	// Best effort only. Preserve the read error even if the final write fails.
+	closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), logCleanupTimeout)
+	defer cancel()
+	if writer.stderrNeedsNewline {
+		_, _ = output.WriteContext(closing, writer.Err, []byte("\n"))
 	}
 	if writer.shouldFinishJSON(readErr) {
-		return writer.closeJSONArray(ctx)
+		_, _ = writer.closeJSONArray(closing)
 	}
-	return nil
+	return readErr
 }
 
 func (writer *logOutput) shouldFinishJSON(readErr error) bool {
@@ -228,13 +232,32 @@ func (writer *logOutput) shouldFinishJSON(readErr error) bool {
 	return writer.jsonArrayStarted || readErr == nil
 }
 
-func (writer *logOutput) closeJSONArray(ctx context.Context) error {
+func (writer *logOutput) finishJSONArray(ctx context.Context) error {
+	written, err := writer.closeJSONArray(ctx)
+	if err == nil || written != 0 || !errors.Is(err, context.Cause(ctx)) {
+		return err
+	}
+	// Cancellation raced with the last write. Never send a second closing bracket
+	// while the first one can still reach stdout.
+	closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), logCleanupTimeout)
+	defer cancel()
+	if pending, ok := errors.AsType[*output.PendingWrite](err); ok {
+		select {
+		case <-pending.Done:
+		case <-closing.Done():
+		}
+	} else {
+		_, _ = writer.closeJSONArray(closing)
+	}
+	return err
+}
+
+func (writer *logOutput) closeJSONArray(ctx context.Context) (int, error) {
 	closing := "[]\n"
 	if writer.jsonArrayStarted {
 		closing = "\n]\n"
 	}
-	_, err := output.WriteContext(ctx, writer.Out, []byte(closing))
-	return err
+	return output.WriteContext(ctx, writer.Out, []byte(closing))
 }
 
 func (writer logOutput) writeSummary(continuation *logContinuation) error {

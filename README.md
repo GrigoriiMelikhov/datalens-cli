@@ -252,7 +252,7 @@ Omit overrides to run with the saved configuration. Pass a comma-separated list 
 
 By default, `execute` shows logs as they arrive and waits for the run to finish. On success, it waits for the service to mark the logs as complete so you can see late messages. If the run fails or is cancelled, it reads up to the first empty batch or the final batch, whichever comes first. The same rules apply to [attach](#attach-to-a-lakehouse-jobinstance).
 
-In text mode the program's stdout and stderr go to the corresponding streams. The CLI prints the JobInstance ID and the operation ID to stderr when the run starts. It reports the outcome there when the run finishes. With `--format=json`, stdout contains the same array of log records as [instances logs](#read-lakehouse-jobinstance-logs). On success, stderr contains `jobInstanceId` and `operationId` as JSON. A failed or cancelled run, a nonzero program exit code, or a log read error makes the command exit with a nonzero code.
+In text mode the program's stdout and stderr go to the corresponding streams. The CLI prints the JobInstance ID and the operation ID to stderr when the run starts. It reports the outcome there when the run finishes. With `--format=json`, stdout contains the same array of log records as [instances logs](#read-lakehouse-jobinstance-logs). On success, stderr contains `jobInstanceId` and `operationId` as JSON. A failed or cancelled run, a nonzero program exit code, or a log read error makes the command exit with a nonzero code. If the program receiving logs from stdout closes the pipe early, `execute` and `attach` exit with a nonzero code. The CLI prints a command to resume on stderr.
 
 Use `--async` to print the JobInstance ID and the operation ID to stdout as soon as they are available, without reading logs. Add `--output FILE` to save them in a new JSON file instead. This option requires `--async`. If the file exists, the CLI stops before starting the run.
 
@@ -322,9 +322,9 @@ The CLI reads logs with `readLakehouseJobInstanceLogs` and checks the status wit
 - On `SUCCESS`, the CLI waits for the final log batch and exits with code 0. If the service never marks the logs as complete, the CLI keeps waiting.
 - On `ERROR` or `CANCELLED`, the CLI prints the remaining available records and exits with code 1. If it reaches an empty batch before the service marks the logs as complete, it warns that more records may arrive and shows how to resume.
 
-Log output uses the same streams as `instances logs`. The final status goes to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`.
+Log output uses the same streams as `instances logs`. The final status goes to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
 
-If reading logs also fails, `error` describes the read failure and `executionError.status` holds the run status. If the CLI stops before it learns the outcome, it omits the run status.
+If reading logs also fails, `error` describes the read failure and `executionError.status` holds the run status. The reason for the failed or cancelled run appears in `executionError.apiMessage` when available. If the CLI stops before it learns the outcome, it omits the run status.
 
 ### Cancel a Lakehouse JobInstance
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"unicode"
@@ -22,7 +23,7 @@ func followExecution(
 ) error {
 	instanceID := operation.JobInstanceID()
 	reader := logReader{client: session.Client, instanceID: instanceID}
-	defer reader.resumeOnInterrupt(cmd, session.Output)
+	defer reader.setResumeCommand(cmd, session.Output)
 	if session.Output.Format == "text" {
 		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID); err != nil {
 			return err
@@ -38,8 +39,8 @@ func followExecution(
 	return writer.reportSuccess(ids, fmt.Sprintf("JobInstance %q completed successfully.\n", instanceID))
 }
 
-func (reader *logReader) resumeOnInterrupt(cmd *cobra.Command, out *output.Writer) {
-	if context.Cause(cmd.Context()) != nil {
+func (reader *logReader) setResumeCommand(cmd *cobra.Command, out *output.Writer) {
+	if reader.needsResumeCommand || context.Cause(cmd.Context()) != nil {
 		profile, _ := cmd.Flags().GetString("profile")
 		out.ResumeCommand = reader.generateAttachUserCommand(profile)
 	}
@@ -76,14 +77,27 @@ func (reader *logReader) followRun(
 	writer := &logOutput{Writer: *out}
 	writer.Err = cmd.ErrOrStderr()
 	err := watchExecution(cmd.Context(), reader, writer, waitForResult)
+	return writer, reader.reportLogFailure(out, writer, err)
+}
+
+func (reader *logReader) reportLogFailure(
+	out *output.Writer,
+	writer *logOutput,
+	err error,
+) error {
 	out.ErrorWarning = writer.ErrorWarning
 	out.ExecutionError = writer.ExecutionError
 	if !reader.finished && (executionFailure(err) != nil || writer.ExecutionError != nil) {
 		out.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
-		profile, _ := cmd.Flags().GetString("profile")
-		out.ResumeCommand = reader.generateAttachUserCommand(profile)
+		reader.needsResumeCommand = true
 	}
-	return writer, err
+	if errors.Is(err, io.ErrClosedPipe) {
+		reader.needsResumeCommand = true
+		if out.ExecutionError == nil {
+			return &output.Error{Code: "OUTPUT_CLOSED", Message: "The output pipe closed before all logs were written.", ExitCode: 1}
+		}
+	}
+	return err
 }
 
 func watchExecution(

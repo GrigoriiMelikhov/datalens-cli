@@ -26,6 +26,10 @@ func (stream *commandStream) WriteContext(ctx context.Context, data []byte) (int
 		return 0, stream.err
 	}
 	bytesWritten, err := output.WriteContext(ctx, stream.dest, data)
+	if closedOutputPipe(err) {
+		// Expose the same error to commands on Unix and Windows.
+		err = errors.Join(io.ErrClosedPipe, err)
+	}
 	if cause := context.Cause(ctx); bytesWritten == 0 && cause != nil && errors.Is(err, cause) {
 		// A caller with another context can still finish writing an intact prefix.
 		return bytesWritten, err

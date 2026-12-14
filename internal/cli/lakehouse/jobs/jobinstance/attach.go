@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
 	"github.com/datalens-tech/datalens-cli/internal/output"
@@ -24,7 +25,7 @@ func attachCommand(
 	}
 	bindLogFlags(cmd, func(cmd *cobra.Command, reader *logReader) error {
 		out.ErrorJobInstanceID = reader.instanceID
-		defer reader.resumeOnInterrupt(cmd, out)
+		defer reader.setResumeCommand(cmd, out)
 		session, err := openSession(cmd)
 		if err != nil {
 			return err
@@ -53,16 +54,17 @@ func runAttach(
 
 func (reader *logReader) waitForInstance(ctx context.Context) error {
 	for {
-		status, err := reader.instanceStatus(ctx)
+		state, err := reader.instanceState(ctx)
 		if err != nil {
 			return err
 		}
-		switch status {
+		switch state.Status {
 		case "SUCCESS":
 			return nil
 		case "ERROR", "CANCELLED":
-			failure := runFailure(fmt.Sprintf("JobInstance finished with status %s.", status))
-			failure.JobInstanceStatus = status
+			failure := runFailure(fmt.Sprintf("JobInstance finished with status %s.", state.Status))
+			failure.JobInstanceStatus = state.Status
+			failure.APIMessage = state.StatusDetails
 			return failure
 		}
 		if err := jobs.WaitForNextRead(ctx); err != nil {
@@ -71,10 +73,10 @@ func (reader *logReader) waitForInstance(ctx context.Context) error {
 	}
 }
 
-func (reader *logReader) instanceStatus(ctx context.Context) (string, error) {
-	return jobs.RetryRead(ctx, func() (string, error) {
+func (reader *logReader) instanceState(ctx context.Context) (api.JobInstanceState, error) {
+	return jobs.RetryRead(ctx, func() (api.JobInstanceState, error) {
 		requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 		defer cancel()
-		return reader.client.GetJobInstanceStatus(requestCtx, reader.instanceID)
+		return reader.client.GetJobInstanceState(requestCtx, reader.instanceID)
 	})
 }

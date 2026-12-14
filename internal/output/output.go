@@ -266,6 +266,16 @@ func write(destination io.Writer, data []byte) error {
 	return err
 }
 
+// PendingWrite means cancellation interrupted the wait for a system write.
+// The write can still complete, so callers must not send the same bytes again.
+type PendingWrite struct {
+	Cause error
+	Done  <-chan struct{}
+}
+
+func (w *PendingWrite) Error() string { return w.Cause.Error() }
+func (w *PendingWrite) Unwrap() error { return w.Cause }
+
 type contextWriter interface {
 	WriteContext(context.Context, []byte) (int, error)
 }
