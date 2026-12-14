@@ -2,9 +2,11 @@ package jobinstance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 
@@ -25,15 +27,20 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 		Use:   "execute --job-id JOB_ID",
 		Short: "Start a run of an existing Lakehouse Job",
 		Long: "Start a run using the saved Job configuration and any overrides. " +
-			"The command returns when the JobInstance ID is available.",
+			"Read logs and wait for the result. Use --async to return when the JobInstance ID is available. " +
+			"Ctrl+C stops the local wait without cancelling the run.",
 		Example: "  datalens lakehouse jobs execute --job-id JOB_ID\n" +
-			"  datalens lakehouse jobs execute --job-id JOB_ID --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64",
+			"  datalens lakehouse jobs execute --job-id JOB_ID --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64\n" +
+			"  datalens lakehouse jobs execute --job-id JOB_ID --async --output=run.json",
 		Args: lakehouse.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runExecuteJob(cmd, request, specs, args, openSession)
 		},
 	}
 	flags := command.Flags()
+	flags.Bool("async", false, "Return the JobInstance and operation IDs without waiting for completion")
+	flags.String("output", "", "Write the JobInstance ID and operation ID as JSON to a new file (requires --async)")
+	flags.Duration("timeout", 0, "Time limit for the entire command (unlimited by default)")
 	flags.StringVar(&request.JobID, "job-id", "", "Job ID (required)")
 	flags.StringVar(&request.IdempotencyKey, "idempotency-key", "", "UUID to reuse when retrying the same launch (generated if omitted)")
 	flags.StringArrayVar(&specs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
@@ -48,6 +55,39 @@ func runExecuteJob(
 	args []string,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
+	if err := prepareExecutionRequest(cmd, &request, specs, args); err != nil {
+		return err
+	}
+	file, err := prepareExecutionOutput(cmd)
+	if err != nil {
+		return err
+	}
+	if file != nil {
+		defer file.discardIfUnwritten()
+	}
+	session, err := openSession(cmd)
+	if err != nil {
+		return err
+	}
+	session.Client.OperationRequestTimeout = requestTimeout
+	operation, err := executeJob(cmd, session, request)
+	if err != nil {
+		return err
+	}
+	instanceID := operation.JobInstanceID()
+	session.Output.ErrorJobInstanceID = instanceID
+	if isAsyncExecution(cmd) || instanceID == "" {
+		return reportJobExecution(session, operation, file)
+	}
+	return followExecution(cmd, session, operation)
+}
+
+func prepareExecutionRequest(
+	cmd *cobra.Command,
+	request *api.ExecuteJobRequest,
+	specs []string,
+	args []string,
+) error {
 	if err := jobs.ValidateID(request.JobID, "--job-id"); err != nil {
 		return err
 	}
@@ -59,11 +99,7 @@ func runExecuteJob(
 		return err
 	}
 	request.Overrides = overrides
-	session, err := openSession(cmd)
-	if err != nil {
-		return err
-	}
-	return executeJob(cmd, session, request)
+	return nil
 }
 
 func jobExecutionOverrides(specs, args []string) (*api.JobOverrides, error) {
@@ -116,7 +152,52 @@ func parseJobArguments(values []string) ([]api.JobArgument, error) {
 	return arguments, nil
 }
 
-type executedJob struct {
+type executionOutput struct {
+	file    *os.File
+	created os.FileInfo
+	saved   bool
+}
+
+func prepareExecutionOutput(cmd *cobra.Command) (*executionOutput, error) {
+	if !cmd.Flags().Changed("output") {
+		return nil, nil
+	}
+	if !isAsyncExecution(cmd) {
+		return nil, lakehouse.UsageError("--output requires --async.")
+	}
+	path, _ := cmd.Flags().GetString("output")
+	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, 0) {
+		return nil, lakehouse.UsageError("Provide a file path with --output.")
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, lakehouse.UsageError(fmt.Sprintf("Cannot create %q. Use a new file in a writable directory.", path))
+	}
+	created, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return &executionOutput{file: file, created: created}, nil
+}
+
+func isAsyncExecution(cmd *cobra.Command) bool {
+	async, _ := cmd.Flags().GetBool("async")
+	return async
+}
+
+func (out *executionOutput) discardIfUnwritten() {
+	if out.saved {
+		return
+	}
+	path := out.file.Name()
+	_ = out.file.Close()
+	if current, err := os.Lstat(path); err == nil && os.SameFile(out.created, current) {
+		_ = os.Remove(path)
+	}
+}
+
+type executionIDs struct {
 	JobInstanceID string `json:"jobInstanceId"`
 	OperationID   string `json:"operationId"`
 }
@@ -125,15 +206,12 @@ func executeJob(
 	cmd *cobra.Command,
 	session lakehouse.Session,
 	request api.ExecuteJobRequest,
-) error {
+) (api.JobOperation, error) {
 	ctx := cmd.Context()
 	if request.IdempotencyKey == "" {
 		request.IdempotencyKey = jobs.NewIdempotencyKey()
 	}
 	operation, err := jobs.RetrySubmission(ctx, func() (api.JobOperation, error) {
-		if cause := context.Cause(ctx); cause != nil {
-			return api.JobOperation{}, cause
-		}
 		operation, err := session.Client.ExecuteJob(ctx, request)
 		if err != nil && (errors.Is(err, context.Cause(ctx)) || submissionOutcomeUnknown(err)) {
 			session.Output.ErrorIdempotencyKey = request.IdempotencyKey
@@ -141,12 +219,21 @@ func executeJob(
 		return operation, err
 	})
 	if err != nil {
-		return err
+		return api.JobOperation{}, err
 	}
+	return waitForInstanceID(cmd, session, operation, request.IdempotencyKey)
+}
+
+func waitForInstanceID(
+	cmd *cobra.Command,
+	session lakehouse.Session,
+	operation api.JobOperation,
+	key string,
+) (api.JobOperation, error) {
 	id := operation.ID
 	if strings.TrimSpace(id) == "" {
-		session.Output.ErrorIdempotencyKey = request.IdempotencyKey
-		return jobs.InvalidOperationResponse()
+		session.Output.ErrorIdempotencyKey = key
+		return api.JobOperation{}, jobs.InvalidOperationResponse()
 	}
 	session.Output.ErrorIdempotencyKey = ""
 	session.Output.ErrorOperationID = id
@@ -154,15 +241,15 @@ func executeJob(
 		if session.Output.Format == "text" {
 			cmd.PrintErrf("Waiting for JobInstance ID (operation %q).\n", id)
 		}
-		operation, err = jobs.PollOperation(ctx, session.Client, id, shouldWaitForJobInstanceID)
-		if err != nil {
-			return err
-		}
+		return jobs.PollOperation(cmd.Context(), session.Client, id, shouldWaitForJobInstanceID)
 	}
-	return reportJobExecution(session, operation)
+	return operation, nil
 }
 
 func submissionOutcomeUnknown(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	var failure *output.Error
 	if !errors.As(err, &failure) {
 		return false
@@ -179,17 +266,39 @@ func shouldWaitForJobInstanceID(operation api.JobOperation) bool {
 	return !operation.Done && operation.Error == nil && operation.JobInstanceID() == ""
 }
 
-func reportJobExecution(session lakehouse.Session, operation api.JobOperation) error {
+func reportJobExecution(
+	session lakehouse.Session,
+	operation api.JobOperation,
+	file *executionOutput,
+) error {
 	instanceID := operation.JobInstanceID()
 	if operation.Error != nil {
-		failure := jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
-		failure.OperationID = operation.ID
-		failure.JobInstanceID = instanceID
-		return failure
+		return jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
 	}
 	if instanceID == "" {
 		return jobs.InvalidOperationResponse()
 	}
-	result := executedJob{JobInstanceID: instanceID, OperationID: operation.ID}
-	return session.Output.Result(result, fmt.Sprintf("Started JobInstance %s (operation ID: %s).\n", instanceID, operation.ID))
+	ids := executionIDs{JobInstanceID: instanceID, OperationID: operation.ID}
+	if file != nil {
+		if err := file.save(ids); err != nil {
+			return err
+		}
+		return session.Output.WriteDiagnostics()
+	}
+	return session.Output.Result(ids, fmt.Sprintf("Started JobInstance %s (operation ID: %s).\n", instanceID, operation.ID))
+}
+
+func (out *executionOutput) save(ids executionIDs) error {
+	err := json.NewEncoder(out.file).Encode(ids)
+	if err == nil {
+		err = out.file.Close()
+	}
+	if err != nil {
+		return &output.Error{
+			Code: "JOB_EXECUTE_OUTPUT_FAILED", ExitCode: 1,
+			Message: fmt.Sprintf("JobInstance started, but could not save the IDs to %q.", out.file.Name()),
+		}
+	}
+	out.saved = true
+	return nil
 }

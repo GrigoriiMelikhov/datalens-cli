@@ -186,7 +186,12 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	if cause := context.Cause(ctx); cause != nil {
 		err = cause
 	} else if closedOutputPipe(stdout.err) && closedOutputPipe(err) {
-		return 0
+		// A closed pipe can end log output early, but must not hide a known job failure.
+		if a.writer.ExecutionError == nil {
+			return 0
+		}
+		err = a.writer.ExecutionError
+		a.writer.ExecutionError = nil
 	}
 	if err == nil {
 		if !shownHelp && !cmd.Hidden && isTerminal && a.shouldNotifyUpdate() {

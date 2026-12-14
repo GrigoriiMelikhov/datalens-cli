@@ -64,6 +64,9 @@ type Writer struct {
 	Format              string
 	Diagnostics         *Diagnostics
 	ErrorOperationID    string
+	ErrorJobInstanceID  string
+	ResumeCommand       string
+	ExecutionError      *Error
 	ErrorIdempotencyKey string
 	ErrorWarning        string
 }
@@ -183,41 +186,67 @@ func (w Writer) Failure(failure *Error) error {
 	if failure == nil {
 		return errors.New("failure must not be nil")
 	}
-	if w.ErrorOperationID != "" || w.ErrorIdempotencyKey != "" {
-		withContext := *failure
-		withContext.OperationID = cmp.Or(w.ErrorOperationID, failure.OperationID)
-		if w.ErrorIdempotencyKey != "" {
-			withContext.IdempotencyKey = w.ErrorIdempotencyKey
-			withContext.Message = "Could not confirm whether the request was accepted. " +
-				"To retry the same request, pass the reported key with --idempotency-key. " + failure.Message
-		}
-		failure = &withContext
+	failure = w.withFailureContext(failure)
+	if w.Format == "" || w.Format == "text" {
+		return w.writeTextFailure(failure)
 	}
-	switch w.Format {
-	case "", "text":
-		if w.ErrorWarning != "" {
-			if err := write(w.Err, []byte("Warning: "+w.ErrorWarning+"\n")); err != nil {
-				return err
-			}
-		}
-		if err := write(w.Err, []byte("Error: "+failure.Error()+"\n")); err != nil {
+	if w.Format == "json" {
+		return w.writeJSONFailure(failure)
+	}
+	return errors.New("output format must be text or json")
+}
+
+func (w Writer) withFailureContext(failure *Error) *Error {
+	if w.ErrorOperationID == "" && w.ErrorJobInstanceID == "" && w.ErrorIdempotencyKey == "" {
+		return failure
+	}
+	withContext := *failure
+	withContext.OperationID = cmp.Or(w.ErrorOperationID, failure.OperationID)
+	withContext.JobInstanceID = cmp.Or(w.ErrorJobInstanceID, failure.JobInstanceID)
+	if w.ErrorIdempotencyKey != "" {
+		withContext.IdempotencyKey = w.ErrorIdempotencyKey
+		withContext.Message = "Could not confirm whether the request was accepted. " +
+			"To retry the same request, pass the reported key with --idempotency-key. " + failure.Message
+	}
+	return &withContext
+}
+
+func (w Writer) writeTextFailure(failure *Error) error {
+	if w.ExecutionError != nil {
+		w.ErrorWarning = w.ExecutionError.Error()
+	}
+	if w.ErrorWarning != "" {
+		if err := write(w.Err, []byte("Warning: "+w.ErrorWarning+"\n")); err != nil {
 			return err
 		}
-		return w.WriteDiagnostics()
-	case "json":
-		result := struct {
-			Error       *Error       `json:"error"`
-			Diagnostics *Diagnostics `json:"diagnostics,omitempty"`
-			Warning     string       `json:"warning,omitempty"`
-		}{Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning}
-		data, err := json.Marshal(result)
-		if err != nil {
+	}
+	if err := write(w.Err, []byte("Error: "+failure.Error()+"\n")); err != nil {
+		return err
+	}
+	if w.ResumeCommand != "" {
+		if err := write(w.Err, []byte("Resume with:\n"+w.ResumeCommand+"\n")); err != nil {
 			return err
 		}
-		return write(w.Err, append(data, '\n'))
-	default:
-		return errors.New("output format must be text or json")
 	}
+	return w.WriteDiagnostics()
+}
+
+func (w Writer) writeJSONFailure(failure *Error) error {
+	result := struct {
+		Error          *Error       `json:"error"`
+		Diagnostics    *Diagnostics `json:"diagnostics,omitempty"`
+		Warning        string       `json:"warning,omitempty"`
+		ResumeCommand  string       `json:"resumeCommand,omitempty"`
+		ExecutionError *Error       `json:"executionError,omitempty"`
+	}{
+		Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning,
+		ResumeCommand: w.ResumeCommand, ExecutionError: w.ExecutionError,
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return write(w.Err, append(data, '\n'))
 }
 
 func (w Writer) WriteDiagnostics() error {

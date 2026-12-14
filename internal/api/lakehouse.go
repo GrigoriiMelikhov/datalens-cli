@@ -20,11 +20,12 @@ import (
 )
 
 type LakehouseClient struct {
-	Profile       config.Profile
-	ExplicitToken *string
-	LookupEnv     func(string) string
-	HelperStderr  io.Writer
-	Transport     http.RoundTripper
+	Profile                 config.Profile
+	ExplicitToken           *string
+	LookupEnv               func(string) string
+	HelperStderr            io.Writer
+	Transport               http.RoundTripper
+	OperationRequestTimeout time.Duration
 }
 
 // WithResolvedToken returns a client that reuses the selected token for the current command.
@@ -134,15 +135,37 @@ func (operation JobOperation) CreatedJobID() string {
 
 // JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
 func (operation JobOperation) JobInstanceID() string {
+	return strings.TrimSpace(operation.executionMetadata().ID)
+}
+
+type executionMetadata struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+func (operation JobOperation) executionMetadata() executionMetadata {
 	var payload struct {
-		Metadata struct {
-			ID string `json:"id"`
-		} `json:"metadata"`
+		Metadata executionMetadata `json:"metadata"`
 	}
-	if err := json.Unmarshal(operation.Metadata, &payload); err != nil {
-		return ""
+	if json.Unmarshal(operation.Metadata, &payload) != nil {
+		return executionMetadata{}
 	}
-	return strings.TrimSpace(payload.Metadata.ID)
+	return payload.Metadata
+}
+
+func (operation JobOperation) ExecutionStatus() string {
+	return operation.executionMetadata().Status
+}
+
+// ExecutionReturnCode is optional, for example when the program never started.
+func (operation JobOperation) ExecutionReturnCode() (*int32, error) {
+	var response struct {
+		ReturnCode *int32 `json:"returnCode"`
+	}
+	if len(operation.Response) != 0 && json.Unmarshal(operation.Response, &response) != nil {
+		return nil, invalidLakehouseResponse("getLakehouseOperation")
+	}
+	return response.ReturnCode, nil
 }
 
 type OperationError struct {
@@ -647,6 +670,11 @@ func (client LakehouseClient) requestOperation(
 	action string,
 	request any,
 ) (JobOperation, error) {
+	if client.OperationRequestTimeout > 0 {
+		requestCtx, cancel := context.WithTimeout(ctx, client.OperationRequestTimeout)
+		defer cancel()
+		ctx = requestCtx
+	}
 	raw, err := client.call(ctx, action, request)
 	if err != nil {
 		return JobOperation{}, err

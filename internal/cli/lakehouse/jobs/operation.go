@@ -27,17 +27,35 @@ func NewIdempotencyKey() string {
 }
 
 func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error)) (api.JobOperation, error) {
-	delay := requestInterval
-	for {
-		operation, err := submit()
-		if err == nil || !canRetryRequest(err) {
-			return operation, err
+	return retry(ctx, submit, canRetryRequest)
+}
+
+func RetryRead[T any](ctx context.Context, read func() (T, error)) (T, error) {
+	return retry(ctx, read, canRetryPoll)
+}
+
+func retry[T any](
+	ctx context.Context,
+	request func() (T, error),
+	canRetry func(error) bool,
+) (T, error) {
+	var zero T
+	for delay := requestInterval; ; delay = min(delay*2, maxRequestRetryDelay) {
+		if err := context.Cause(ctx); err != nil {
+			return zero, err
+		}
+		result, err := request()
+		if err == nil || !canRetry(err) {
+			return result, err
 		}
 		if err := waitForRequest(ctx, delay); err != nil {
-			return api.JobOperation{}, err
+			return zero, err
 		}
-		delay = min(delay*2, maxRequestRetryDelay)
 	}
+}
+
+func WaitForNextRead(ctx context.Context) error {
+	return waitForRequest(ctx, requestInterval)
 }
 
 // ShouldReportProgress reports whether to print a text update for a pending operation.
@@ -107,6 +125,9 @@ func canRetryPoll(err error) bool {
 }
 
 func canRetryRequest(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	var failure *output.Error
 	if !errors.As(err, &failure) {
 		return false

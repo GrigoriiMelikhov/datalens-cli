@@ -66,7 +66,7 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
 			}))
 
-			flags := append([]string{"--format=json"}, test.flags...)
+			flags := append([]string{"--async", "--format=json"}, test.flags...)
 			result := execute(t.Context(), options, executeJobArgs(flags...)...)
 			const wantResult = "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n"
 			if result.code != 0 || result.stdout != wantResult || result.stderr != "" || calls != 1 {
@@ -108,6 +108,12 @@ func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 				if !bytes.Equal(data, firstRequest) {
 					t.Fatal("Execute changed the accepted request after losing the response")
 				}
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			case 4:
+				if !bytes.Equal(data, firstRequest) {
+					t.Fatal("Execute changed the request after a request timeout")
+				}
 				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
 			default:
 				t.Fatalf("unexpected Execute attempt %d", attempts)
@@ -115,9 +121,9 @@ func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 			}
 		}))
 
-		result := execute(t.Context(), options, executeJobArgs("--format=json", "--arg", "epochs=5")...)
+		result := execute(t.Context(), options, executeJobArgs("--async", "--format=json", "--arg", "epochs=5")...)
 		const want = "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n"
-		if result.code != 0 || result.stdout != want || result.stderr != "" || attempts != 3 {
+		if result.code != 0 || result.stdout != want || result.stderr != "" || attempts != 4 {
 			t.Fatalf("unexpected execution result after %d attempts: %#v", attempts, result)
 		}
 	})
@@ -160,7 +166,7 @@ func TestLakehouseExecuteReusesKeyAfterSubmissionTimeout(t *testing.T) {
 		}
 
 		reportedKey := failure["idempotencyKey"].(string)
-		result = execute(t.Context(), options, executeJobArgs("--idempotency-key="+reportedKey)...)
+		result = execute(t.Context(), options, executeJobArgs("--async", "--idempotency-key="+reportedKey)...)
 		if attempts != 3 || result.code != 0 || !strings.Contains(result.stdout, "Started JobInstance instance") || result.stderr != "" {
 			t.Fatalf("unexpected execution result after retry: %#v (attempts: %d)", result, attempts)
 		}
@@ -285,7 +291,7 @@ func TestLakehouseExecutePollsUntilInstanceID(t *testing.T) {
 			}
 		}))
 
-		result := execute(t.Context(), options, executeJobArgs()...)
+		result := execute(t.Context(), options, executeJobArgs("--async")...)
 		const want = "Started JobInstance instance (operation ID: operation).\n"
 		if result.code != 0 || result.stdout != want || polls != 3 {
 			t.Fatalf("unexpected execution result after %d polls: %#v", polls, result)
@@ -375,7 +381,7 @@ func TestLakehouseExecuteOperationFailure(t *testing.T) {
 					return jobHTTPResponse(http.StatusOK, test.response), nil
 				}))
 
-				result := execute(t.Context(), options, executeJobArgs("--format="+test.format)...)
+				result := execute(t.Context(), options, executeJobArgs("--async", "--format="+test.format)...)
 				if result.code != 1 || result.stdout != "" {
 					t.Fatalf("unexpected execution result: %#v", result)
 				}
@@ -420,6 +426,7 @@ func TestLakehouseExecuteRequiresInstanceIDInMetadata(t *testing.T) {
 
 func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 	for _, flag := range []string{
+		"--follow", "--offset=1", "--output=run.json", "--timeout=0", "--timeout=-1s",
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
 		"--idempotency-key=", "--idempotency-key=retry-key",

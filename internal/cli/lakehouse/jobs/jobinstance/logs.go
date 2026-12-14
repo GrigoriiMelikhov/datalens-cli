@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -15,7 +16,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const logRequestTimeout = 30 * time.Second
+const requestTimeout = 30 * time.Second
 
 func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var instanceID, from string
@@ -79,37 +80,62 @@ func printAvailableLogs(
 	ctx := cmd.Context()
 	writer := logOutput{Writer: *session.Output}
 	writer.Err = cmd.ErrOrStderr()
-	continuation, readErr := readAvailableLogs(ctx, session.Client, instanceID, offset, &writer)
+	reader := logReader{client: session.Client, instanceID: instanceID, offset: offset}
+	readErr := reader.read(ctx, &writer)
 	if finishErr := writer.finish(ctx, readErr); finishErr != nil {
 		return finishErr
+	}
+	var continuation *logContinuation
+	if !reader.finished && reader.offset > offset {
+		continuation = &logContinuation{LastOffset: reader.offset - 1, NextOffset: reader.offset}
 	}
 	return writer.writeSummary(continuation)
 }
 
-func readAvailableLogs(
-	ctx context.Context,
-	client api.LakehouseClient,
-	instanceID string,
-	offset int64,
-	writer *logOutput,
-) (*logContinuation, error) {
-	var continuation *logContinuation
-	for {
-		batch, err := readLogBatch(ctx, client, instanceID, offset)
+type logReader struct {
+	client     api.LakehouseClient
+	instanceID string
+	offset     int64
+	follow     bool
+	finished   bool
+}
+
+func (reader *logReader) read(ctx context.Context, writer *logOutput) error {
+	for !reader.finished {
+		batch, err := reader.nextBatch(ctx)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := writer.writeRecords(ctx, batch.Records); err != nil {
-			return nil, err
+			return err
 		}
-		if batch.Finished {
-			return nil, context.Cause(ctx)
+		// The API supplies one offset per batch. Only advance after all its records are written.
+		if len(batch.Records) > 0 && batch.LastOffset < math.MaxInt64 {
+			reader.offset = batch.LastOffset + 1
 		}
-		if len(batch.Records) == 0 {
-			return continuation, context.Cause(ctx)
+		reader.finished = batch.Finished
+		if len(batch.Records) == 0 && !reader.follow {
+			break
 		}
-		offset = batch.LastOffset + 1
-		continuation = &logContinuation{LastOffset: batch.LastOffset, NextOffset: offset}
+	}
+	return context.Cause(ctx)
+}
+
+func (reader *logReader) nextBatch(ctx context.Context) (api.JobLogBatch, error) {
+	read := func() (api.JobLogBatch, error) {
+		return readLogBatch(ctx, reader.client, reader.instanceID, reader.offset)
+	}
+	if !reader.follow {
+		return read()
+	}
+	for {
+		batch, err := jobs.RetryRead(ctx, read)
+		if err != nil || batch.Finished || len(batch.Records) != 0 {
+			return batch, err
+		}
+		if err := jobs.WaitForNextRead(ctx); err != nil {
+			return api.JobLogBatch{}, err
+		}
 	}
 }
 
@@ -122,7 +148,7 @@ func readLogBatch(
 	if err := context.Cause(ctx); err != nil {
 		return api.JobLogBatch{}, err
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, logRequestTimeout)
+	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	return client.ReadJobInstanceLogs(requestCtx, instanceID, offset)
 }
