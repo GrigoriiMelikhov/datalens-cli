@@ -638,24 +638,24 @@ func (client LakehouseClient) GetJobDownload(ctx context.Context, jobID string) 
 }
 
 type JobInstanceOutputs struct {
-	instanceID string
-	files      []JobFile
-	failed     int
-	decodeErr  error
+	instanceID      string
+	files           []JobFile
+	FailedFileCount int
+	DecodeErr       error
 }
 
 func decodeJobInstanceOutputs(id string, raw json.RawMessage) JobInstanceOutputs {
 	var response jobOutputFiles
 	result := JobInstanceOutputs{instanceID: id}
 	if err := jsonv2.Unmarshal(raw, &response); err != nil {
-		result.decodeErr = invalidLakehouseResponse(getJobInstanceAction)
+		result.DecodeErr = invalidLakehouseResponse(getJobInstanceAction)
 		return result
 	}
-	result.failed = len(response.Errors)
+	result.FailedFileCount = len(response.Errors)
 	for _, item := range response.Files {
 		var file JobFile
 		if err := jsonv2.Unmarshal(item, &file); err != nil || file.hasInvalidDownloadDescriptor() {
-			result.decodeErr = invalidLakehouseResponse(getJobInstanceAction)
+			result.DecodeErr = invalidLakehouseResponse(getJobInstanceAction)
 			continue
 		}
 		result.files = append(result.files, file)
@@ -663,13 +663,13 @@ func decodeJobInstanceOutputs(id string, raw json.RawMessage) JobInstanceOutputs
 	return result
 }
 
+func (outputs JobInstanceOutputs) HasFiles() bool {
+	return len(outputs.files) != 0
+}
+
 // DownloadLinks requests fresh URLs only after the remaining logs have been read.
-func (outputs JobInstanceOutputs) DownloadLinks(ctx context.Context, client LakehouseClient) ([]JobFileDownloadLink, int, error) {
-	links, err := client.jobInstanceDownloadLinks(ctx, outputs.instanceID, outputs.files)
-	if err != nil {
-		return nil, outputs.failed, err
-	}
-	return links, outputs.failed, outputs.decodeErr
+func (outputs JobInstanceOutputs) DownloadLinks(ctx context.Context, client LakehouseClient) ([]JobFileDownloadLink, error) {
+	return client.jobInstanceDownloadLinks(ctx, outputs.instanceID, outputs.files)
 }
 
 // GetJobInstanceFileDownloadLinks returns links for saved outputs and any requested logs or diagnostics.

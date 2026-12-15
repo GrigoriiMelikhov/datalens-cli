@@ -1,6 +1,8 @@
 package cli_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -8,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
@@ -272,6 +276,146 @@ func TestLakehouseAttachSkipsDownloadsOnLogError(t *testing.T) {
 	if got.code == 0 || !strings.Contains(got.stderr, "Resume with:") {
 		t.Fatalf("result=%#v", got)
 	}
+}
+
+func TestLakehouseSkippedDownloadsKeepBudget(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("existing", []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var links []string
+	for _, name := range []string{"existing", ".hidden", "unavailable", "fresh"} {
+		file := jobDownloadDescriptor(name, "", "NONE", []byte("x"))
+		file = strings.Replace(file, `"sizeBytes":"1"`, `"sizeBytes":"629145600"`, 1)
+		path := "/" + name
+		if name == "unavailable" {
+			path = ""
+		}
+		links = append(links, instanceFileLink(file, path))
+	}
+	var paths []string
+	body := `{"outputFiles":[` + strings.Join(links, ",") + `]}`
+	opts := automaticExecuteOptions(t, false, body, func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		return jobHTTPResponse(403, ""), nil
+	})
+	got := execute(t.Context(), opts, executeJobArgs()...)
+	if got.code != 0 || strings.Join(paths, ",") != "/fresh" || strings.Contains(got.stdout, "1 GiB") {
+		t.Fatalf("got=%#v paths=%v", got, paths)
+	}
+	assertSavedResult(t, "existing", "original")
+}
+
+func TestLakehouseFailedExtractionCanBeRetried(t *testing.T) {
+	t.Chdir(t.TempDir())
+	// A conflicting second entry fails after the first file has been extracted.
+	got := downloadReport(t, conflictingReport(t))
+	if got.code != 0 || !strings.Contains(got.stdout, "extraction failed") {
+		t.Fatalf("expected extraction warning: %#v", got)
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("incomplete output left behind: %v, %v", entries, err)
+	}
+	got = downloadReport(t, makeJobZip(t, "report/data", "complete"))
+	if got.code != 0 || !strings.Contains(got.stdout, "Downloaded 1") {
+		t.Fatalf("retry failed: %#v", got)
+	}
+	assertSavedResult(t, "report/data", "complete")
+}
+
+func TestLakehouseArchivePreservesConcurrentDestination(t *testing.T) {
+	for _, entry := range []string{"report", "report/data"} {
+		t.Run(entry, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			archive := makeJobZip(t, entry, "remote")
+			file := jobDownloadDescriptor("report", "", "ZIP", archive)
+			body := `{"outputFiles":[` + instanceFileLink(file, "/report") + `]}`
+			opts := automaticExecuteOptions(t, false, body, func(*http.Request) (*http.Response, error) {
+				if err := os.WriteFile("report", []byte("local"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				return jobHTTPResponse(200, string(archive)), nil
+			})
+			got := execute(t.Context(), opts, executeJobArgs()...)
+			if got.code != 0 || !strings.Contains(got.stdout, "Warning:") {
+				t.Fatalf("result=%#v", got)
+			}
+			assertSavedResult(t, "report", "local")
+		})
+	}
+}
+
+func TestLakehouseAttachRetriesDownloadLinks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		file := jobDownloadDescriptor("report", "", "NONE", []byte("report"))
+		manifest := strings.NewReplacer(
+			`"EXECUTING"`, `"SUCCESS"`, `"outputFiles":[]`, `"outputFiles":[`+file+`]`,
+		).Replace(jobInstanceResponse)
+		opts := mockJobInstanceDownloads(t, manifest, []string{file}, instanceFilesReply(instanceFileLink(file, "/report")),
+			func(*http.Request) (*http.Response, error) { return jobHTTPResponse(200, "report"), nil })
+		opts = withAttachLogs(t, opts, logRecord("OUT", "tail"))
+		opts.Transport = retryDownloadLinks(t, opts.Transport)
+		got := execute(t.Context(), opts, jobInstanceArgs("attach", "--job-instance-id=instance-1", "--offset=43", "--format=json")...)
+		if got.code != 0 || strings.Contains(got.stderr, "warnings") {
+			t.Fatalf("result=%#v", got)
+		}
+		assertSavedResult(t, "report", "report")
+	})
+}
+
+func downloadReport(t *testing.T, archive []byte) execution {
+	t.Helper()
+	file := jobDownloadDescriptor("report", "", "ZIP", archive)
+	body := `{"outputFiles":[` + instanceFileLink(file, "/report") + `]}`
+	opts := automaticExecuteOptions(t, false, body, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(200, string(archive)), nil
+	})
+	return execute(t.Context(), opts, executeJobArgs()...)
+}
+
+func conflictingReport(t *testing.T) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	archive := zip.NewWriter(&data)
+	for _, name := range []string{"report/data", "report/data/other"} {
+		entry, err := archive.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte("row")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return data.Bytes()
+}
+
+func retryDownloadLinks(t *testing.T, transport http.RoundTripper) http.RoundTripper {
+	t.Helper()
+	var attempts int
+	var throttled time.Time
+	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/rpc/downloadLakehouseJobInstanceFiles" {
+			attempts++
+			switch attempts {
+			case 1:
+				return jobHTTPResponse(503, "{}"), nil
+			case 2:
+				throttled = time.Now()
+				response := jobHTTPResponse(429, "{}")
+				response.Header = http.Header{"Retry-After": {"7"}}
+				return response, nil
+			case 3:
+				if time.Since(throttled) < 7*time.Second {
+					t.Error("ignored Retry-After")
+				}
+			}
+		}
+		return transport.RoundTrip(r)
+	})
 }
 
 func withAttachLogs(

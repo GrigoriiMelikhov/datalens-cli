@@ -70,7 +70,14 @@ func runExecuteJob(
 	if err != nil {
 		return err
 	}
-	defer session.logs.closeFiles()
+	return session.logs.finishRun(session.startExecution(cmd, request, file))
+}
+
+func (session runSession) startExecution(
+	cmd *cobra.Command,
+	request api.ExecuteJobRequest,
+	file *executionOutput,
+) error {
 	operation, err := executeJob(cmd, session, request)
 	if err != nil {
 		return err

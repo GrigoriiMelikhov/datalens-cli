@@ -35,10 +35,9 @@ func attachCommand(
 			reader.needsResumeCommand = errors.Is(err, context.DeadlineExceeded)
 			return err
 		}
-		defer session.logs.closeFiles()
 		reader.polling = session.polling
 		reader.client = session.Client
-		return runAttach(cmd, session, reader)
+		return session.logs.finishRun(runAttach(cmd, session, reader))
 	})
 	return cmd
 }
@@ -67,8 +66,8 @@ func (session runSession) finishAttach(
 	outputs api.JobInstanceOutputs,
 	runErr error,
 ) error {
-	links, failed, linkErr := outputs.DownloadLinks(ctx, session.Client)
-	downloads, err := session.saveResults(ctx, links, failed, linkErr)
+	links, linkErr := session.downloadLinks(ctx, outputs)
+	downloads, err := session.saveResults(ctx, links, outputs.FailedFileCount, errors.Join(outputs.DecodeErr, linkErr))
 	if err != nil {
 		return err
 	}
@@ -81,6 +80,15 @@ func (session runSession) finishAttach(
 		Downloads     *downloadfiles.RunDownloads `json:"downloads,omitempty"`
 	}{instanceID, "SUCCESS", downloads}
 	return session.logs.reportSuccess(ctx, result, fmt.Sprintf("JobInstance %q finished with status SUCCESS.", instanceID))
+}
+
+func (session runSession) downloadLinks(ctx context.Context, outputs api.JobInstanceOutputs) ([]api.JobFileDownloadLink, error) {
+	if !outputs.HasFiles() {
+		return nil, nil
+	}
+	return jobs.RetryRead(ctx, session.polling, func() ([]api.JobFileDownloadLink, error) {
+		return outputs.DownloadLinks(ctx, session.Client)
+	})
 }
 
 func (reader *logReader) waitForInstance(ctx context.Context, outputs *api.JobInstanceOutputs) error {

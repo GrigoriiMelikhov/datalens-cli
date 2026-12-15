@@ -37,8 +37,7 @@ func openRunSession(
 	logs := newLogOutput(cmd, session.Output, files)
 	if files != nil {
 		if err := logs.notice(cmd.Context(), "Log directory: "+files.dir); err != nil {
-			_ = logs.closeFiles()
-			return runSession{Session: session}, err
+			return runSession{Session: session}, logs.finishRun(err)
 		}
 	}
 	return runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}, nil
@@ -68,6 +67,20 @@ func newLogOutput(
 		logs.noticeStream = logs.Err
 	}
 	return logs
+}
+
+// The root command reports the error on stderr. Record it once, even if
+// submission failed before the CLI received a JobInstance ID.
+func (writer *logOutput) finishRun(runErr error) error {
+	if writer.files == nil {
+		return runErr
+	}
+	if runErr != nil {
+		_ = writer.files.message(runErr.Error())
+		_ = writer.closeFiles()
+		return runErr
+	}
+	return writer.closeFiles()
 }
 
 func (writer *logOutput) closeFiles() error {

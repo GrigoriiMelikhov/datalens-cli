@@ -33,10 +33,9 @@ func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *c
 		if err != nil {
 			return err
 		}
-		defer session.logs.closeFiles()
 		reader.polling = session.polling
 		reader.client = session.Client
-		return printAvailableLogs(cmd, session, reader)
+		return session.logs.finishRun(printAvailableLogs(cmd, session, reader))
 	})
 	return cmd
 }

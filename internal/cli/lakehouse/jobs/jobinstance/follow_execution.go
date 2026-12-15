@@ -136,10 +136,6 @@ func (reader *logReader) reportLogFailure(
 	writer *logOutput,
 	err error,
 ) error {
-	if err != nil {
-		// The root command prints the failure to stderr once.
-		_ = writer.files.message(err.Error())
-	}
 	out.ErrorWarning = writer.ErrorWarning
 	out.ExecutionError = writer.ExecutionError
 	reader.needsResumeCommand = !reader.finished && err != nil

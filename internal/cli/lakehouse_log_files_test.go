@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func TestLakehouseLiveLogFiles(t *testing.T) {
@@ -136,6 +137,30 @@ func TestLakehouseNoLogDirectoryForAsyncOrSnapshot(t *testing.T) {
 		if got.code != 0 || len(dirs) != 0 || err != nil {
 			t.Fatalf("args=%v result=%#v dirs=%v err=%v", args, got, dirs, err)
 		}
+	}
+}
+
+func TestLakehouseExecuteLogsFailureOnce(t *testing.T) {
+	for _, step := range []string{"submit", "wait for ID", "read logs"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				opts := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/rpc/executeLakehouseJob" && step != "submit" {
+						if step == "wait for ID" {
+							return jobHTTPResponse(200, `{"id":"operation","done":false}`), nil
+						}
+						return jobHTTPResponse(200, acceptedJobExecution), nil
+					}
+					return jobHTTPResponse(403, "{}"), nil
+				}))
+				got := execute(t.Context(), opts, executeJobArgs("--log-dir="+dir)...)
+				log, err := os.ReadFile(filepath.Join(dir, "log.txt"))
+				if err != nil || got.code != 1 || strings.Count(got.stderr, "HTTP 403") != 1 || strings.Count(string(log), "HTTP 403") != 1 {
+					t.Fatalf("result=%#v log=%q err=%v", got, log, err)
+				}
+			})
+		})
 	}
 }
 
