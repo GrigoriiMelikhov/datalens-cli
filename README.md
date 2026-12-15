@@ -300,7 +300,7 @@ If more logs may appear, the command prints the last received offset and the off
 datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID --offset=43
 ```
 
-In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. It keeps spaces and line breaks as written by the program. Records from log files and records with no recognized stream go to stderr along with CLI messages.
+In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. The CLI adds a newline to each record that does not already end in one. It preserves spaces and existing line breaks. Records from log files and records with no recognized stream go to stderr along with CLI messages.
 
 With `--format=json`, the CLI writes all records to stdout as one JSON array in the order received. Each record stores the message as a list of bytes in `content.data`. For example, `[79,75,10]` represents `OK` followed by a newline. When there is a continuation, stderr contains the two offsets as JSON, such as `{"lastOffset":"42","nextOffset":"43"}`.
 

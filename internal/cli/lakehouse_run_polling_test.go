@@ -296,7 +296,7 @@ func TestLakehouseLogsRetryFromSafeOffset(t *testing.T) {
 				t.Fatalf("result=%#v, calls=%d", got, calls)
 			}
 			if format == "text" {
-				if got.stdout != "ok" || !strings.Contains(got.stderr, "--offset=43") || !strings.Contains(got.stderr, "HTTP 429") {
+				if got.stdout != "ok\n" || !strings.Contains(got.stderr, "--offset=43") || !strings.Contains(got.stderr, "HTTP 429") {
 					t.Fatalf("result=%#v", got)
 				}
 			} else {
@@ -351,7 +351,7 @@ func TestLakehouseLogsLimitsFastPages(t *testing.T) {
 			return 200, logBatch(fmt.Sprint(calls), calls == 61, logRecord("OUT", "x"))
 		})
 		got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag)...)
-		if got.code != 0 || got.stdout != strings.Repeat("x", 61) || time.Since(start) < time.Minute {
+		if got.code != 0 || got.stdout != strings.Repeat("x\n", 61) || time.Since(start) < time.Minute {
 			t.Fatalf("elapsed=%s result=%#v", time.Since(start), got)
 		}
 	})

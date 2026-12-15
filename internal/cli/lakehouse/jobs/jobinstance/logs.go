@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -67,7 +66,6 @@ type logOutput struct {
 	output.Writer
 	jsonArrayStarted   bool
 	remainingJSONBytes int
-	stderrNeedsNewline bool
 }
 
 type logContinuation struct {
@@ -178,13 +176,15 @@ func (writer *logOutput) write(ctx context.Context, record api.JobLogRecord) err
 	if writer.Format == "json" {
 		return writer.writeJSON(ctx, record.JSON)
 	}
+	line := record.Content
+	if !bytes.HasSuffix(line, []byte("\n")) {
+		line = append(line, '\n')
+	}
 	if record.Stream == "OUT" {
-		_, err := output.WriteContext(ctx, writer.Out, record.Content)
+		_, err := output.WriteContext(ctx, writer.Out, line)
 		return err
 	}
-	writer.stderrMu.Lock()
-	defer writer.stderrMu.Unlock()
-	return writer.writeStderr(ctx, record.Content)
+	return writer.writeStderr(ctx, line)
 }
 
 func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) error {
@@ -210,18 +210,15 @@ func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) err
 const logCleanupTimeout = 100 * time.Millisecond
 
 func (writer *logOutput) finish(ctx context.Context, readErr error) error {
+	if writer.Format != "json" {
+		return readErr
+	}
 	if readErr == nil {
-		if writer.Format == "json" {
-			return writer.finishJSONArray(ctx)
-		}
-		return nil
+		return writer.finishJSONArray(ctx)
 	}
 	// Best effort only. Preserve the read error even if the final write fails.
 	closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), logCleanupTimeout)
 	defer cancel()
-	if writer.stderrNeedsNewline {
-		_, _ = output.WriteContext(closing, writer.Err, []byte("\n"))
-	}
 	if writer.canCloseInterruptedJSON(closing, readErr) {
 		_, _ = writer.closeJSONArray(closing)
 	}
@@ -229,9 +226,6 @@ func (writer *logOutput) finish(ctx context.Context, readErr error) error {
 }
 
 func (writer *logOutput) canCloseInterruptedJSON(ctx context.Context, readErr error) bool {
-	if writer.Format != "json" {
-		return false
-	}
 	if pending, ok := errors.AsType[*output.PendingWrite](readErr); ok {
 		result := pending.Wait(ctx)
 		return result != nil && result.Err == nil && result.BytesWritten > 0 && result.BytesWritten == writer.remainingJSONBytes
@@ -266,11 +260,6 @@ func (writer *logOutput) closeJSONArray(ctx context.Context) (int, error) {
 }
 
 func (writer *logOutput) writeSummary(continuation *logContinuation) error {
-	if writer.stderrNeedsNewline && (continuation != nil || writer.Diagnostics != nil) {
-		if _, err := io.WriteString(writer.Err, "\n"); err != nil {
-			return err
-		}
-	}
 	if continuation == nil {
 		return writer.WriteDiagnostics()
 	}

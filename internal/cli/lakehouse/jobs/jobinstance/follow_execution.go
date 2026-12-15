@@ -115,19 +115,13 @@ func watchExecution(
 
 	executionDone := reader.startStatusCheck(ctx, stop, waitForResult)
 	readErr := reader.read(ctx, writer)
-	if writer.Format == "json" {
-		// The array belongs to the log stream. Close it before waiting for the run status.
-		readErr = writer.finish(ctx, readErr)
-	}
+	// Close the JSON array before waiting for the run status.
+	readErr = writer.finish(ctx, readErr)
 	if readErr != nil {
 		stop(readErr)
 	}
 	runErr := <-executionDone
-	result := combineExecutionErrors(&writer.Writer, readErr, runErr)
-	if writer.Format == "json" {
-		return result
-	}
-	return writer.finish(parent, result)
+	return combineExecutionErrors(&writer.Writer, readErr, runErr)
 }
 
 func (reader *logReader) startStatusCheck(
@@ -224,11 +218,6 @@ func executionFailure(err error) *output.Error {
 }
 
 func (writer *logOutput) reportSuccess(result any, message string) error {
-	if writer.stderrNeedsNewline {
-		if _, err := fmt.Fprintln(writer.Err); err != nil {
-			return err
-		}
-	}
 	writer.Out = writer.Err
 	return writer.Result(result, message)
 }

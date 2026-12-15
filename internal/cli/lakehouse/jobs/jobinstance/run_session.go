@@ -42,18 +42,12 @@ func (writer *logOutput) notice(ctx context.Context, message string) {
 	if writer.Format != "text" {
 		return
 	}
-	writer.stderrMu.Lock()
-	defer writer.stderrMu.Unlock()
-	if writer.stderrNeedsNewline {
-		message = "\n" + message
-	}
 	_ = writer.writeStderr(ctx, []byte(message+"\n"))
 }
 
 func (writer *logOutput) writeStderr(ctx context.Context, data []byte) error {
+	writer.stderrMu.Lock()
+	defer writer.stderrMu.Unlock()
 	_, err := output.WriteContext(ctx, writer.Err, data)
-	if err == nil && len(data) > 0 {
-		writer.stderrNeedsNewline = data[len(data)-1] != '\n'
-	}
 	return err
 }

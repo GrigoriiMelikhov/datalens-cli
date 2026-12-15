@@ -38,7 +38,7 @@ func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
 		start := time.Now()
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=042")...)
 		const want = "tail\nJobInstance \"instance\" finished with status SUCCESS.\n"
-		if got.code != 0 || got.stdout != "samesame" || got.stderr != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
+		if got.code != 0 || got.stdout != "same\nsame\n" || got.stderr != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
 			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 	})
@@ -123,7 +123,7 @@ func TestLakehouseAttachFailureWithoutFinalMarker(t *testing.T) {
 			return jobHTTPResponse(200, logBatch("0", false)), nil
 		})
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--timeout=12s")...)
-		if got.code != 1 || got.stdout != "before" || !strings.Contains(got.stderr, "status ERROR") ||
+		if got.code != 1 || got.stdout != "before\n" || !strings.Contains(got.stderr, "status ERROR") ||
 			!strings.Contains(got.stderr, "Logs may be incomplete") || !strings.Contains(got.stderr, "--offset=11") ||
 			strings.Contains(got.stderr, "timed out") || polls != 2 {
 			t.Fatalf("got=%#v reads=%d polls=%d", got, reads, polls)
@@ -150,7 +150,7 @@ func TestLakehouseAttachAcceptsExecuteResumeCommand(t *testing.T) {
 	}))
 	first := execute(ctx, options, executeJobArgs("--profile=jobs")...)
 	_, hint, ok := strings.Cut(first.stderr, "Resume with:\n")
-	if first.code != 130 || first.stdout != "first" || !ok {
+	if first.code != 130 || first.stdout != "first\n" || !ok {
 		t.Fatalf("execute=%#v", first)
 	}
 	options = attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState("SUCCESS"), nil },
@@ -161,7 +161,7 @@ func TestLakehouseAttachAcceptsExecuteResumeCommand(t *testing.T) {
 			return jobHTTPResponse(200, logBatch("44", true, logRecord("OUT", "second"))), nil
 		})
 	second := execute(t.Context(), options, strings.Fields(hint)[1:]...)
-	if second.code != 0 || second.stdout != "second" || !strings.Contains(second.stderr, "SUCCESS") {
+	if second.code != 0 || second.stdout != "second\n" || !strings.Contains(second.stderr, "SUCCESS") {
 		t.Fatalf("attach=%#v", second)
 	}
 }

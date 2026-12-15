@@ -51,7 +51,7 @@ func TestLakehouseExecuteWaitsForFinalLogs(t *testing.T) {
 		}))
 		start := time.Now()
 		got := execute(t.Context(), options, executeJobArgs()...)
-		if got.code != 0 || got.stdout != "samesame" || reads != 4 || polls != 2 || time.Since(start) != 9*time.Second {
+		if got.code != 0 || got.stdout != "same\nsame\n" || reads != 4 || polls != 2 || time.Since(start) != 9*time.Second {
 			t.Fatalf("result=%#v, reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 		const want = "Waiting for JobInstance ID (operation \"operation\").\nStarted JobInstance \"instance\" (operation ID: \"operation\").\ntail\nJobInstance \"instance\" completed successfully.\n"
@@ -180,7 +180,7 @@ func TestLakehouseExecuteResumeReplaysPartiallyWrittenBatch(t *testing.T) {
 	options.Out = probeLogWriter{write: func(_ context.Context, data []byte) (int, error) { cancel(); return stdout.Write(data) }}
 	options.Err = &stderr
 	code := cli.Execute(ctx, executeJobArgs(), options)
-	if code != 130 || stdout.String() != "one" || !strings.Contains(stderr.String(), "attach --profile=jobs --job-instance-id=instance --offset=0\n") {
+	if code != 130 || stdout.String() != "one\n" || !strings.Contains(stderr.String(), "attach --profile=jobs --job-instance-id=instance --offset=0\n") {
 		t.Fatalf("exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 }

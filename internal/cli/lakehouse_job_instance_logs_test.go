@@ -21,7 +21,29 @@ import (
 const jobLogsPath = "/rpc/readLakehouseJobInstanceLogs"
 const logInstanceFlag = "--job-instance-id=instance"
 
-func TestLakehouseLogsReadsHTTPBatchesAndPreservesBytes(t *testing.T) {
+func TestLakehouseLogsAddsMissingLineBreaksOnlyInText(t *testing.T) {
+	metrics := strings.Replace(logRecord("ERR", "cpu\t12%\n"),
+		`"source":"standardStream","standardStream":"ERR"`, `"source":"filePath","filePath":".docker_stats.tsv"`, 1)
+	records := []string{
+		logRecord("OUT", "first"), logRecord("OUT", "second"),
+		logRecord("OUT", "third\r\n"), logRecord("ERR", "warning"),
+		metrics, logRecord("ERR", "last\n\n"),
+	}
+	options := logOptions(t, func(string) (int, string) {
+		return 200, logBatch("5", true, records...)
+	})
+	got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag)...)
+	if got.code != 0 || got.stdout != "first\nsecond\nthird\r\n" || got.stderr != "warning\ncpu\t12%\nlast\n\n" {
+		t.Fatalf("unexpected text output: %#v", got)
+	}
+	got = execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--format=json")...)
+	if got.code != 0 || got.stderr != "" {
+		t.Fatalf("unexpected JSON output: %#v", got)
+	}
+	assertLogsJSON(t, got.stdout, "["+strings.Join(records, ",")+"]")
+}
+
+func TestLakehouseLogsReadsHTTPBatchesAndPreservesContent(t *testing.T) {
 	message := "  начало <%>&\n\n"
 	tail := strings.Repeat("x", 70<<10) + "\x00\xff\x1b[31m "
 	stdoutLog := logRecord("OUT", message)
@@ -53,7 +75,7 @@ func TestLakehouseLogsReadsHTTPBatchesAndPreservesBytes(t *testing.T) {
 	defer server.Close()
 	options := mockJobOptions(t, server.URL, nil, server.Client().Transport)
 	result := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag)...)
-	if result.code != 0 || result.stdout != message+message+tail || result.stderr != "  stderr\nsystem" || len(requests) != 2 {
+	if result.code != 0 || result.stdout != message+message+"\n"+tail+"\n" || result.stderr != "  stderr\nsystem\n" || len(requests) != 2 {
 		t.Fatalf("exit=%d, stdout length=%d, stderr=%q, requests=%d", result.code, len(result.stdout), result.stderr, len(requests))
 	}
 	if first, second := <-requests, <-requests; first != "" || second != "3" {
@@ -83,7 +105,7 @@ func TestLakehouseLogsReportsLastOffsetOnlyForUnfinishedJournal(t *testing.T) {
 		wantStderr string
 	}{
 		{"paused", false, "warning\nLast offset: 42. Continue with --offset=43.\n"},
-		{"finished", true, "warning"},
+		{"finished", true, "warning\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -92,7 +114,7 @@ func TestLakehouseLogsReportsLastOffsetOnlyForUnfinishedJournal(t *testing.T) {
 				case "40":
 					return 200, logBatch("42", false, logRecord("ERR", "warning"), logRecord("OUT", "checkpoint"))
 				case "43":
-					if stdout.String() != "checkpoint" || stderr.String() != "warning" {
+					if stdout.String() != "checkpoint\n" || stderr.String() != "warning\n" {
 						t.Fatal("requested the next batch before printing the first")
 					}
 					return 200, logBatch("0", test.finished)
@@ -103,7 +125,7 @@ func TestLakehouseLogsReportsLastOffsetOnlyForUnfinishedJournal(t *testing.T) {
 			})
 			options.Out, options.Err = &stdout, &stderr
 			code := cli.Execute(t.Context(), jobInstanceArgs("logs", logInstanceFlag, "--offset=40"), options)
-			if code != 0 || stdout.String() != "checkpoint" || stderr.String() != test.wantStderr {
+			if code != 0 || stdout.String() != "checkpoint\n" || stderr.String() != test.wantStderr {
 				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 			}
 		})
@@ -321,7 +343,7 @@ func TestLakehouseLogsKeepsUnrecognizedStreamBytes(t *testing.T) {
 		return 200, logBatch("0", true, entry)
 	})
 	got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag)...)
-	if got.code != 0 || got.stdout != "" || got.stderr != "unknown" {
+	if got.code != 0 || got.stdout != "" || got.stderr != "unknown\n" {
 		t.Fatalf("unexpected result %#v", got)
 	}
 }
@@ -524,7 +546,7 @@ func TestLakehouseLogsMaximumIDAndOffset(t *testing.T) {
 	options := mockJobInstanceRead(t, "readLakehouseJobInstanceLogs",
 		map[string]any{"jobInstanceId": id, "offset": offset}, 200, logBatch(offset, true, entry))
 	got := execute(t.Context(), options, jobInstanceArgs("logs", "--job-instance-id="+id, "--offset="+offset)...)
-	if got.code != 0 || got.stdout != "" || got.stderr != "A" {
+	if got.code != 0 || got.stdout != "" || got.stderr != "A\n" {
 		t.Fatalf("unexpected result %#v", got)
 	}
 }
