@@ -13,6 +13,16 @@ func canDownload(err error) bool {
 	return err == nil || executionFailure(err) != nil
 }
 
+// A timeout or interrupt can stop the download after the job already failed.
+// Keep that outcome alongside the command error, just as for a log read error.
+func (session runSession) resultError(runErr, downloadErr error) error {
+	if downloadErr == nil {
+		return runErr
+	}
+	session.Output.ExecutionError = executionFailure(runErr)
+	return downloadErr
+}
+
 func (session runSession) saveResults(
 	ctx context.Context,
 	links []api.JobFileDownloadLink,

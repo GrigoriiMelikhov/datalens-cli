@@ -35,12 +35,13 @@ func openRunSession(
 		return runSession{Session: session}, err
 	}
 	logs := newLogOutput(cmd, session.Output, files)
+	run := runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}
 	if files != nil {
 		if err := logs.notice(cmd.Context(), "Log directory: "+files.dir); err != nil {
-			return runSession{Session: session}, logs.finishRun(err)
+			return run, run.finishRun(err)
 		}
 	}
-	return runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}, nil
+	return run, nil
 }
 
 func authenticateRun(
@@ -71,16 +72,19 @@ func newLogOutput(
 
 // The root command reports the error on stderr. Record it once, even if
 // submission failed before the CLI received a JobInstance ID.
-func (writer *logOutput) finishRun(runErr error) error {
-	if writer.files == nil {
+func (session runSession) finishRun(runErr error) error {
+	if session.logs.files == nil {
 		return runErr
 	}
-	if runErr != nil {
-		_ = writer.files.message(runErr.Error())
-		_ = writer.closeFiles()
-		return runErr
+	if runErr == nil {
+		return session.logs.closeFiles()
 	}
-	return writer.closeFiles()
+	if failure := session.Output.ExecutionError; failure != nil {
+		_ = session.logs.files.message(failure.Error())
+	}
+	_ = session.logs.files.message(session.Output.FailureMessage(runErr))
+	_ = session.logs.closeFiles()
+	return runErr
 }
 
 func (writer *logOutput) closeFiles() error {

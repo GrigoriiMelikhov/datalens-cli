@@ -286,7 +286,7 @@ If a request keeps timing out, `API_REQUEST_TIMEOUT` names the affected API call
 
 In text mode, synchronous `execute` and `attach` report retries on stdout. `instances logs` and `execute --async` send these notices to stderr to keep stdout available for log records and execution IDs. With `--format=json --debug`, diagnostics are part of the JSON result. When `logs` has no continuation or `execute --async` saves the IDs to a file, stderr contains a JSON object with just the `diagnostics` field. If a timeout interrupts this write, check the exit code. The CLI avoids appending a second JSON object to stderr.
 
-The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
+The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Synchronous `execute` also records this key and retry instructions in `log.txt`. Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
 
 ### Automatic result downloads
 
@@ -296,7 +296,14 @@ After the run and log reading finish, synchronous `execute` and `instances attac
 
 Files are downloaded smallest first, up to 1 GiB in total. The CLI verifies the size and SHA-256 of each download. When Lakehouse compresses an output directory as a ZIP archive, the CLI extracts it at the declared path. The combined size of extracted and uncompressed files is also limited to 1 GiB.
 
-The CLI skips existing destinations, hidden paths and symlink directories. It warns about skipped files and download failures without changing the program outcome. To retrieve files separately, use `instances download-files --output-dir=DIR`. With `--format=json`, stdout remains the log array and the success summary on stderr includes `downloads.files` and `downloads.warnings` when applicable.
+> [!WARNING]
+> Synchronous `execute` and `instances attach` **replace existing regular files without prompting**, including files edited while the download is in progress. The CLI writes to a temporary location and replaces the destination only after size and SHA-256 verification. A failed transfer leaves the local file intact.
+
+The CLI skips hidden paths, symlinks and existing destinations for ZIP extraction. If Object Storage sends no data for 30 seconds, the CLI warns and moves on to the next file. Each new chunk resets this timer. The timer does not limit job execution or local ZIP extraction.
+
+If `--timeout` or an interruption stops a download after the job has failed, stderr and `log.txt` report both failures. With `--format=json`, `error` describes the interruption and `executionError` contains the job failure.
+
+Skipped files and download failures produce warnings and leave the program outcome unchanged. To retrieve files separately, use `instances download-files --output-dir=DIR`. With `--format=json`, stdout remains the log array and the success summary on stderr includes `downloads.files` and `downloads.warnings` when applicable.
 
 ### Get and list Lakehouse JobInstances
 

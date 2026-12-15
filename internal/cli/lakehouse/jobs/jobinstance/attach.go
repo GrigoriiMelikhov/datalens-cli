@@ -37,7 +37,7 @@ func attachCommand(
 		}
 		reader.polling = session.polling
 		reader.client = session.Client
-		return session.logs.finishRun(runAttach(cmd, session, reader))
+		return session.finishRun(runAttach(cmd, session, reader))
 	})
 	return cmd
 }
@@ -68,11 +68,8 @@ func (session runSession) finishAttach(
 ) error {
 	links, linkErr := session.downloadLinks(ctx, outputs)
 	downloads, err := session.saveResults(ctx, links, outputs.FailedFileCount, errors.Join(outputs.DecodeErr, linkErr))
-	if err != nil {
-		return err
-	}
-	if runErr != nil {
-		return runErr
+	if failure := session.resultError(runErr, err); failure != nil {
+		return failure
 	}
 	result := struct {
 		JobInstanceID string                      `json:"jobInstanceId"`

@@ -206,6 +206,15 @@ func (w Writer) Failure(failure *Error) error {
 	return errors.New("output format must be text or json")
 }
 
+// FailureMessage includes the same identifiers and retry guidance as stderr.
+func (w Writer) FailureMessage(err error) string {
+	failure, ok := errors.AsType[*Error](err)
+	if !ok {
+		failure = &Error{Message: err.Error()}
+	}
+	return w.withFailureContext(failure).Error()
+}
+
 func (w Writer) withFailureContext(failure *Error) *Error {
 	if w.ErrorOperationID == "" && w.ErrorJobInstanceID == "" && w.ErrorIdempotencyKey == "" && w.ErrorNextOffset == nil {
 		return failure

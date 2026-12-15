@@ -7,18 +7,21 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 )
 
 const automaticDownloadLimit int64 = 1 << 30
+const automaticDownloadIdleTimeout = 30 * time.Second
 
 type RunDownloads struct {
 	Files    []string `json:"files,omitempty"`
@@ -75,8 +78,8 @@ func (downloads *automaticDownloader) saveOne(ctx context.Context, link api.JobF
 		downloads.results.warn(file, "invalid or unavailable download")
 		return
 	}
-	if !automaticDestination(downloads.root, transfer.relativePath) {
-		downloads.results.warn(file, "destination already exists or is unsafe")
+	if !transfer.allowedDestination(downloads.root) {
+		downloads.results.warn(file, "destination is unsafe or conflicts with an existing directory or archive")
 		return
 	}
 	if !downloads.reserve(transfer) {
@@ -104,12 +107,14 @@ func automaticTransfer(link api.JobFileDownloadLink) (jobFileTransfer, bool) {
 	return jobFileTransfer{
 		relativePath: candidate.preferredPath, signedURL: candidate.signedURL,
 		sizeBytes: link.File.SizeBytes, sha256: link.File.SHA256, unpack: unpack,
+		idleTimeout: automaticDownloadIdleTimeout,
 	}, true
 }
 
 // Unlike an explicit download, this runs in the caller's current directory.
 // Do not populate hidden configuration directories or follow local symlinks.
-func automaticDestination(root *os.Root, name string) bool {
+func (transfer jobFileTransfer) allowedDestination(root *os.Root) bool {
+	name := transfer.relativePath
 	if hiddenPath(name) {
 		return false
 	}
@@ -119,8 +124,8 @@ func automaticDestination(root *os.Root, name string) bool {
 			return false
 		}
 	}
-	_, err := root.Lstat(name)
-	return os.IsNotExist(err)
+	info, err := root.Lstat(name)
+	return os.IsNotExist(err) || (err == nil && !transfer.unpack && info.Mode().IsRegular())
 }
 
 func hiddenPath(name string) bool {
@@ -150,12 +155,10 @@ func (downloads *automaticDownloader) saveTransfer(
 	file api.JobFile,
 	transfer jobFileTransfer,
 ) {
-	var paths []string
-	var err error
-	if transfer.unpack {
-		paths, err = downloads.saveArchive(ctx, transfer)
-	} else {
-		paths, err = JobInstance.saveJobDownload(ctx, downloads.client, downloads.root, transfer, nil)
+	paths, err := downloads.saveStaged(ctx, transfer)
+	if errors.Is(err, errDownloadIdle) {
+		downloads.results.warn(file, "no data from Object Storage for "+automaticDownloadIdleTimeout.String())
+		return
 	}
 	if err != nil {
 		downloads.results.warn(file, "transfer, verification or extraction failed")
@@ -166,17 +169,17 @@ func (downloads *automaticDownloader) saveTransfer(
 	}
 }
 
-// Extract privately on the destination filesystem. A failed extraction must
-// not leave a partial directory that would prevent a later attach from retrying.
-func (downloads *automaticDownloader) saveArchive(ctx context.Context, transfer jobFileTransfer) ([]string, error) {
+// Keep the destination intact until the download and any extraction succeed.
+// A sibling staging directory keeps publication on the same filesystem.
+func (downloads *automaticDownloader) saveStaged(ctx context.Context, transfer jobFileTransfer) ([]string, error) {
 	dir := filepath.Dir(transfer.relativePath)
-	parent, err := downloads.archiveParent(dir)
+	parent, err := downloads.destinationParent(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer parent.Close()
 	transfer.relativePath = filepath.Base(transfer.relativePath)
-	paths, err := downloads.extractArchive(ctx, parent, transfer)
+	paths, err := downloads.downloadAndPublish(ctx, parent, transfer)
 	if err != nil {
 		return nil, err
 	}
@@ -186,14 +189,14 @@ func (downloads *automaticDownloader) saveArchive(ctx context.Context, transfer 
 	return paths, nil
 }
 
-func (downloads *automaticDownloader) archiveParent(dir string) (*os.Root, error) {
+func (downloads *automaticDownloader) destinationParent(dir string) (*os.Root, error) {
 	if err := downloads.root.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
 	return downloads.root.OpenRoot(dir)
 }
 
-func (downloads *automaticDownloader) extractArchive(
+func (downloads *automaticDownloader) downloadAndPublish(
 	ctx context.Context,
 	parent *os.Root,
 	transfer jobFileTransfer,
@@ -203,17 +206,17 @@ func (downloads *automaticDownloader) extractArchive(
 		return nil, err
 	}
 	defer parent.RemoveAll(temp)
-	paths, err := downloads.stageArchive(ctx, parent, temp, transfer)
+	paths, err := downloads.stageTransfer(ctx, parent, temp, transfer)
 	if err != nil {
 		return nil, err
 	}
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	return paths, publishArchive(parent, temp, transfer.relativePath)
+	return paths, transfer.publish(parent, temp)
 }
 
-func (downloads *automaticDownloader) stageArchive(
+func (downloads *automaticDownloader) stageTransfer(
 	ctx context.Context,
 	parent *os.Root,
 	temp string,
@@ -224,16 +227,22 @@ func (downloads *automaticDownloader) stageArchive(
 		return nil, err
 	}
 	defer stage.Close()
-	restoration := &jobRestoration{files: make(map[string]*restoredJobFile), checkArchive: downloads.checkArchive}
+	var restoration *jobRestoration
+	if transfer.unpack {
+		restoration = &jobRestoration{files: make(map[string]*restoredJobFile), checkArchive: downloads.checkArchive}
+	}
 	return JobInstance.saveJobDownload(ctx, downloads.client, stage, transfer, restoration)
 }
 
-func publishArchive(
-	parent *os.Root,
-	temp string,
-	name string,
-) error {
+func (transfer jobFileTransfer) publish(parent *os.Root, temp string) error {
+	name := transfer.relativePath
 	source := filepath.Join(temp, name)
+	if !transfer.allowedDestination(parent) {
+		return os.ErrExist
+	}
+	if !transfer.unpack {
+		return parent.Rename(source, name)
+	}
 	info, err := parent.Lstat(source)
 	if err != nil {
 		return err

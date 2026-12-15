@@ -73,7 +73,7 @@ func TestLakehouseExecuteBestEffortDownloads(t *testing.T) {
 		return jobHTTPResponse(200, "ok"), nil
 	})
 	got := execute(t.Context(), opts, executeJobArgs()...)
-	if got.code != 0 || strings.Join(paths, ",") != "/ok,/failed,/bad-digest" || got.stderr != "" ||
+	if got.code != 0 || strings.Join(paths, ",") != "/ok,/failed,/existing,/bad-digest" || got.stderr != "" ||
 		!strings.Contains(got.stdout, "Downloaded 1 output file(s)") ||
 		!strings.Contains(got.stdout, "1 GiB") || !strings.Contains(got.stdout, "could not save 1") || strings.Contains(got.stdout, "signed-secret") {
 		t.Fatalf("result=%#v paths=%v", got, paths)
@@ -280,7 +280,7 @@ func TestLakehouseAttachSkipsDownloadsOnLogError(t *testing.T) {
 
 func TestLakehouseSkippedDownloadsKeepBudget(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := os.WriteFile("existing", []byte("original"), 0600); err != nil {
+	if err := os.Mkdir("existing", 0700); err != nil {
 		t.Fatal(err)
 	}
 	var links []string
@@ -303,7 +303,9 @@ func TestLakehouseSkippedDownloadsKeepBudget(t *testing.T) {
 	if got.code != 0 || strings.Join(paths, ",") != "/fresh" || strings.Contains(got.stdout, "1 GiB") {
 		t.Fatalf("got=%#v paths=%v", got, paths)
 	}
-	assertSavedResult(t, "existing", "original")
+	if info, err := os.Stat("existing"); err != nil || !info.IsDir() {
+		t.Fatalf("existing directory changed: %v", err)
+	}
 }
 
 func TestLakehouseFailedExtractionCanBeRetried(t *testing.T) {

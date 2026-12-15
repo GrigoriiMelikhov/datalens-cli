@@ -46,11 +46,8 @@ func (session runSession) finishExecution(
 ) error {
 	links, failed, linkErr := operation.ExecutionFiles()
 	downloads, err := session.saveResults(ctx, links, failed, linkErr)
-	if err != nil {
-		return err
-	}
-	if runErr != nil {
-		return runErr
+	if failure := session.resultError(runErr, err); failure != nil {
+		return failure
 	}
 	result := struct {
 		executionIDs

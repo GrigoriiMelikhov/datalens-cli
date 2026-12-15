@@ -70,7 +70,7 @@ func runExecuteJob(
 	if err != nil {
 		return err
 	}
-	return session.logs.finishRun(session.startExecution(cmd, request, file))
+	return session.finishRun(session.startExecution(cmd, request, file))
 }
 
 func (session runSession) startExecution(
