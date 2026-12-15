@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 )
@@ -75,6 +77,38 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 	}
 }
 
+func TestLakehouseExecuteRetriesHTTP2ResetBeforeHeaders(t *testing.T) {
+	keys := make(chan string, 2)
+	options := mockHTTP2JobOptions(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case keys <- assertJobIdempotencyKey(t, r, payload):
+		default:
+			t.Error("unexpected extra Execute request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(keys) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		io.WriteString(w, acceptedJobExecution)
+	})
+	got := execute(t.Context(), options, executeJobArgs("--async", "--format=json")...)
+	if got.code != 0 || len(keys) != 2 {
+		t.Fatalf("requests=%d result=%#v", len(keys), got)
+	}
+	if first, retry := <-keys, <-keys; first != retry {
+		t.Fatal("Execute changed the idempotency key after a stream reset")
+	}
+	if ids := document(t, got.stdout); ids["jobInstanceId"] != "instance" || ids["operationId"] != "operation" {
+		t.Fatalf("unexpected IDs: %v", ids)
+	}
+}
+
 func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var firstRequest []byte
@@ -94,25 +128,23 @@ func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 			}
 			assertJobIdempotencyKey(t, r, payload)
 			attempts++
+			if attempts == 1 {
+				firstRequest = data
+			} else if !bytes.Equal(data, firstRequest) {
+				t.Fatalf("Execute changed the request on attempt %d", attempts)
+			}
 			switch attempts {
 			case 1:
-				firstRequest = data
 				return jobHTTPResponse(http.StatusServiceUnavailable, `{}`), nil
 			case 2:
-				if !bytes.Equal(data, firstRequest) {
-					t.Fatal("Execute changed the request after a 503")
-				}
 				return nil, io.ErrUnexpectedEOF
 			case 3:
-				if !bytes.Equal(data, firstRequest) {
-					t.Fatal("Execute changed the accepted request after losing the response")
-				}
 				<-r.Context().Done()
 				return nil, r.Context().Err()
 			case 4:
-				if !bytes.Equal(data, firstRequest) {
-					t.Fatal("Execute changed the request after a request timeout")
-				}
+				// Exercise Winsock WSAECONNRESET on all platforms.
+				return nil, os.NewSyscallError("WSARecv", syscall.Errno(10054))
+			case 5:
 				return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
 			default:
 				t.Fatalf("unexpected Execute attempt %d", attempts)
@@ -122,7 +154,7 @@ func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 
 		result := execute(t.Context(), options, executeJobArgs("--async", "--format=json", "--arg", "epochs=5")...)
 		const want = "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n"
-		if result.code != 0 || result.stdout != want || result.stderr != "" || attempts != 4 {
+		if result.code != 0 || result.stdout != want || result.stderr != "" || attempts != 5 {
 			t.Fatalf("unexpected execution result after %d attempts: %#v", attempts, result)
 		}
 	})

@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/buildinfo"
@@ -125,25 +126,33 @@ func sendRPCRequest(transport http.RoundTripper, request *http.Request) (*http.R
 		return nil, &output.Error{
 			Code: "API_UNAVAILABLE", ExitCode: 1,
 			Message:                 "Cannot reach the DataLens API. Check the API endpoint and network connection.",
-			PermanentTransportError: !transientTransportError(err),
+			PermanentTransportError: permanentTransportError(err),
 		}
 	}
 	return response, nil
 }
 
-// Only retry known connection failures. In particular, retrying an untrusted
-// certificate or an invalid URL cannot repair the request.
-func transientTransportError(err error) bool {
-	if network, ok := errors.AsType[net.Error](err); ok && network.Timeout() {
-		return true
-	}
+// Leave unclassified transport failures to the caller's retry policy.
+// Stream resets and socket errors differ across HTTP versions and platforms.
+func permanentTransportError(err error) bool {
 	if dns, ok := errors.AsType[*net.DNSError](err); ok {
-		return dns.IsTemporary
+		return dns.IsNotFound
 	}
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
+	var address *net.AddrError
+	var invalidAddress net.InvalidAddrError
+	return errors.Is(err, http.ErrSchemeMismatch) ||
+		errors.As(err, &address) || errors.As(err, &invalidAddress) ||
+		certificateError(err)
+}
+
+func certificateError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var roots x509.SystemRootsError
+	return errors.As(err, &verification) || errors.As(err, &authority) ||
+		errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &roots)
 }
 
 func readRPCResponse(
@@ -165,11 +174,9 @@ func readRPCResponse(
 		return nil, cause
 	}
 	if err != nil {
-		// HTTP/2 can reset a response stream after successful headers without
-		// returning a socket error. Let retryable callers request it again.
 		return nil, &output.Error{
 			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
-			PermanentTransportError: resp.ProtoMajor != 2 && !transientTransportError(err),
+			PermanentTransportError: permanentTransportError(err),
 		}
 	}
 	if len(data) > maxResponseSize {

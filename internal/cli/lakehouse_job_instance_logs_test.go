@@ -85,25 +85,27 @@ func TestLakehouseLogsReadsHTTPBatchesAndPreservesContent(t *testing.T) {
 }
 
 func TestLakehouseLogsRetriesHTTP2StreamReset(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if offset := checkLogRequest(t, r); r.ProtoMajor != 2 || offset != "43" {
-			t.Errorf("protocol=%s offset=%q", r.Proto, offset)
-		}
-		if calls.Add(1) == 1 {
-			io.WriteString(w, "{")
-			w.(http.Flusher).Flush()
-			panic(http.ErrAbortHandler)
-		}
-		io.WriteString(w, logBatch("43", true, logRecord("OUT", "ok")))
-	}))
-	server.EnableHTTP2 = true
-	server.StartTLS()
-	defer server.Close()
-	options := mockJobOptions(t, server.URL, nil, server.Client().Transport)
-	got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--offset=43")...)
-	if calls.Load() != 2 || got.code != 0 || got.stdout != "ok\n" {
-		t.Fatalf("requests=%d result=%#v", calls.Load(), got)
+	for _, stage := range []string{"before headers", "after headers"} {
+		t.Run(stage, func(t *testing.T) {
+			var calls atomic.Int32
+			options := mockHTTP2JobOptions(t, func(w http.ResponseWriter, r *http.Request) {
+				if offset := checkLogRequest(t, r); offset != "43" {
+					t.Errorf("offset=%q, want 43", offset)
+				}
+				if calls.Add(1) == 1 {
+					if stage == "after headers" {
+						io.WriteString(w, "{")
+						w.(http.Flusher).Flush()
+					}
+					panic(http.ErrAbortHandler)
+				}
+				io.WriteString(w, logBatch("43", true, logRecord("OUT", "ok")))
+			})
+			got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--offset=43")...)
+			if calls.Load() != 2 || got.code != 0 || got.stdout != "ok\n" {
+				t.Fatalf("requests=%d result=%#v", calls.Load(), got)
+			}
+		})
 	}
 }
 
@@ -608,7 +610,7 @@ func TestLakehouseLogsAPIAndNetworkFailures(t *testing.T) {
 				got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--format=json")...)
 				assertFailure(t, got, test.exit, test.code)
 				wantCalls := 1
-				if test.status == 503 {
+				if test.status == 503 || test.status == 0 {
 					wantCalls = 6
 				}
 				if calls != wantCalls {
@@ -655,6 +657,20 @@ func TestLakehouseLogsMaximumIDAndOffset(t *testing.T) {
 	if got.code != 0 || got.stdout != "" || got.stderr != "A\n" {
 		t.Fatalf("unexpected result %#v", got)
 	}
+}
+
+func mockHTTP2JobOptions(t *testing.T, handler http.HandlerFunc) cli.Options {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2, got %s", r.Proto)
+		}
+		handler(w, r)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return mockJobOptions(t, server.URL, nil, server.Client().Transport)
 }
 
 func pendingDiagnosticsWriter(stderr *bytes.Buffer, scenario string) probeLogWriter {
