@@ -31,16 +31,15 @@ func (w processWriter) WriteContext(ctx context.Context, data []byte) (int, erro
 
 func (w processWriter) writeChunk(ctx context.Context, data []byte) (int, error) {
 	done := make(chan struct{})
-	var bytesWritten int
-	var writeErr error
+	var result output.WriteResult
 	go func() {
 		defer close(done)
-		bytesWritten, writeErr = w.File.Write(data)
+		result.BytesWritten, result.Err = w.File.Write(data)
 	}()
 	select {
 	case <-done:
-		return bytesWritten, writeErr
+		return result.BytesWritten, result.Err
 	case <-ctx.Done():
-		return 0, &output.PendingWrite{Cause: context.Cause(ctx), Done: done}
+		return 0, &output.PendingWrite{Cause: context.Cause(ctx), Done: done, Result: &result}
 	}
 }

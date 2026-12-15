@@ -279,8 +279,24 @@ func write(destination io.Writer, data []byte) error {
 // PendingWrite means cancellation interrupted the wait for a system write.
 // The write can still complete, so callers must not send the same bytes again.
 type PendingWrite struct {
-	Cause error
-	Done  <-chan struct{}
+	Cause  error
+	Done   <-chan struct{}
+	Result *WriteResult // Optional. Only safe to read after Done closes.
+}
+
+type WriteResult struct {
+	BytesWritten int
+	Err          error
+}
+
+// Wait returns the result of the pending chunk, or nil if its extent is unknown.
+func (w *PendingWrite) Wait(ctx context.Context) *WriteResult {
+	select {
+	case <-w.Done:
+		return w.Result
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func (w *PendingWrite) Error() string { return w.Cause.Error() }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -29,27 +30,29 @@ func TestProcessWriterStopsOnFullPipe(t *testing.T) {
 	}
 }
 
-func TestProcessWriterSignalsWhenPendingWriteEnds(t *testing.T) {
-	reader, writer, err := os.Pipe()
-	if err != nil {
+const pendingChunkSize = 4 << 20
+
+func TestProcessWriterReportsFailedPendingChunk(t *testing.T) {
+	reader, pending := pendingPipeChunk(t)
+	reader.Close()
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if result := pending.Wait(wait); result == nil || result.Err == nil || result.BytesWritten >= pendingChunkSize {
+		t.Fatalf("expected a failed pipe write, got %+v", result)
+	}
+}
+
+func TestProcessWriterReportsCompletedPendingChunk(t *testing.T) {
+	reader, pending := pendingPipeChunk(t)
+	release := time.AfterFunc(5*time.Second, func() { reader.Close() })
+	defer release.Stop()
+	if _, err := io.CopyN(io.Discard, reader, pendingChunkSize); err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
-	defer reader.Close()
-
-	// The pipe cannot accept the entire write until the reader drains it.
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err = (processWriter{writer}).writeChunk(ctx, make([]byte, 4<<20))
-	pending, ok := errors.AsType[*output.PendingWrite](err)
-	if !ok || !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected a pending write after cancellation, got %v", err)
-	}
-	reader.Close()
-	select {
-	case <-pending.Done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("write did not finish after closing the pipe")
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if result := pending.Wait(wait); result == nil || result.Err != nil || result.BytesWritten != pendingChunkSize {
+		t.Fatalf("expected a complete chunk, got %+v", result)
 	}
 }
 
@@ -68,4 +71,24 @@ func TestProcessWriterTransfersLargeOutput(t *testing.T) {
 	if err != nil || !bytes.Equal(want, got) {
 		t.Fatalf("read back %d bytes, want original content: %v", len(got), err)
 	}
+}
+
+func pendingPipeChunk(t *testing.T) (*os.File, *output.PendingWrite) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { writer.Close() })
+	t.Cleanup(func() { reader.Close() })
+
+	// The pipe cannot accept the entire write until the reader drains it.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = (processWriter{writer}).writeChunk(ctx, make([]byte, pendingChunkSize))
+	pending, ok := errors.AsType[*output.PendingWrite](err)
+	if !ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected a pending write after cancellation, got %v", err)
+	}
+	return reader, pending
 }

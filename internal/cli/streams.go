@@ -30,9 +30,12 @@ func (stream *commandStream) WriteContext(ctx context.Context, data []byte) (int
 		// Expose the same error to commands on Unix and Windows.
 		err = errors.Join(io.ErrClosedPipe, err)
 	}
-	if cause := context.Cause(ctx); bytesWritten == 0 && cause != nil && errors.Is(err, cause) {
-		// A caller with another context can still finish writing an intact prefix.
-		return bytesWritten, err
+	if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+		// A pending chunk may finish a multi-chunk record. Let the caller
+		// check its result before deciding whether cleanup can write again.
+		if _, pending := errors.AsType[*output.PendingWrite](err); bytesWritten == 0 || pending {
+			return bytesWritten, err
+		}
 	}
 	stream.err = err
 	return bytesWritten, err

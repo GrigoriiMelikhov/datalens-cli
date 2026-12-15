@@ -474,6 +474,104 @@ func TestLakehouseFollowInterruptedJSONClosing(t *testing.T) {
 	}
 }
 
+func TestLakehousePendingJSONRecord(t *testing.T) {
+	for _, command := range []string{"logs", "attach", "execute"} {
+		for _, scenario := range []string{"first", "second", "last chunk", "short", "failed", "unknown", "blocked"} {
+			t.Run(command+"/"+scenario, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					checkPendingRecord(t, command, scenario)
+				})
+			})
+		}
+	}
+}
+
+func checkPendingRecord(
+	t *testing.T,
+	command string,
+	scenario string,
+) {
+	t.Helper()
+	first, second := logRecord("OUT", "first"), logRecord("OUT", "second")
+	options := followOutputOptions(t, logBatch("1", true, first, second), nil)
+	var stdout, stderr bytes.Buffer
+	options.Err = &stderr
+	options.Out = pendingRecordWriter(&stdout, scenario)
+	args := followArgs(command, "json")
+	if command == "logs" {
+		args = jobInstanceArgs("logs", logInstanceFlag, "--format=json", "--timeout=4s")
+	}
+	start := time.Now()
+	code := cli.Execute(t.Context(), args, options)
+	if code != 1 || !strings.Contains(stderr.String(), "TIMEOUT") {
+		t.Fatalf("exit=%d stderr=%s", code, &stderr)
+	}
+	wantElapsed := 4010 * time.Millisecond
+	if scenario == "blocked" {
+		wantElapsed = 4100 * time.Millisecond
+	}
+	if time.Since(start) != wantElapsed {
+		t.Fatalf("elapsed=%v want=%v", time.Since(start), wantElapsed)
+	}
+	switch scenario {
+	case "first":
+		assertLogsJSON(t, stdout.String(), "["+first+"]")
+	case "second", "last chunk":
+		assertLogsJSON(t, stdout.String(), "["+first+","+second+"]")
+	default:
+		if strings.HasSuffix(stdout.String(), "]\n") {
+			t.Fatalf("closed array without a confirmed record: %s", &stdout)
+		}
+	}
+}
+
+func pendingRecordWriter(stdout *bytes.Buffer, scenario string) probeLogWriter {
+	interruptAt := 2
+	if scenario == "first" {
+		interruptAt = 1
+	}
+	writes := 0
+	return probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
+		writes++
+		if writes != interruptAt {
+			return stdout.Write(data)
+		}
+		prefix := 0
+		if scenario == "last chunk" {
+			prefix, _ = stdout.Write(data[:5])
+		}
+		<-ctx.Done()
+		return prefix, delayedChunk(stdout, data[prefix:], scenario, context.Cause(ctx))
+	}}
+}
+
+func delayedChunk(
+	stdout *bytes.Buffer,
+	data []byte,
+	scenario string,
+	cause error,
+) *output.PendingWrite {
+	done := make(chan struct{})
+	pending := &output.PendingWrite{Cause: cause, Done: done}
+	if scenario == "blocked" {
+		return pending
+	}
+	if scenario == "short" {
+		data = data[:1]
+	}
+	time.AfterFunc(10*time.Millisecond, func() {
+		defer close(done)
+		written, err := stdout.Write(data)
+		if scenario == "failed" {
+			err = syscall.EPIPE
+		}
+		if scenario != "unknown" {
+			pending.Result = &output.WriteResult{BytesWritten: written, Err: err}
+		}
+	})
+	return pending
+}
+
 func followOutputOptions(
 	t *testing.T,
 	batch string,
