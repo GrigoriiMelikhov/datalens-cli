@@ -67,6 +67,22 @@ type Diagnostics struct {
 	NonInteractive bool   `json:"nonInteractive"`
 }
 
+type DownloadSummary struct {
+	Files    []string `json:"files,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+func (summary DownloadSummary) Text() string {
+	var text strings.Builder
+	for _, path := range summary.Files {
+		text.WriteString("Downloaded " + strconv.Quote(path) + "\n")
+	}
+	for _, warning := range summary.Warnings {
+		text.WriteString("Warning: " + warning + "\n")
+	}
+	return text.String()
+}
+
 type Writer struct {
 	Out                 io.Writer
 	Err                 io.Writer
@@ -79,6 +95,7 @@ type Writer struct {
 	ExecutionError      *Error
 	ErrorIdempotencyKey string
 	ErrorWarning        string
+	PartialDownloads    *DownloadSummary
 }
 
 func (w Writer) APIResult(result json.RawMessage) error {
@@ -248,19 +265,26 @@ func (w Writer) writeTextFailure(failure *Error) error {
 			return err
 		}
 	}
+	if w.PartialDownloads != nil {
+		if err := write(w.Err, []byte(w.PartialDownloads.Text())); err != nil {
+			return err
+		}
+	}
 	return w.WriteDiagnostics()
 }
 
 func (w Writer) writeJSONFailure(failure *Error) error {
 	result := struct {
-		Error          *Error       `json:"error"`
-		Diagnostics    *Diagnostics `json:"diagnostics,omitempty"`
-		Warning        string       `json:"warning,omitempty"`
-		ResumeCommand  string       `json:"resumeCommand,omitempty"`
-		ExecutionError *Error       `json:"executionError,omitempty"`
+		Error          *Error           `json:"error"`
+		Diagnostics    *Diagnostics     `json:"diagnostics,omitempty"`
+		Warning        string           `json:"warning,omitempty"`
+		ResumeCommand  string           `json:"resumeCommand,omitempty"`
+		ExecutionError *Error           `json:"executionError,omitempty"`
+		Downloads      *DownloadSummary `json:"downloads,omitempty"`
 	}{
 		Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning,
 		ResumeCommand: w.ResumeCommand, ExecutionError: w.ExecutionError,
+		Downloads: w.PartialDownloads,
 	}
 	data, err := json.Marshal(result)
 	if err != nil {

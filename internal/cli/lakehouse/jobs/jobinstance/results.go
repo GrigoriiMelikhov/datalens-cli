@@ -44,9 +44,19 @@ func (session runSession) saveResults(
 	}
 	result.Save(ctx, session.Client.Transport, links, session.logs.files.isLogFile)
 	if err := context.Cause(ctx); err != nil {
+		session.recordPartialDownloads(result)
 		return nil, err
 	}
 	return result, session.reportDownloads(ctx, result)
+}
+
+// Progress notices use the cancelled context. Keep the summary with the error instead.
+func (session runSession) recordPartialDownloads(result *downloadfiles.RunDownloads) {
+	if len(result.Files) == 0 && len(result.Warnings) == 0 {
+		return
+	}
+	session.Output.PartialDownloads = &result.DownloadSummary
+	_ = session.logs.files.message(result.Text())
 }
 
 func (session runSession) reportDownloads(ctx context.Context, result *downloadfiles.RunDownloads) error {

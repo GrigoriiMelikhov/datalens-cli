@@ -18,6 +18,7 @@ import (
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
+	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
 const automaticDownloadLimit int64 = 1 << 30
@@ -29,8 +30,7 @@ var (
 )
 
 type RunDownloads struct {
-	Files    []string `json:"files,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
+	output.DownloadSummary
 }
 
 type automaticDownloader struct {
@@ -187,6 +187,10 @@ func (downloads *automaticDownloader) saveTransfer(
 	transfer jobFileTransfer,
 ) {
 	paths, err := downloads.saveStaged(ctx, transfer)
+	if err != nil && ctx.Err() != nil {
+		downloads.results.warn(file, "download interrupted")
+		return
+	}
 	if errors.Is(err, errDownloadIdle) {
 		downloads.results.warn(file, "no data from Object Storage for "+automaticDownloadIdleTimeout.String())
 		return

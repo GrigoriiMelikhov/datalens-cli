@@ -83,10 +83,31 @@ func TestLakehouseDownloadPreservesJobFailure(t *testing.T) {
 				if !ok || !strings.Contains(fmt.Sprint(detail["message"]), want) {
 					t.Fatalf("missing execution error: %#v", got)
 				}
+				assertPartialDownloads(t, result)
 				assertRunLogContainsOnce(t, want)
+				assertRunLogContainsOnce(t, `Downloaded "saved.txt"`)
+				assertRunLogContainsOnce(t, `Skipped "logs/log.txt"`)
+				assertSavedResult(t, "saved.txt", "ok")
 			})
 		})
 	}
+}
+
+func TestLakehouseDownloadTimeoutText(t *testing.T) {
+	t.Chdir(t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		opts, args, want := failedRunWithStalledDownload(t, "execute")
+		got := execute(t.Context(), opts, append(args, "--log-dir=logs", "--timeout=5s")...)
+		for _, message := range []string{
+			want, "timed out", `Downloaded "saved.txt"`,
+			`Skipped "logs/log.txt"`, `Skipped "report": download interrupted`,
+		} {
+			if got.code != 1 || strings.Count(got.stderr, message) != 1 {
+				t.Fatalf("missing or repeated %q: %#v", message, got)
+			}
+		}
+		assertSavedResult(t, "saved.txt", "ok")
+	})
 }
 
 func TestLakehouseLogsSubmissionKey(t *testing.T) {
@@ -164,18 +185,48 @@ func (body *slowDownload) Read(buffer []byte) (int, error) {
 
 func failedRunWithStalledDownload(t *testing.T, command string) (cli.Options, []string, string) {
 	t.Helper()
-	storage := func(r *http.Request) (*http.Response, error) {
-		<-r.Context().Done()
-		return nil, r.Context().Err()
+	files := []string{
+		jobDownloadDescriptor("logs/log.txt", "", "NONE", []byte("x")),
+		jobDownloadDescriptor("saved.txt", "", "NONE", []byte("ok")),
+		jobDownloadDescriptor("report", "", "NONE", []byte("result")),
+	}
+	links := []string{
+		instanceFileLink(files[0], "/log"),
+		instanceFileLink(files[1], "/saved"),
+		instanceFileLink(files[2], "/report"),
 	}
 	if command == "execute" {
-		return automaticExecuteOptions(t, false, executionReport(42), storage), executeJobArgs(), "code 42"
+		body := `{"returnCode":42,"outputFiles":[` + strings.Join(links, ",") + `]}`
+		return automaticExecuteOptions(t, false, body, stallSecondDownload), executeJobArgs(), "code 42"
 	}
-	file := jobDownloadDescriptor("report", "", "NONE", []byte("result"))
-	manifest := strings.NewReplacer(`"EXECUTING"`, `"ERROR"`, `"outputFiles":[]`, `"outputFiles":[`+file+`]`).Replace(jobInstanceResponse)
-	opts := mockJobInstanceDownloads(t, manifest, []string{file}, instanceFilesReply(instanceFileLink(file, "/report")), storage)
+	manifest := strings.NewReplacer(
+		`"EXECUTING"`, `"ERROR"`,
+		`"outputFiles":[]`, `"outputFiles":[`+strings.Join(files, ",")+`]`,
+	).Replace(jobInstanceResponse)
+	opts := mockJobInstanceDownloads(t, manifest, files, instanceFilesReply(links...), stallSecondDownload)
 	args := jobInstanceArgs("attach", "--job-instance-id=instance-1", "--offset=43")
 	return withAttachLogs(t, opts, logRecord("OUT", "tail")), args, "status ERROR"
+}
+
+func stallSecondDownload(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/saved" {
+		return jobHTTPResponse(200, "ok"), nil
+	}
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func assertPartialDownloads(t *testing.T, result map[string]any) {
+	t.Helper()
+	downloads, _ := result["downloads"].(map[string]any)
+	files, _ := downloads["files"].([]any)
+	if len(files) != 1 || files[0] != "saved.txt" {
+		t.Fatalf("missing partial downloads: %v", result)
+	}
+	warnings := fmt.Sprint(downloads["warnings"])
+	if !strings.Contains(warnings, `Skipped "logs/log.txt"`) || !strings.Contains(warnings, `Skipped "report": download interrupted`) {
+		t.Fatalf("missing warnings: %v", result)
+	}
 }
 
 func assertRunLogContainsOnce(t *testing.T, want string) {

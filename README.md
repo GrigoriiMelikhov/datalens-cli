@@ -303,6 +303,8 @@ The CLI skips active log files, hidden paths, symlinks and existing destinations
 
 If Object Storage sends no data for 30 seconds, the CLI warns and moves on to the next file. Each new chunk resets this timer. The timer does not limit job execution or local ZIP extraction.
 
+If `--timeout` or Ctrl+C stops a download, stderr and `log.txt` list the files already saved and any warnings, including the interrupted transfer. With `--format=json`, the error response on stderr includes `downloads.files` and `downloads.warnings` when available.
+
 If `--timeout` or an interruption stops a download after the job has failed, stderr and `log.txt` report both failures. With `--format=json`, `error` describes the interruption and `executionError` contains the job failure.
 
 Skipped files and download failures produce warnings and leave the program outcome unchanged. To retrieve files separately, use `instances download-files --output-dir=DIR`. With `--format=json`, stdout remains the log array and the success summary on stderr includes `downloads.files` and `downloads.warnings` when applicable.
