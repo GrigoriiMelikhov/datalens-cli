@@ -31,9 +31,7 @@ func followExecution(
 			return err
 		}
 	}
-	writer, err := reader.followRun(cmd, session, func(ctx context.Context) error {
-		return waitForExecutionResult(ctx, session, operation)
-	})
+	writer, err := reader.followOperation(cmd, session, operation)
 	if err != nil {
 		return err
 	}
@@ -71,6 +69,30 @@ func shellArgument(value string) string {
 	}
 	// In a POSIX shell, close the quoted string, escape each apostrophe and reopen it.
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func (reader *logReader) followOperation(
+	cmd *cobra.Command,
+	session runSession,
+	operation api.JobOperation,
+) (*logOutput, error) {
+	if executionPending(operation) {
+		return reader.followRun(cmd, session, func(ctx context.Context) error {
+			return waitForExecutionResult(ctx, session, operation)
+		})
+	}
+
+	// A known failure needs only the available logs. A successful run can
+	// still have late records, so keep following until the final marker.
+	writer := session.logs
+	runErr := executionResult(session.Client, operation)
+	if runErr != nil && executionFailure(runErr) == nil {
+		return nil, reader.reportLogFailure(session.Output, writer, runErr)
+	}
+	reader.follow = runErr == nil
+	readErr := reader.readAndFinish(cmd.Context(), writer)
+	err := combineExecutionErrors(&writer.Writer, readErr, runErr)
+	return writer, reader.reportLogFailure(session.Output, writer, err)
 }
 
 func (reader *logReader) followRun(
@@ -114,14 +136,18 @@ func watchExecution(
 	defer stop(nil)
 
 	executionDone := reader.startStatusCheck(ctx, stop, waitForResult)
-	readErr := reader.read(ctx, writer)
 	// Close the JSON array before waiting for the run status.
-	readErr = writer.finish(ctx, readErr)
+	readErr := reader.readAndFinish(ctx, writer)
 	if readErr != nil {
 		stop(readErr)
 	}
 	runErr := <-executionDone
 	return combineExecutionErrors(&writer.Writer, readErr, runErr)
+}
+
+func (reader *logReader) readAndFinish(ctx context.Context, writer *logOutput) error {
+	readErr := reader.read(ctx, writer)
+	return writer.finish(ctx, readErr)
 }
 
 func (reader *logReader) startStatusCheck(
@@ -148,18 +174,19 @@ func waitForExecutionResult(
 	session runSession,
 	operation api.JobOperation,
 ) error {
-	if executionPending(operation) {
-		completed, err := session.polling.PollOperation(ctx, session.Client, operation.ID, executionPending)
-		if err != nil {
-			return err
-		}
-		if id := completed.JobInstanceID(); id != "" && id != operation.JobInstanceID() {
-			return jobs.InvalidOperationResponse()
-		}
-		operation = completed
+	completed, err := session.polling.PollOperation(ctx, session.Client, operation.ID, executionPending)
+	if err != nil {
+		return err
 	}
+	if id := completed.JobInstanceID(); id != "" && id != operation.JobInstanceID() {
+		return jobs.InvalidOperationResponse()
+	}
+	return executionResult(session.Client, completed)
+}
+
+func executionResult(client api.LakehouseClient, operation api.JobOperation) error {
 	if operation.Error != nil {
-		return executionOperationFailure(session.Client, operation)
+		return executionOperationFailure(client, operation)
 	}
 	return checkExecutionResult(operation)
 }

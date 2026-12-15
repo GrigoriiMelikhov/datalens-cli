@@ -332,6 +332,30 @@ func TestLakehouseExecuteReportsNonzeroReturnCode(t *testing.T) {
 	}
 }
 
+func TestLakehouseExecuteKnownCancellationStopsAtFirstEmptyBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reads := 0
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/rpc/executeLakehouseJob" {
+				return jobHTTPResponse(200, `{"id":"operation","done":true,"metadata":{"metadata":{"id":"instance","status":"CANCELLED"}},"error":{"code":1}}`), nil
+			}
+			checkLogRequest(t, r)
+			reads++
+			if reads > 1 {
+				return jobHTTPResponse(403, "{}"), nil
+			}
+			synctest.Wait()
+			return jobHTTPResponse(200, logBatch("0", false)), nil
+		}))
+		got := execute(t.Context(), options, executeJobArgs("--format=json")...)
+		assertLogsJSON(t, got.stdout, "[]")
+		failure := document(t, got.stderr)["error"].(map[string]any)
+		if reads != 1 || got.code != 1 || failure["code"] != "JOB_EXECUTE_FAILED" || failure["status"] != "CANCELLED" {
+			t.Fatalf("reads=%d result=%#v", reads, got)
+		}
+	})
+}
+
 func TestLakehouseExecuteRechecksEmptyBatchStartedBeforeFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reads := 0

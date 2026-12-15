@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -80,6 +81,29 @@ func TestLakehouseLogsReadsHTTPBatchesAndPreservesContent(t *testing.T) {
 	}
 	if first, second := <-requests, <-requests; first != "" || second != "3" {
 		t.Fatalf("offsets = %q, %q", first, second)
+	}
+}
+
+func TestLakehouseLogsRetriesHTTP2StreamReset(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offset := checkLogRequest(t, r); r.ProtoMajor != 2 || offset != "43" {
+			t.Errorf("protocol=%s offset=%q", r.Proto, offset)
+		}
+		if calls.Add(1) == 1 {
+			io.WriteString(w, "{")
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		io.WriteString(w, logBatch("43", true, logRecord("OUT", "ok")))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	options := mockJobOptions(t, server.URL, nil, server.Client().Transport)
+	got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--offset=43")...)
+	if calls.Load() != 2 || got.code != 0 || got.stdout != "ok\n" {
+		t.Fatalf("requests=%d result=%#v", calls.Load(), got)
 	}
 }
 
@@ -407,6 +431,28 @@ func TestLakehouseLogsTimeoutPreservesContinuation(t *testing.T) {
 			t.Fatalf("exit=%d stderr=%s", code, &stderr)
 		}
 	})
+}
+
+func TestLakehouseLogsInterruptAfterJSONSummary(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	options := logOptions(t, func(offset string) (int, string) {
+		if offset == "" {
+			return 200, logBatch("42", false, logRecord("OUT", "ok"))
+		}
+		return 200, logBatch("0", false)
+	})
+	var stderr bytes.Buffer
+	options.Out = io.Discard
+	options.Err = probeLogWriter{write: func(_ context.Context, data []byte) (int, error) {
+		written, err := stderr.Write(data)
+		cancel()
+		return written, err
+	}}
+	code := cli.Execute(ctx, jobInstanceArgs("logs", logInstanceFlag, "--format=json"), options)
+	if code != 130 || document(t, stderr.String())["nextOffset"] != "43" {
+		t.Fatalf("exit=%d stderr=%s", code, &stderr)
+	}
 }
 
 func TestLakehouseLogsPendingDiagnostics(t *testing.T) {

@@ -43,6 +43,11 @@ func readHTTPError(ctx context.Context, resp *http.Response, cancelRequest conte
 	}
 	data, err := readHTTPErrorBody(resp.Body, limit, cancelRequest)
 	if cause := context.Cause(ctx); cause != nil {
+		// The RPC deadline may interrupt optional error details after we
+		// received the status and Retry-After. Command cancellation still wins.
+		if timeout, ok := cause.(*output.Error); ok && ctx.Err() == context.DeadlineExceeded && timeout.Code == "API_REQUEST_TIMEOUT" {
+			return failure
+		}
 		return cause
 	}
 	if err == nil && len(data) <= limit {

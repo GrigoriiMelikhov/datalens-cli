@@ -309,6 +309,47 @@ func TestLakehouseExecuteOperationPausesBothPollers(t *testing.T) {
 	})
 }
 
+func TestLakehouseLogsLateHTTPError(t *testing.T) {
+	for _, test := range []struct {
+		name, timeout, code string
+		status, calls       int
+	}{
+		{"quota", "2m", "", 429, 2},
+		{"forbidden", "2m", "API_ERROR", 403, 1},
+		{"command timeout", "30s", "TIMEOUT", 429, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				calls := 0
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if calls == 1 {
+						time.Sleep(29500 * time.Millisecond)
+						resp := jobHTTPResponse(test.status, "")
+						resp.Header.Set("Retry-After", "60")
+						resp.Body = io.NopCloser(stalledLogBody{r.Context()})
+						return resp, nil
+					}
+					if time.Since(start) < 89500*time.Millisecond {
+						t.Errorf("early retry at %s", time.Since(start))
+					}
+					return jobHTTPResponse(200, logBatch("0", true)), nil
+				}))
+				got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--format=json", "--timeout="+test.timeout)...)
+				if test.code != "" {
+					assertFailure(t, got, 1, test.code)
+				} else if got.code != 0 || got.stdout != "[]\n" {
+					t.Fatalf("unexpected result: %#v", got)
+				}
+				if calls != test.calls {
+					t.Fatalf("requests=%d, want %d", calls, test.calls)
+				}
+			})
+		})
+	}
+}
+
 func TestLakehouseLogsRetryFromSafeOffset(t *testing.T) {
 	for _, format := range []string{"text", "json"} {
 		synctest.Test(t, func(t *testing.T) {
@@ -452,6 +493,13 @@ func TestLakehouseRunBoundsConsecutiveStatusFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stalledLogBody struct{ ctx context.Context }
+
+func (body stalledLogBody) Read([]byte) (int, error) {
+	<-body.ctx.Done()
+	return 0, body.ctx.Err()
 }
 
 func rateLimited(after string) *http.Response {

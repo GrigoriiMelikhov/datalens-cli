@@ -141,9 +141,9 @@ func transientTransportError(err error) bool {
 		return dns.IsTemporary
 	}
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENETUNREACH) ||
-		errors.Is(err, syscall.EHOSTUNREACH)
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
 }
 
 func readRPCResponse(
@@ -165,9 +165,11 @@ func readRPCResponse(
 		return nil, cause
 	}
 	if err != nil {
+		// HTTP/2 can reset a response stream after successful headers without
+		// returning a socket error. Let retryable callers request it again.
 		return nil, &output.Error{
 			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
-			PermanentTransportError: !transientTransportError(err),
+			PermanentTransportError: resp.ProtoMajor != 2 && !transientTransportError(err),
 		}
 	}
 	if len(data) > maxResponseSize {

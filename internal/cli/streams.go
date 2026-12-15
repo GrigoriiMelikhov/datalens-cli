@@ -9,16 +9,16 @@ import (
 )
 
 type commandStream struct {
-	ctx          context.Context
-	dest         io.Writer
-	err          error
-	partialWrite bool
+	ctx        context.Context
+	dest       io.Writer
+	err        error
+	wroteBytes bool
 }
 
 func (stream *commandStream) Write(data []byte) (int, error) {
 	bytesWritten, err := stream.WriteContext(stream.ctx, data)
 	stream.err = err
-	stream.partialWrite = err != nil && bytesWritten > 0
+	stream.wroteBytes = bytesWritten > 0
 	return bytesWritten, err
 }
 
@@ -26,10 +26,10 @@ func (stream *commandStream) Write(data []byte) (int, error) {
 func (stream *commandStream) interruptedWriteMayHaveOutput(ctx context.Context) bool {
 	pending, ok := errors.AsType[*output.PendingWrite](stream.err)
 	if !ok {
-		return stream.partialWrite
+		return stream.err != nil && stream.wroteBytes
 	}
 	result := pending.Wait(ctx)
-	return stream.partialWrite || result == nil || result.BytesWritten > 0
+	return stream.wroteBytes || result == nil || result.BytesWritten > 0
 }
 
 // WriteContext lets a streaming command apply its deadline to a blocked write.

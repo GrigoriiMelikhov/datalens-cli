@@ -184,6 +184,11 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		err = errors.Join(helpErr, stdout.err, stderr.err)
 	}
 	if cause := context.Cause(ctx); cause != nil {
+		// An interrupt can arrive after the final JSON result reached stderr.
+		// A progress message from a failed command must not hide its error.
+		if err == nil && a.format == "json" && stderr.wroteBytes {
+			return classifyFailure(cause).ExitCode
+		}
 		err = cause
 	} else if closedOutputPipe(stdout.err) && closedOutputPipe(err) {
 		// A closed pipe can end log output early, but must not hide a known job failure.
