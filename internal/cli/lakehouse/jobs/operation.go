@@ -96,7 +96,7 @@ func canRetryRequest(err error) bool {
 	if !errors.As(err, &failure) || failure.PermanentTransportError {
 		return false
 	}
-	return failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
+	return failure.Code == "API_REQUEST_TIMEOUT" || failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
 		failure.HTTPStatus == http.StatusTooManyRequests ||
 		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600)
 }

@@ -159,9 +159,19 @@ func waitForExecutionResult(
 		operation = completed
 	}
 	if operation.Error != nil {
-		return jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
+		return executionOperationFailure(session.Client, operation)
 	}
 	return checkExecutionResult(operation)
+}
+
+func executionOperationFailure(client api.LakehouseClient, operation api.JobOperation) *output.Error {
+	status := operation.ExecutionStatus()
+	message := "Job execution failed."
+	if status == "CANCELLED" {
+		message = "Job execution was cancelled."
+	}
+	failure := jobs.OperationFailure(client, operation.Error, "JOB_EXECUTE_FAILED", message)
+	return withFailureStatus(failure, status)
 }
 
 func checkExecutionResult(operation api.JobOperation) error {
@@ -170,23 +180,31 @@ func checkExecutionResult(operation api.JobOperation) error {
 	}
 	status := operation.ExecutionStatus()
 	if status == "CANCELLED" {
-		return runFailure("Job execution was cancelled.")
+		return runFailure(status, "Job execution was cancelled.")
 	}
 	returnCode, err := operation.ExecutionReturnCode()
 	if err != nil {
 		return err
 	}
 	if returnCode != nil && *returnCode != 0 {
-		return runFailure(fmt.Sprintf("Job program exited with code %d.", *returnCode))
+		return runFailure(status, fmt.Sprintf("Job program exited with code %d.", *returnCode))
 	}
 	if status == "ERROR" {
-		return runFailure("Job execution failed.")
+		return runFailure(status, "Job execution failed.")
 	}
 	return nil
 }
 
-func runFailure(message string) *output.Error {
-	return &output.Error{Code: "JOB_EXECUTE_FAILED", Message: message, ExitCode: 1}
+func runFailure(status, message string) *output.Error {
+	failure := &output.Error{Code: "JOB_EXECUTE_FAILED", Message: message, ExitCode: 1}
+	return withFailureStatus(failure, status)
+}
+
+func withFailureStatus(failure *output.Error, status string) *output.Error {
+	if status == "CANCELLED" || status == "ERROR" {
+		failure.JobInstanceStatus = status
+	}
+	return failure
 }
 
 func combineExecutionErrors(

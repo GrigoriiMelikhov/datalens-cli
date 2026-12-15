@@ -20,12 +20,12 @@ import (
 )
 
 type LakehouseClient struct {
-	Profile                 config.Profile
-	ExplicitToken           *string
-	LookupEnv               func(string) string
-	HelperStderr            io.Writer
-	Transport               http.RoundTripper
-	OperationRequestTimeout time.Duration
+	Profile        config.Profile
+	ExplicitToken  *string
+	LookupEnv      func(string) string
+	HelperStderr   io.Writer
+	Transport      http.RoundTripper
+	RequestTimeout time.Duration
 }
 
 // WithResolvedToken returns a client that reuses the selected token for the current command.
@@ -742,11 +742,6 @@ func (client LakehouseClient) requestOperation(
 	action string,
 	request any,
 ) (JobOperation, error) {
-	if client.OperationRequestTimeout > 0 {
-		requestCtx, cancel := context.WithTimeout(ctx, client.OperationRequestTimeout)
-		defer cancel()
-		ctx = requestCtx
-	}
 	raw, err := client.call(ctx, action, request)
 	if err != nil {
 		return JobOperation{}, err
@@ -816,7 +811,17 @@ func (client LakehouseClient) request(
 	return decodeLakehouseResponse(raw, action, response)
 }
 
-func (client LakehouseClient) call(ctx context.Context, action string, request any) (json.RawMessage, error) {
+func (client LakehouseClient) call(
+	ctx context.Context,
+	action string,
+	request any,
+) (json.RawMessage, error) {
+	if client.RequestTimeout > 0 {
+		timeout := &output.Error{Code: "API_REQUEST_TIMEOUT", Message: action + " request timed out.", ExitCode: 1}
+		requestCtx, cancel := context.WithTimeoutCause(ctx, client.RequestTimeout, timeout)
+		defer cancel()
+		ctx = requestCtx
+	}
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, err

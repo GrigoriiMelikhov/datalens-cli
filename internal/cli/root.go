@@ -201,9 +201,14 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	if cause := cmp.Or(context.Cause(ctx), context.Cause(commandContext)); cause != nil {
 		err = cause
-		// Allow the final error to reach stderr even after the command timed out.
+	}
+	if commandContext.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		// A token helper can hit its own deadline while stderr is blocked.
 		reportCtx, stop := context.WithTimeout(context.WithoutCancel(commandContext), 100*time.Millisecond)
 		defer stop()
+		if a.format == "json" && stderr.interruptedWriteMayHaveOutput(reportCtx) {
+			return classifyFailure(err).ExitCode
+		}
 		stderr = &commandStream{ctx: reportCtx, dest: options.Err}
 	}
 	a.writer.Err = stderr

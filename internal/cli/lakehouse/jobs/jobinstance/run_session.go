@@ -33,7 +33,7 @@ func openRunSession(
 	if err != nil {
 		return runSession{Session: session}, err
 	}
-	session.Client.OperationRequestTimeout = requestTimeout
+	session.Client.RequestTimeout = requestTimeout
 	logs := &logOutput{Writer: *session.Output}
 	logs.Err = cmd.ErrOrStderr()
 	return runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}, nil

@@ -34,7 +34,7 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 		client.ExplicitToken = &a.authToken
 	}
 	if a.format == "text" {
-		client.HelperStderr = cmd.ErrOrStderr()
+		client.HelperStderr = &commandStream{ctx: cmd.Context(), dest: cmd.ErrOrStderr()}
 	}
 	client, err = client.WithResolvedToken(cmd.Context())
 	if err != nil {

@@ -9,15 +9,27 @@ import (
 )
 
 type commandStream struct {
-	ctx  context.Context
-	dest io.Writer
-	err  error
+	ctx          context.Context
+	dest         io.Writer
+	err          error
+	partialWrite bool
 }
 
 func (stream *commandStream) Write(data []byte) (int, error) {
 	bytesWritten, err := stream.WriteContext(stream.ctx, data)
 	stream.err = err
+	stream.partialWrite = err != nil && bytesWritten > 0
 	return bytesWritten, err
+}
+
+// Never append a second JSON document when the first may still reach stderr.
+func (stream *commandStream) interruptedWriteMayHaveOutput(ctx context.Context) bool {
+	pending, ok := errors.AsType[*output.PendingWrite](stream.err)
+	if !ok {
+		return stream.partialWrite
+	}
+	result := pending.Wait(ctx)
+	return stream.partialWrite || result == nil || result.BytesWritten > 0
 }
 
 // WriteContext lets a streaming command apply its deadline to a blocked write.

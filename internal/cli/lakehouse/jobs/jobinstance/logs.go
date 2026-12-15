@@ -82,10 +82,11 @@ func printAvailableLogs(
 	writer := session.logs
 	startOffset := reader.offset
 	readErr := reader.read(ctx, writer)
+	if !reader.finished {
+		// Keep the cursor even if writing the closing bracket or summary times out.
+		session.Output.ErrorNextOffset = &reader.offset
+	}
 	if finishErr := writer.finish(ctx, readErr); finishErr != nil {
-		if !reader.finished {
-			session.Output.ErrorNextOffset = &reader.offset
-		}
 		return finishErr
 	}
 	var continuation *logContinuation
@@ -133,7 +134,7 @@ func (reader *logReader) nextBatch(ctx context.Context) (api.JobLogBatch, error)
 	read := func() (api.JobLogBatch, error) {
 		// Take the snapshot for each actual request, including retries.
 		failedBeforeRead = reader.runFailed.Load()
-		return readLogBatch(ctx, reader.client, reader.instanceID, reader.offset)
+		return reader.client.ReadJobInstanceLogs(ctx, reader.instanceID, reader.offset)
 	}
 	// A nonempty batch returns to read immediately and resets the idle delay.
 	interval := jobs.RunPollInterval
@@ -151,20 +152,6 @@ func (reader *logReader) nextBatch(ctx context.Context) (api.JobLogBatch, error)
 		}
 		interval = min(2*interval, 12*time.Second)
 	}
-}
-
-func readLogBatch(
-	ctx context.Context,
-	client api.LakehouseClient,
-	instanceID string,
-	offset int64,
-) (api.JobLogBatch, error) {
-	if err := context.Cause(ctx); err != nil {
-		return api.JobLogBatch{}, err
-	}
-	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	return client.ReadJobInstanceLogs(requestCtx, instanceID, offset)
 }
 
 func (writer *logOutput) writeRecords(ctx context.Context, records []api.JobLogRecord) error {

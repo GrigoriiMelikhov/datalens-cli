@@ -66,8 +66,7 @@ func (reader *logReader) waitForInstance(ctx context.Context) error {
 		case "SUCCESS":
 			return nil
 		case "ERROR", "CANCELLED":
-			failure := runFailure(fmt.Sprintf("JobInstance finished with status %s.", state.Status))
-			failure.JobInstanceStatus = state.Status
+			failure := runFailure(state.Status, fmt.Sprintf("JobInstance finished with status %s.", state.Status))
 			failure.APIMessage = state.StatusDetails
 			return failure
 		}
@@ -79,8 +78,6 @@ func (reader *logReader) waitForInstance(ctx context.Context) error {
 
 func (reader *logReader) instanceState(ctx context.Context) (api.JobInstanceState, error) {
 	return jobs.RetryRead(ctx, reader.polling, func() (api.JobInstanceState, error) {
-		requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-		defer cancel()
-		return reader.client.GetJobInstanceState(requestCtx, reader.instanceID)
+		return reader.client.GetJobInstanceState(ctx, reader.instanceID)
 	})
 }

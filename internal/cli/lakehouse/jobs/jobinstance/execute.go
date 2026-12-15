@@ -262,7 +262,7 @@ func submissionOutcomeUnknown(err error) bool {
 		return false
 	}
 	switch failure.Code {
-	case "API_UNAVAILABLE", "API_READ_FAILED", "API_INVALID_RESPONSE", "API_RESPONSE_TOO_LARGE":
+	case "API_REQUEST_TIMEOUT", "API_UNAVAILABLE", "API_READ_FAILED", "API_INVALID_RESPONSE", "API_RESPONSE_TOO_LARGE":
 		return true
 	}
 	return failure.HTTPStatus == http.StatusRequestTimeout ||
@@ -285,7 +285,7 @@ func reportJobExecution(
 ) error {
 	instanceID := operation.JobInstanceID()
 	if operation.Error != nil {
-		return jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
+		return executionOperationFailure(session.Client, operation)
 	}
 	if instanceID == "" {
 		return jobs.InvalidOperationResponse()

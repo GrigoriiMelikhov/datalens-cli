@@ -383,6 +383,56 @@ func TestLakehouseLogsJSONDiagnostics(t *testing.T) {
 	}
 }
 
+func TestLakehouseLogsTimeoutPreservesContinuation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		options := logOptions(t, func(offset string) (int, string) {
+			if offset == "" {
+				return 200, logBatch("42", false, logRecord("OUT", "ok"))
+			}
+			return 200, logBatch("0", false)
+		})
+		var stderr bytes.Buffer
+		options.Out = io.Discard
+		options.Err = probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
+			if bytes.Contains(data, []byte("lastOffset")) {
+				<-ctx.Done()
+				return 0, ctx.Err()
+			}
+			return stderr.Write(data)
+		}}
+		args := jobInstanceArgs("logs", logInstanceFlag, "--timeout=1s", "--format=json")
+		code := cli.Execute(t.Context(), args, options)
+		failure := document(t, stderr.String())["error"].(map[string]any)
+		if code != 1 || failure["code"] != "TIMEOUT" || failure["nextOffset"] != "43" {
+			t.Fatalf("exit=%d stderr=%s", code, &stderr)
+		}
+	})
+}
+
+func TestLakehouseLogsPendingDiagnostics(t *testing.T) {
+	for _, scenario := range []string{"complete", "blocked", "empty"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				options := logOptions(t, func(string) (int, string) { return 200, logBatch("0", true) })
+				var stderr bytes.Buffer
+				options.Out = io.Discard
+				options.Err = pendingDiagnosticsWriter(&stderr, scenario)
+				args := jobInstanceArgs("logs", logInstanceFlag, "--timeout=1s", "--format=json", "--debug")
+				code := cli.Execute(t.Context(), args, options)
+				if code != 1 || (scenario == "blocked") != (stderr.Len() == 0) {
+					t.Fatalf("exit=%d stderr=%s", code, &stderr)
+				}
+				if scenario != "blocked" {
+					result := document(t, stderr.String())
+					if result["diagnostics"] == nil || (scenario == "empty") != (result["error"] != nil) {
+						t.Fatalf("stderr=%s", &stderr)
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestLakehouseLogsDebugOutputHonorsCommandDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		options := logOptions(t, func(string) (int, string) { return 200, logBatch("0", true) })
@@ -460,7 +510,7 @@ func TestLakehouseLogsTimeoutAndCancellation(t *testing.T) {
 		exit       int
 		limit      time.Duration
 	}{
-		{"request timeout", "TIMEOUT", 1, 6*30*time.Second + 25*time.Second},
+		{"request timeout", "API_REQUEST_TIMEOUT", 1, 6*30*time.Second + 25*time.Second},
 		{"command timeout", "TIMEOUT", 1, time.Second},
 		{"interrupt", "INTERRUPTED", 130, 0},
 	} {
@@ -559,6 +609,21 @@ func TestLakehouseLogsMaximumIDAndOffset(t *testing.T) {
 	if got.code != 0 || got.stdout != "" || got.stderr != "A\n" {
 		t.Fatalf("unexpected result %#v", got)
 	}
+}
+
+func pendingDiagnosticsWriter(stderr *bytes.Buffer, scenario string) probeLogWriter {
+	first := true
+	return probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
+		if !first {
+			return stderr.Write(data)
+		}
+		first = false
+		<-ctx.Done()
+		if scenario == "empty" {
+			data = nil
+		}
+		return 0, delayedChunk(stderr, bytes.Clone(data), scenario, ctx.Err())
+	}}
 }
 
 func logOptions(t *testing.T, respond func(offset string) (int, string)) cli.Options {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/datalens-tech/datalens-cli/internal/cli"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/jobinstance"
 	"github.com/spf13/cobra"
@@ -154,6 +156,44 @@ func TestLakehouseExecuteLimitsAuthenticationOnly(t *testing.T) {
 		err := cmd.RunE(cmd, nil)
 		if err != context.DeadlineExceeded || time.Since(start) != 30*time.Second || cmd.Context() != t.Context() {
 			t.Fatalf("authentication took %s, error=%v, command context=%v", time.Since(start), err, cmd.Context())
+		}
+	})
+}
+
+func TestLakehouseTokenHelperStderrUsesAuthDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires /bin/sh")
+	}
+	helper := []string{"/bin/sh", "-c", "echo progress >&2; echo mock-token"}
+	options := mockJobOptions(t, "", helper, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(200, logBatch("0", true)), nil
+	}))
+	var deadline time.Time
+	options.Out = io.Discard
+	options.Err = probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
+		deadline, _ = ctx.Deadline()
+		return len(data), nil
+	}}
+	start := time.Now()
+	code := cli.Execute(t.Context(), jobInstanceArgs("logs", logInstanceFlag), options)
+	if code != 0 || deadline.Before(start) || deadline.After(time.Now().Add(30*time.Second)) {
+		t.Fatalf("exit=%d helper stderr deadline=%v", code, deadline)
+	}
+}
+
+func TestLakehouseExecuteRequestTimeoutPreservesRetryKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}))
+		got := execute(t.Context(), options, executeJobArgs("--async", "--format=json")...)
+		assertFailure(t, got, 1, "API_REQUEST_TIMEOUT")
+		failure := document(t, got.stderr)["error"].(map[string]any)
+		if attempts != 6 || failure["idempotencyKey"] == nil || !strings.Contains(got.stderr, "executeLakehouseJob") {
+			t.Fatalf("attempts=%d stderr=%s", attempts, got.stderr)
 		}
 	})
 }

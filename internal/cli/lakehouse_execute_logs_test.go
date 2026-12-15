@@ -492,19 +492,22 @@ func TestLakehouseExecuteRetriesIndividualOutcomeTimeout(t *testing.T) {
 }
 
 func TestLakehouseExecutePrefersCancellationState(t *testing.T) {
-	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch r.URL.Path {
-		case "/rpc/executeLakehouseJob":
-			return jobHTTPResponse(200, `{"id":"operation","done":true,"metadata":{"metadata":{"id":"instance","status":"CANCELLED"}},"response":{"returnCode":143}}`), nil
-		case jobLogsPath:
-			return jobHTTPResponse(200, logBatch("0", true)), nil
+	for _, result := range []string{`"response":{"returnCode":143}`, `"error":{"code":1,"message":"Stopped by user."}`} {
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == jobLogsPath {
+				return jobHTTPResponse(200, logBatch("0", true, logRecord("ERR", "last log"))), nil
+			}
+			return jobHTTPResponse(200, `{"id":"operation","done":true,"metadata":{"metadata":{"id":"instance","status":"CANCELLED"}},`+result+"}"), nil
+		}))
+		got := execute(t.Context(), options, executeJobArgs("--format=json")...)
+		failure := document(t, got.stderr)["error"].(map[string]any)
+		if got.code != 1 || failure["message"] != "Job execution was cancelled." || failure["status"] != "CANCELLED" {
+			t.Fatalf("result=%#v", got)
 		}
-		t.Errorf("unexpected request %s", r.URL)
-		return jobHTTPResponse(400, "{}"), nil
-	}))
-	got := execute(t.Context(), options, executeJobArgs("--format=json")...)
-	if got.code != 1 || !strings.Contains(got.stderr, "Job execution was cancelled.") {
-		t.Fatalf("result=%#v", got)
+		if strings.Contains(result, "error") && (failure["operationErrorCode"] != float64(1) || failure["apiMessage"] != "Stopped by user.") {
+			t.Fatalf("lost cancellation details: %s", got.stderr)
+		}
+		assertLogsJSON(t, got.stdout, "["+logRecord("ERR", "last log")+"]")
 	}
 }
 
