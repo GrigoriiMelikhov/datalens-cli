@@ -25,7 +25,7 @@ func getJobCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) 
 		},
 	}
 	get.Flags().StringVar(&jobID, "job-id", "", "Job ID returned by Create (required)")
-	return get
+	return BindReadOutput(get)
 }
 
 func runGetJob(
@@ -44,7 +44,7 @@ func runGetJob(
 	if err != nil {
 		return err
 	}
-	return session.Output.APIResult(result)
+	return WriteResult(cmd, session.Output, result)
 }
 
 func ValidateID(id, flag string) error {
@@ -69,7 +69,7 @@ func listJobsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)
 	}
 	list.Flags().StringVar(&collectionID, "collection-id", "", "Collection ID (required)")
 	page.Bind(list, "Jobs")
-	return list
+	return BindReadOutput(list)
 }
 
 func runListJobs(
@@ -94,7 +94,7 @@ func runListJobs(
 	if err != nil {
 		return err
 	}
-	return WritePage(session.Output, result)
+	return WritePage(cmd, session.Output, result)
 }
 
 const maxPageSize = 100
@@ -119,12 +119,16 @@ func (page PageFlags) Size() (int, error) {
 	return int(size), nil
 }
 
-func WritePage(writer *output.Writer, page any) error {
+func WritePage(
+	cmd *cobra.Command,
+	writer *output.Writer,
+	page any,
+) error {
 	var result bytes.Buffer
 	encoder := json.NewEncoder(&result)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(page); err != nil {
 		return err
 	}
-	return writer.APIResult(result.Bytes())
+	return WriteResult(cmd, writer, result.Bytes())
 }

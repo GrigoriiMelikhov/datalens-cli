@@ -234,6 +234,16 @@ datalens lakehouse jobs get --profile=work --job-id=JOB_ID
 datalens lakehouse jobs list --profile=work --collection-id=COLLECTION_ID
 ```
 
+For both Jobs and JobInstances, add `--output FILE` to `get` or `list` to write the result to a file instead of stdout. Errors and diagnostics still go to stderr.
+
+> [!WARNING]
+> For Job and JobInstance `get` and `list` commands, `--output FILE` **overwrites an existing file without prompting**. If the API request or the write fails, the previous file stays intact.
+
+```sh
+datalens lakehouse jobs get --job-id=JOB_ID --output=job.json
+datalens lakehouse jobs instances list --job-id=JOB_ID --format=json --output=runs.json
+```
+
 List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page returns `"jobs":[]` and can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
 
 The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
