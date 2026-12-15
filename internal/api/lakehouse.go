@@ -538,9 +538,9 @@ func (file JobFile) hasInvalidDownloadDescriptor() bool {
 	return strings.TrimSpace(file.FileDescriptor.Path) == "" || strings.TrimSpace(file.SHA256) == "" || file.SizeBytes < 0
 }
 
-func (file JobFile) supportsDownloadCompression() bool {
+func (file JobFile) SupportsDownloadCompression() bool {
 	switch file.CompressionType {
-	case "FILE_COMPRESSION_TYPE_UNSPECIFIED", "NONE", "ZIP":
+	case "", "FILE_COMPRESSION_TYPE_UNSPECIFIED", "NONE", "ZIP":
 		return true
 	default:
 		return false
@@ -562,8 +562,32 @@ func (file JobFile) downloadKey() jobFileDownloadKey {
 }
 
 type JobFileDownloadLink struct {
-	File        JobFile
-	DownloadURL string
+	File        JobFile `json:"file"`
+	DownloadURL string  `json:"downloadUrl"`
+}
+
+// ExecutionFiles reads links supplied by the completed Execute operation.
+// The return code is independent of whether the service saved any outputs.
+func (operation JobOperation) ExecutionFiles() ([]JobFileDownloadLink, int, error) {
+	var response struct {
+		Files  []json.RawMessage `json:"outputFiles"`
+		Errors []json.RawMessage `json:"outputFileErrors"`
+	}
+	if err := jsonv2.Unmarshal(operation.Response, &response); err != nil {
+		return nil, 0, invalidLakehouseResponse("getLakehouseOperation")
+	}
+	// Decode links separately so a malformed file cannot hide the other results.
+	links := make([]JobFileDownloadLink, 0, len(response.Files))
+	var linkErr error
+	for _, raw := range response.Files {
+		var link JobFileDownloadLink
+		if err := jsonv2.Unmarshal(raw, &link); err != nil {
+			linkErr = invalidLakehouseResponse("getLakehouseOperation")
+			continue
+		}
+		links = append(links, link)
+	}
+	return links, len(response.Errors), linkErr
 }
 
 type JobDownload struct {
@@ -651,7 +675,7 @@ func (client LakehouseClient) getFileDownloadLinks(
 			file.CompressionType = "FILE_COMPRESSION_TYPE_UNSPECIFIED"
 		}
 		links = append(links, JobFileDownloadLink{File: file})
-		if file.supportsDownloadCompression() {
+		if file.SupportsDownloadCompression() {
 			supportedFiles = append(supportedFiles, file)
 		}
 	}
@@ -665,7 +689,7 @@ func (client LakehouseClient) getFileDownloadLinks(
 		return nil, err
 	}
 	for i, link := range links {
-		if link.File.supportsDownloadCompression() {
+		if link.File.SupportsDownloadCompression() {
 			links[i].DownloadURL = urlsByFile[link.File.downloadKey()]
 		}
 	}

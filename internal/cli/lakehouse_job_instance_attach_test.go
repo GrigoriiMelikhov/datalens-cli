@@ -16,6 +16,8 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
+const attachStart = "Following JobInstance \"instance\".\n"
+
 func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entry := logRecord("OUT", "same")
@@ -37,8 +39,8 @@ func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
 		})
 		start := time.Now()
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=042")...)
-		const want = "tail\nJobInstance \"instance\" finished with status SUCCESS.\n"
-		if got.code != 0 || got.stdout != "same\nsame\n" || logOutputWithoutDirectory(t, got.stderr) != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
+		const want = attachStart + "same\nsame\nJobInstance \"instance\" finished with status SUCCESS.\n"
+		if got.code != 0 || got.stderr != "tail\n" || logOutputWithoutDirectory(t, got.stdout) != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
 			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 	})
@@ -123,7 +125,7 @@ func TestLakehouseAttachFailureWithoutFinalMarker(t *testing.T) {
 			return jobHTTPResponse(200, logBatch("0", false)), nil
 		})
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--timeout=12s")...)
-		if got.code != 1 || got.stdout != "before\n" || !strings.Contains(got.stderr, "status ERROR") ||
+		if got.code != 1 || logOutputWithoutDirectory(t, got.stdout) != attachStart+"before\n" || !strings.Contains(got.stderr, "status ERROR") ||
 			!strings.Contains(got.stderr, "Logs may be incomplete") || !strings.Contains(got.stderr, "--offset=11") ||
 			strings.Contains(got.stderr, "timed out") || polls != 2 {
 			t.Fatalf("got=%#v reads=%d polls=%d", got, reads, polls)
@@ -150,7 +152,7 @@ func TestLakehouseAttachAcceptsExecuteResumeCommand(t *testing.T) {
 	}))
 	first := execute(ctx, options, executeJobArgs("--profile=jobs")...)
 	_, hint, ok := strings.Cut(first.stderr, "Resume with:\n")
-	if first.code != 130 || first.stdout != "first\n" || !ok {
+	if first.code != 130 || logOutputWithoutDirectory(t, first.stdout) != executeStart+"first\n" || !ok {
 		t.Fatalf("execute=%#v", first)
 	}
 	options = attachOptions(t, func(*http.Request) (*http.Response, error) { return instanceState("SUCCESS"), nil },
@@ -161,7 +163,7 @@ func TestLakehouseAttachAcceptsExecuteResumeCommand(t *testing.T) {
 			return jobHTTPResponse(200, logBatch("44", true, logRecord("OUT", "second"))), nil
 		})
 	second := execute(t.Context(), options, strings.Fields(hint)[1:]...)
-	if second.code != 0 || second.stdout != "second\n" || !strings.Contains(second.stderr, "SUCCESS") {
+	if second.code != 0 || logOutputWithoutDirectory(t, second.stdout) != attachStart+"second\nJobInstance \"instance\" finished with status SUCCESS.\n" || second.stderr != "" {
 		t.Fatalf("attach=%#v", second)
 	}
 }
@@ -340,7 +342,7 @@ func TestLakehouseAttachRechecksEmptyBatchStartedBeforeFailure(t *testing.T) {
 					return jobHTTPResponse(200, logBatch("43", true, logRecord("ERR", "last details"))), nil
 				})
 				got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=43")...)
-				if got.code != 1 || reads != 2 || !strings.HasPrefix(logOutputWithoutDirectory(t, got.stderr), "last details\n") || !strings.Contains(got.stderr, status) {
+				if got.code != 1 || reads != 2 || !strings.HasPrefix(got.stderr, "last details\n") || !strings.Contains(got.stderr, status) {
 					t.Fatalf("reads=%d got=%#v", reads, got)
 				}
 			})
@@ -453,7 +455,7 @@ func TestLakehouseAttachReportsStatusDetails(t *testing.T) {
 					t.Fatalf("unexpected failure: %#v", got)
 				}
 				if format == "text" {
-					if !strings.Contains(got.stderr, test.status) || !strings.Contains(got.stderr, test.want) || got.stdout != "" {
+					if !strings.Contains(got.stderr, test.status) || !strings.Contains(got.stderr, test.want) || logOutputWithoutDirectory(t, got.stdout) != attachStart {
 						t.Fatalf("result=%#v", got)
 					}
 					return
@@ -469,6 +471,26 @@ func TestLakehouseAttachReportsStatusDetails(t *testing.T) {
 	}
 }
 
+func TestLakehouseFollowClosedOutputOnStart(t *testing.T) {
+	for _, command := range []string{"execute", "attach"} {
+		t.Run(command, func(t *testing.T) {
+			options := followOutputOptions(t, logBatch("0", true), nil)
+			var stderr bytes.Buffer
+			options.Err = &stderr
+			options.Out = probeLogWriter{write: func(_ context.Context, data []byte) (int, error) {
+				if bytes.HasPrefix(data, []byte("Log directory: ")) {
+					return len(data), nil
+				}
+				return 0, syscall.EPIPE
+			}}
+			code := cli.Execute(t.Context(), followArgs(command, "text"), options)
+			if code != 1 || !strings.Contains(stderr.String(), "closed") || !strings.Contains(stderr.String(), "--offset=0") {
+				t.Fatalf("exit=%d stderr=%s", code, &stderr)
+			}
+		})
+	}
+}
+
 func TestLakehouseFollowClosedOutput(t *testing.T) {
 	for _, command := range []string{"attach", "execute"} {
 		for _, format := range []string{"text", "json"} {
@@ -478,7 +500,7 @@ func TestLakehouseFollowClosedOutput(t *testing.T) {
 				var stdout, stderr bytes.Buffer
 				options.Err = &stderr
 				options.Out = probeLogWriter{write: func(ctx context.Context, data []byte) (int, error) {
-					if stdout.Len() > 0 {
+					if (format == "json" && stdout.Len() > 0) || string(data) == "two\n" {
 						return 0, syscall.EPIPE
 					}
 					return stdout.Write(data)

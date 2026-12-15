@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -64,8 +65,9 @@ func bindLogFlags(
 }
 
 type logOutput struct {
-	files    *logFiles
-	stderrMu sync.Mutex
+	files        *logFiles
+	textMu       sync.Mutex
+	noticeStream io.Writer
 	output.Writer
 	jsonArrayStarted   bool
 	remainingJSONBytes int
@@ -188,10 +190,9 @@ func (writer *logOutput) write(ctx context.Context, record api.JobLogRecord) err
 		return nil
 	}
 	if record.Stream == "OUT" {
-		_, err := output.WriteContext(ctx, writer.Out, line)
-		return err
+		return writer.writeText(ctx, writer.Out, line)
 	}
-	return writer.writeStderr(ctx, line)
+	return writer.writeText(ctx, writer.Err, line)
 }
 
 func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) error {

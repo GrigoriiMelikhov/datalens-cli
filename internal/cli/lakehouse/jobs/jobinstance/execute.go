@@ -247,7 +247,10 @@ func waitForInstanceID(
 	session.Output.ErrorIdempotencyKey = ""
 	session.Output.ErrorOperationID = id
 	if shouldWaitForJobInstanceID(operation) {
-		session.logs.notice(cmd.Context(), fmt.Sprintf("Waiting for JobInstance ID (operation %q).", id))
+		message := fmt.Sprintf("Waiting for JobInstance ID (operation %q).", id)
+		if err := session.logs.notice(cmd.Context(), message); err != nil {
+			return api.JobOperation{}, err
+		}
 		return session.polling.PollOperation(cmd.Context(), session.Client, id, shouldWaitForJobInstanceID)
 	}
 	return operation, nil

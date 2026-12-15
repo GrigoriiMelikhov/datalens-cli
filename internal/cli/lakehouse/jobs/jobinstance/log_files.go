@@ -102,13 +102,17 @@ func openLogFile(path string) (*os.File, error) {
 }
 
 // Polling notices and live records can arrive concurrently.
-func (logs *logFiles) message(text string) {
+func (logs *logFiles) message(text string) error {
 	if logs == nil {
-		return
+		return nil
 	}
 	logs.mu.Lock()
 	defer logs.mu.Unlock()
 	logs.writeLines("log.txt", "[CLI] ", time.Now(), []byte(text))
+	if logs.err != nil {
+		return logs.failure()
+	}
+	return nil
 }
 
 func (logs *logFiles) writeLines(

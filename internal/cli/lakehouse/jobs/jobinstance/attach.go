@@ -46,7 +46,9 @@ func runAttach(
 	session runSession,
 	reader *logReader,
 ) error {
-	session.logs.files.message(fmt.Sprintf("Following JobInstance %q.", reader.instanceID))
+	if err := session.logs.notice(cmd.Context(), fmt.Sprintf("Following JobInstance %q.", reader.instanceID)); err != nil {
+		return reader.reportLogFailure(session.Output, session.logs, err)
+	}
 	writer, err := reader.followRun(cmd, session, reader.waitForInstance)
 	if err != nil {
 		return err
@@ -55,7 +57,7 @@ func runAttach(
 		JobInstanceID string `json:"jobInstanceId"`
 		Status        string `json:"status"`
 	}{reader.instanceID, "SUCCESS"}
-	return writer.reportSuccess(result, fmt.Sprintf("JobInstance %q finished with status SUCCESS.\n", reader.instanceID))
+	return writer.reportSuccess(cmd.Context(), result, fmt.Sprintf("JobInstance %q finished with status SUCCESS.", reader.instanceID))
 }
 
 func (reader *logReader) waitForInstance(ctx context.Context) error {

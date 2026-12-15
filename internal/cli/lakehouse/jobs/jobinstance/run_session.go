@@ -3,6 +3,7 @@ package jobinstance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 
@@ -33,13 +34,11 @@ func openRunSession(
 	if err != nil {
 		return runSession{Session: session}, err
 	}
-	logs := &logOutput{Writer: *session.Output, files: files}
-	logs.Err = cmd.ErrOrStderr()
+	logs := newLogOutput(cmd, session.Output, files)
 	if files != nil {
-		logs.notice(cmd.Context(), "Log directory: "+files.dir)
-		if files.err != nil {
-			_ = files.close()
-			return runSession{Session: session}, files.failure()
+		if err := logs.notice(cmd.Context(), "Log directory: "+files.dir); err != nil {
+			_ = logs.closeFiles()
+			return runSession{Session: session}, err
 		}
 	}
 	return runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}, nil
@@ -57,25 +56,49 @@ func authenticateRun(
 	return open(cmd)
 }
 
+func newLogOutput(
+	cmd *cobra.Command,
+	out *output.Writer,
+	files *logFiles,
+) *logOutput {
+	logs := &logOutput{Writer: *out, files: files, noticeStream: out.Out}
+	logs.Err = cmd.ErrOrStderr()
+	// Keep standalone log records and async execution IDs usable in pipelines.
+	if cmd.Name() == "logs" || isAsyncExecution(cmd) {
+		logs.noticeStream = logs.Err
+	}
+	return logs
+}
+
 func (writer *logOutput) closeFiles() error {
 	err := writer.files.close()
 	writer.files = nil
 	return err
 }
 
-// Retry notices and the program's stderr can come from different goroutines.
-func (writer *logOutput) notice(ctx context.Context, message string) {
-	writer.files.message(message)
-	if writer.Format != "text" {
-		return
+func (writer *logOutput) notice(ctx context.Context, message string) error {
+	if err := writer.files.message(message); err != nil {
+		return err
 	}
-	_ = writer.writeStderr(ctx, []byte(message+"\n"))
+	if writer.Format != "text" {
+		return nil
+	}
+	err := writer.writeText(ctx, writer.noticeStream, []byte(message+"\n"))
+	if errors.Is(err, io.ErrClosedPipe) {
+		return &output.Error{Code: "OUTPUT_CLOSED", Message: "The output pipe closed while reporting job progress.", ExitCode: 1}
+	}
+	return err
 }
 
-func (writer *logOutput) writeStderr(ctx context.Context, data []byte) error {
-	writer.stderrMu.Lock()
-	defer writer.stderrMu.Unlock()
-	_, err := output.WriteContext(ctx, writer.Err, data)
+// The status poller and log reader can write to the same stream concurrently.
+func (writer *logOutput) writeText(
+	ctx context.Context,
+	stream io.Writer,
+	data []byte,
+) error {
+	writer.textMu.Lock()
+	defer writer.textMu.Unlock()
+	_, err := output.WriteContext(ctx, stream, data)
 	return err
 }
 

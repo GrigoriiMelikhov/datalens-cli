@@ -30,10 +30,10 @@ func TestLakehouseLiveLogFiles(t *testing.T) {
 				args = executeJobArgs()
 			}
 			got := execute(t.Context(), opts, append(args, "--log-dir="+dir)...)
-			if got.code != 0 || got.stdout != "one\ntwo\n" || !strings.Contains(got.stderr, "warning\n") ||
-				strings.Contains(got.stderr, "boot") || strings.Contains(got.stderr, "usage") {
+			if got.code != 0 {
 				t.Fatalf("output=%#v", got)
 			}
+			assertLogStreams(t, cmd, dir, got)
 			assertLiveLogs(t, dir)
 		})
 	}
@@ -118,7 +118,7 @@ func TestLakehouseAttachAppendsToExistingLogs(t *testing.T) {
 	})
 	got := execute(t.Context(), opts, jobInstanceArgs("attach", logInstanceFlag, "--log-dir="+dir, "--offset=43")...)
 	data, err := os.ReadFile(path)
-	if got.code != 0 || got.stdout != "second\n" || err != nil || string(data) != "first\nsecond\n" {
+	if got.code != 0 || !strings.Contains(got.stdout, attachStart+"second\n") || err != nil || string(data) != "first\nsecond\n" {
 		t.Fatalf("got=%#v, stdout.txt=%q, err=%v", got, data, err)
 	}
 }
@@ -139,12 +139,43 @@ func TestLakehouseNoLogDirectoryForAsyncOrSnapshot(t *testing.T) {
 	}
 }
 
-func logOutputWithoutDirectory(t *testing.T, stderr string) string {
+func assertLogStreams(
+	t *testing.T,
+	command string,
+	dir string,
+	got execution,
+) {
 	t.Helper()
-	header, tail, ok := strings.Cut(stderr, "\n")
+	header := "Log directory: " + dir + "\n"
+	const program = "one\ntwo\n"
+	const errors = "warning\nother\n"
+	if command == "logs" {
+		if got.stdout != program || got.stderr != header+errors {
+			t.Fatalf("logs output=%#v", got)
+		}
+		return
+	}
+	start, finish := executeStart, "JobInstance \"instance\" completed successfully.\n"
+	if command == "attach" {
+		start, finish = attachStart, "JobInstance \"instance\" finished with status SUCCESS.\n"
+	}
+	if got.stdout != header+start+program+finish || got.stderr != errors {
+		t.Fatalf("%s output=%#v", command, got)
+	}
+	combined, err := os.ReadFile(filepath.Join(dir, "log.txt"))
+	for _, message := range []string{header, start, finish} {
+		if err != nil || strings.Count(string(combined), message) != 1 {
+			t.Fatalf("expected one copy of %q in log.txt, got %q, err=%v", message, combined, err)
+		}
+	}
+}
+
+func logOutputWithoutDirectory(t *testing.T, stdout string) string {
+	t.Helper()
+	header, tail, ok := strings.Cut(stdout, "\n")
 	dir, found := strings.CutPrefix(header, "Log directory: ")
 	if !ok || !found || !filepath.IsAbs(dir) {
-		t.Fatalf("missing temporary log directory: %q", stderr)
+		t.Fatalf("missing temporary log directory: %q", stdout)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "log.txt")); err != nil {
 		t.Fatal(err)

@@ -16,6 +16,8 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
+const executeStart = "Started JobInstance \"instance\" (operation ID: \"operation\").\n"
+
 func TestLakehouseExecuteWaitsForFinalLogs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entry := logRecord("OUT", "same")
@@ -51,12 +53,12 @@ func TestLakehouseExecuteWaitsForFinalLogs(t *testing.T) {
 		}))
 		start := time.Now()
 		got := execute(t.Context(), options, executeJobArgs()...)
-		if got.code != 0 || got.stdout != "same\nsame\n" || reads != 4 || polls != 2 || time.Since(start) != 9*time.Second {
+		if got.code != 0 || got.stderr != "tail\n" || reads != 4 || polls != 2 || time.Since(start) != 9*time.Second {
 			t.Fatalf("result=%#v, reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
-		const want = "Waiting for JobInstance ID (operation \"operation\").\nStarted JobInstance \"instance\" (operation ID: \"operation\").\ntail\nJobInstance \"instance\" completed successfully.\n"
-		if logOutputWithoutDirectory(t, got.stderr) != want {
-			t.Fatalf("stderr=%q", got.stderr)
+		const want = "Waiting for JobInstance ID (operation \"operation\").\nStarted JobInstance \"instance\" (operation ID: \"operation\").\nsame\nsame\nJobInstance \"instance\" completed successfully.\n"
+		if logOutputWithoutDirectory(t, got.stdout) != want {
+			t.Fatalf("stdout=%q", got.stdout)
 		}
 	})
 }
@@ -147,7 +149,7 @@ func TestLakehouseExecuteResumeAfterInterruptOrTimeout(t *testing.T) {
 				result := execute(ctx, options, executeJobArgs("--profile=jobs", "--format="+format, "--timeout=1500ms")...)
 				const hint = "datalens lakehouse jobs instances attach --profile=jobs --job-instance-id=instance --offset=43"
 				if format == "text" {
-					if result.code != 130 || calls != 2 || result.stdout != "first\n" || !strings.Contains(result.stderr, "\n"+hint+"\n") {
+					if result.code != 130 || calls != 2 || logOutputWithoutDirectory(t, result.stdout) != executeStart+"first\n" || !strings.Contains(result.stderr, "\n"+hint+"\n") {
 						t.Fatalf("result=%#v calls=%d", result, calls)
 					}
 					return
@@ -177,10 +179,15 @@ func TestLakehouseExecuteResumeReplaysPartiallyWrittenBatch(t *testing.T) {
 		return jobHTTPResponse(400, "{}"), nil
 	}))
 	var stdout, stderr bytes.Buffer
-	options.Out = probeLogWriter{write: func(_ context.Context, data []byte) (int, error) { cancel(); return stdout.Write(data) }}
+	options.Out = probeLogWriter{write: func(_ context.Context, data []byte) (int, error) {
+		if string(data) == "one\n" {
+			cancel()
+		}
+		return stdout.Write(data)
+	}}
 	options.Err = &stderr
 	code := cli.Execute(ctx, executeJobArgs(), options)
-	if code != 130 || stdout.String() != "one\n" || !strings.Contains(stderr.String(), "attach --profile=jobs --job-instance-id=instance --offset=0\n") {
+	if code != 130 || logOutputWithoutDirectory(t, stdout.String()) != executeStart+"one\n" || !strings.Contains(stderr.String(), "attach --profile=jobs --job-instance-id=instance --offset=0\n") {
 		t.Fatalf("exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 }
@@ -327,7 +334,7 @@ func TestLakehouseExecuteReportsNonzeroReturnCode(t *testing.T) {
 		}
 	}))
 	got := execute(t.Context(), options, executeJobArgs()...)
-	if got.code != 1 || got.stdout != "last\n" || !strings.Contains(got.stderr, "program exited with code 42") {
+	if got.code != 1 || logOutputWithoutDirectory(t, got.stdout) != executeStart+"last\n" || !strings.Contains(got.stderr, "program exited with code 42") {
 		t.Fatalf("unexpected follow result %#v", got)
 	}
 }
@@ -378,7 +385,7 @@ func TestLakehouseExecuteRechecksEmptyBatchStartedBeforeFailure(t *testing.T) {
 			return jobHTTPResponse(400, "{}"), nil
 		}))
 		got := execute(t.Context(), options, executeJobArgs("--timeout=6s")...)
-		if got.code != 1 || got.stdout != "last details\n" || reads != 2 || !strings.Contains(got.stderr, "Job execution failed") {
+		if got.code != 1 || logOutputWithoutDirectory(t, got.stdout) != executeStart+"last details\n" || reads != 2 || !strings.Contains(got.stderr, "Job execution failed") {
 			t.Fatalf("reads=%d got=%#v", reads, got)
 		}
 	})
