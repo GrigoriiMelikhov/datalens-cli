@@ -3,9 +3,13 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -119,9 +123,36 @@ func sendRPCRequest(transport http.RoundTripper, request *http.Request) (*http.R
 		if cause := context.Cause(request.Context()); cause != nil {
 			return nil, cause
 		}
-		return nil, &output.Error{Code: "API_UNAVAILABLE", Message: "Cannot reach the DataLens API. Check the API endpoint and network connection.", ExitCode: 1}
+		return nil, &output.Error{
+			Code: "API_UNAVAILABLE", ExitCode: 1,
+			Message:                 "Cannot reach the DataLens API. Check the API endpoint and network connection.",
+			PermanentTransportError: permanentTransportError(err),
+		}
 	}
 	return response, nil
+}
+
+// Leave unclassified transport failures to the caller's retry policy.
+// Stream resets and socket errors differ across HTTP versions and platforms.
+func permanentTransportError(err error) bool {
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
+		return dns.IsNotFound
+	}
+	var address *net.AddrError
+	var invalidAddress net.InvalidAddrError
+	return errors.Is(err, http.ErrSchemeMismatch) ||
+		errors.As(err, &address) || errors.As(err, &invalidAddress) ||
+		certificateError(err)
+}
+
+func certificateError(err error) bool {
+	var verification *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var roots x509.SystemRootsError
+	return errors.As(err, &verification) || errors.As(err, &authority) ||
+		errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &roots)
 }
 
 func readRPCResponse(
@@ -143,7 +174,10 @@ func readRPCResponse(
 		return nil, cause
 	}
 	if err != nil {
-		return nil, &output.Error{Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1}
+		return nil, &output.Error{
+			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
+			PermanentTransportError: permanentTransportError(err),
+		}
 	}
 	if len(data) > maxResponseSize {
 		return nil, &output.Error{Code: "API_RESPONSE_TOO_LARGE", Message: "The DataLens API response exceeds 64 MiB.", ExitCode: 1}

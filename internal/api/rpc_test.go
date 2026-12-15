@@ -2,11 +2,15 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,6 +154,29 @@ func TestRPCErrorHandling(t *testing.T) {
 		requireCode(t, err, tc.code, tc.exit)
 		if strings.Contains(err.Error(), "server-only-detail") {
 			t.Fatal("exposed the error body")
+		}
+	}
+}
+
+func TestPermanentTransportError(t *testing.T) {
+	for _, test := range []struct {
+		err       error
+		permanent bool
+	}{
+		{&tls.CertificateVerificationError{Err: errors.New("certificate rejected")}, true},
+		{x509.HostnameError{}, true},
+		{x509.CertificateInvalidError{}, true},
+		{x509.UnknownAuthorityError{}, true},
+		{x509.SystemRootsError{}, true},
+		{http.ErrSchemeMismatch, true},
+		{&net.AddrError{Err: "missing port"}, true},
+		{&net.DNSError{IsNotFound: true}, true},
+		{&net.DNSError{IsTemporary: true}, false},
+		{errors.New("connection dropped"), false},
+	} {
+		wrapped := &url.Error{Op: http.MethodPost, Err: test.err}
+		if got := permanentTransportError(wrapped); got != test.permanent {
+			t.Errorf("%T: permanent=%t, want %t", test.err, got, test.permanent)
 		}
 	}
 }

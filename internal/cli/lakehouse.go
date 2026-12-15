@@ -12,7 +12,7 @@ func (a *app) lakehouseCommand() *cobra.Command {
 	jobCommands := jobs.NewCommand(a.lakehouseSession, &a.prompter)
 	jobCommands.AddCommand(
 		jobinstance.NewExecuteCommand(a.lakehouseSession),
-		jobinstance.NewCommand(a.lakehouseSession, &a.prompter),
+		jobinstance.NewCommand(a.lakehouseSession, &a.prompter, &a.writer),
 	)
 	return lakehouse.NewCommand(jobCommands)
 }
@@ -34,14 +34,15 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 		client.ExplicitToken = &a.authToken
 	}
 	if a.format == "text" {
-		client.HelperStderr = cmd.ErrOrStderr()
+		client.HelperStderr = &commandStream{ctx: cmd.Context(), dest: cmd.ErrOrStderr()}
 	}
 	client, err = client.WithResolvedToken(cmd.Context())
 	if err != nil {
-		return lakehouse.Session{}, err
+		return lakehouse.Session{ProfileName: profile.name}, err
 	}
 	return lakehouse.Session{
-		Client: client,
-		Output: &a.writer,
+		ProfileName: profile.name,
+		Client:      client,
+		Output:      &a.writer,
 	}, nil
 }

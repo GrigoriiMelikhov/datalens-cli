@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -23,9 +25,14 @@ type Error struct {
 	RequestID          string   `json:"requestId,omitempty"`
 	OperationID        string   `json:"operationId,omitempty"`
 	JobInstanceID      string   `json:"jobInstanceId,omitempty"`
+	JobInstanceStatus  string   `json:"status,omitempty"`
+	NextOffset         *int64   `json:"nextOffset,omitempty,string"`
 	OperationErrorCode *int     `json:"operationErrorCode,omitempty"`
 	IdempotencyKey     string   `json:"idempotencyKey,omitempty"`
 	UnavailableFiles   []string `json:"unavailableFiles,omitempty"`
+
+	RetryAfter              *time.Duration `json:"-"`
+	PermanentTransportError bool           `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -48,6 +55,9 @@ func (e *Error) Error() string {
 	if e.IdempotencyKey != "" {
 		message += " (idempotency key: " + strconv.Quote(e.IdempotencyKey) + ")"
 	}
+	if e.NextOffset != nil {
+		message += " Continue with --offset=" + strconv.FormatInt(*e.NextOffset, 10) + "."
+	}
 	return message
 }
 
@@ -62,7 +72,11 @@ type Writer struct {
 	Err                 io.Writer
 	Format              string
 	Diagnostics         *Diagnostics
+	ErrorNextOffset     *int64
 	ErrorOperationID    string
+	ErrorJobInstanceID  string
+	ResumeCommand       string
+	ExecutionError      *Error
 	ErrorIdempotencyKey string
 	ErrorWarning        string
 }
@@ -182,41 +196,68 @@ func (w Writer) Failure(failure *Error) error {
 	if failure == nil {
 		return errors.New("failure must not be nil")
 	}
-	if w.ErrorOperationID != "" || w.ErrorIdempotencyKey != "" {
-		withContext := *failure
-		withContext.OperationID = cmp.Or(w.ErrorOperationID, failure.OperationID)
-		if w.ErrorIdempotencyKey != "" {
-			withContext.IdempotencyKey = w.ErrorIdempotencyKey
-			withContext.Message = "Could not confirm whether the request was accepted. " +
-				"To retry the same request, pass the reported key with --idempotency-key. " + failure.Message
-		}
-		failure = &withContext
+	failure = w.withFailureContext(failure)
+	if w.Format == "" || w.Format == "text" {
+		return w.writeTextFailure(failure)
 	}
-	switch w.Format {
-	case "", "text":
-		if w.ErrorWarning != "" {
-			if err := write(w.Err, []byte("Warning: "+w.ErrorWarning+"\n")); err != nil {
-				return err
-			}
-		}
-		if err := write(w.Err, []byte("Error: "+failure.Error()+"\n")); err != nil {
+	if w.Format == "json" {
+		return w.writeJSONFailure(failure)
+	}
+	return errors.New("output format must be text or json")
+}
+
+func (w Writer) withFailureContext(failure *Error) *Error {
+	if w.ErrorOperationID == "" && w.ErrorJobInstanceID == "" && w.ErrorIdempotencyKey == "" && w.ErrorNextOffset == nil {
+		return failure
+	}
+	withContext := *failure
+	withContext.NextOffset = cmp.Or(w.ErrorNextOffset, failure.NextOffset)
+	withContext.OperationID = cmp.Or(w.ErrorOperationID, failure.OperationID)
+	withContext.JobInstanceID = cmp.Or(w.ErrorJobInstanceID, failure.JobInstanceID)
+	if w.ErrorIdempotencyKey != "" {
+		withContext.IdempotencyKey = w.ErrorIdempotencyKey
+		withContext.Message = "Could not confirm whether the request was accepted. " +
+			"To retry the same request, pass the reported key with --idempotency-key. " + failure.Message
+	}
+	return &withContext
+}
+
+func (w Writer) writeTextFailure(failure *Error) error {
+	if w.ExecutionError != nil {
+		w.ErrorWarning = w.ExecutionError.Error()
+	}
+	if w.ErrorWarning != "" {
+		if err := write(w.Err, []byte("Warning: "+w.ErrorWarning+"\n")); err != nil {
 			return err
 		}
-		return w.WriteDiagnostics()
-	case "json":
-		result := struct {
-			Error       *Error       `json:"error"`
-			Diagnostics *Diagnostics `json:"diagnostics,omitempty"`
-			Warning     string       `json:"warning,omitempty"`
-		}{Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning}
-		data, err := json.Marshal(result)
-		if err != nil {
+	}
+	if err := write(w.Err, []byte("Error: "+failure.Error()+"\n")); err != nil {
+		return err
+	}
+	if w.ResumeCommand != "" {
+		if err := write(w.Err, []byte("Resume with:\n"+w.ResumeCommand+"\n")); err != nil {
 			return err
 		}
-		return write(w.Err, append(data, '\n'))
-	default:
-		return errors.New("output format must be text or json")
 	}
+	return w.WriteDiagnostics()
+}
+
+func (w Writer) writeJSONFailure(failure *Error) error {
+	result := struct {
+		Error          *Error       `json:"error"`
+		Diagnostics    *Diagnostics `json:"diagnostics,omitempty"`
+		Warning        string       `json:"warning,omitempty"`
+		ResumeCommand  string       `json:"resumeCommand,omitempty"`
+		ExecutionError *Error       `json:"executionError,omitempty"`
+	}{
+		Error: failure, Diagnostics: w.Diagnostics, Warning: w.ErrorWarning,
+		ResumeCommand: w.ResumeCommand, ExecutionError: w.ExecutionError,
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return write(w.Err, append(data, '\n'))
 }
 
 func (w Writer) WriteDiagnostics() error {
@@ -235,15 +276,70 @@ func write(destination io.Writer, data []byte) error {
 	return err
 }
 
+// PendingWrite means cancellation interrupted the wait for a system write.
+// The write can still complete, so callers must not send the same bytes again.
+type PendingWrite struct {
+	Cause  error
+	Done   <-chan struct{}
+	Result *WriteResult // Optional. Only safe to read after Done closes.
+}
+
+type WriteResult struct {
+	BytesWritten int
+	Err          error
+}
+
+// Wait returns the result of the pending chunk, or nil if its extent is unknown.
+func (w *PendingWrite) Wait(ctx context.Context) *WriteResult {
+	select {
+	case <-w.Done:
+		return w.Result
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func (w *PendingWrite) Error() string { return w.Cause.Error() }
+func (w *PendingWrite) Unwrap() error { return w.Cause }
+
+type contextWriter interface {
+	WriteContext(context.Context, []byte) (int, error)
+}
+
+// WriteContext checks cancellation before writing. Only destinations supporting
+// WriteContext can interrupt a write that is already in progress.
+func WriteContext(
+	ctx context.Context,
+	destination io.Writer,
+	data []byte,
+) (int, error) {
+	if err := context.Cause(ctx); err != nil {
+		return 0, err
+	}
+	if writer, ok := destination.(contextWriter); ok {
+		bytesWritten, err := writer.WriteContext(ctx, data)
+		return bytesWritten, writeError(bytesWritten, len(data), err)
+	}
+	return checkedWriter{destination}.Write(data)
+}
+
 type checkedWriter struct{ io.Writer }
 
 func (w checkedWriter) Write(data []byte) (int, error) {
 	if w.Writer == nil {
 		return 0, errors.New("output stream is not configured")
 	}
-	n, err := w.Writer.Write(data)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
+	bytesWritten, err := w.Writer.Write(data)
+	return bytesWritten, writeError(bytesWritten, len(data), err)
+}
+
+func writeError(
+	bytesWritten int,
+	expected int,
+	err error,
+) error {
+	if err == nil && bytesWritten != expected {
+		return io.ErrShortWrite
 	}
-	return n, err
+	return err
 }

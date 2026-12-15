@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"os"
+
+	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
 type processWriter struct {
@@ -10,11 +12,6 @@ type processWriter struct {
 }
 
 func (w processWriter) WriteContext(ctx context.Context, data []byte) (int, error) {
-	type result struct {
-		n   int
-		err error
-	}
-	done := make(chan result, 1)
 	// An inherited pipe can block until process exit, so a pending write must own its bytes.
 	buf := make([]byte, min(len(data), 64<<10))
 	var written int
@@ -22,20 +19,27 @@ func (w processWriter) WriteContext(ctx context.Context, data []byte) (int, erro
 		if err := context.Cause(ctx); err != nil {
 			return written, err
 		}
-		n := copy(buf, data[written:])
-		go func() {
-			nw, err := w.File.Write(buf[:n])
-			done <- result{nw, err}
-		}()
-		select {
-		case r := <-done:
-			written += r.n
-			if r.err != nil {
-				return written, r.err
-			}
-		case <-ctx.Done():
-			return written, context.Cause(ctx)
+		chunkSize := copy(buf, data[written:])
+		bytesWritten, err := w.writeChunk(ctx, buf[:chunkSize])
+		written += bytesWritten
+		if err != nil {
+			return written, err
 		}
 	}
 	return written, nil
+}
+
+func (w processWriter) writeChunk(ctx context.Context, data []byte) (int, error) {
+	done := make(chan struct{})
+	var result output.WriteResult
+	go func() {
+		defer close(done)
+		result.BytesWritten, result.Err = w.File.Write(data)
+	}()
+	select {
+	case <-done:
+		return result.BytesWritten, result.Err
+	case <-ctx.Done():
+		return 0, &output.PendingWrite{Cause: context.Cause(ctx), Done: done, Result: &result}
+	}
 }

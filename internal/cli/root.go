@@ -80,7 +80,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	cmd, flagArgs, findErr := root.Find(args)
 	commandTimeout := a.timeout
 	hasTimeout := readOutputFlags(cmd, flagArgs)
-	if timeout, err := cmd.Flags().GetDuration("timeout"); err == nil && timeout > 0 {
+	if timeout, err := cmd.Flags().GetDuration("timeout"); err == nil {
 		commandTimeout = timeout
 	}
 	isTerminal := options.IsTerminal(options.In)
@@ -97,7 +97,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	if waitForConfirmation {
 		a.prompter.StartTimeout = startTimeout
-	} else if hasTimeout || cmd.Name() != "setup" {
+	} else if commandTimeout > 0 && (hasTimeout || cmd.Name() != "setup") {
 		startTimeout(cmd)
 	}
 	defer func() {
@@ -166,7 +166,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		if a.format != "text" && a.format != "json" {
 			return usageError("format must be text or json")
 		}
-		if timeout, _ := cmd.Flags().GetDuration("timeout"); timeout <= 0 {
+		if timeout, _ := cmd.Flags().GetDuration("timeout"); cmd.Flags().Changed("timeout") && timeout <= 0 {
 			return usageError("timeout must be greater than zero")
 		}
 		a.nonInteractive = a.nonInteractive || !isTerminal
@@ -184,9 +184,19 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		err = errors.Join(helpErr, stdout.err, stderr.err)
 	}
 	if cause := context.Cause(ctx); cause != nil {
+		// An interrupt can arrive after the final JSON result reached stderr.
+		// A progress message from a failed command must not hide its error.
+		if err == nil && a.format == "json" && stderr.wroteBytes {
+			return classifyFailure(cause).ExitCode
+		}
 		err = cause
-	} else if closedOutputPipe(stdout.err) {
-		return 0
+	} else if closedOutputPipe(stdout.err) && closedOutputPipe(err) {
+		// A closed pipe can end log output early, but must not hide a known job failure.
+		if a.writer.ExecutionError == nil {
+			return 0
+		}
+		err = a.writer.ExecutionError
+		a.writer.ExecutionError = nil
 	}
 	if err == nil {
 		if !shownHelp && !cmd.Hidden && isTerminal && a.shouldNotifyUpdate() {
@@ -196,9 +206,14 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	}
 	if cause := cmp.Or(context.Cause(ctx), context.Cause(commandContext)); cause != nil {
 		err = cause
-		// Allow the final error to reach stderr even after the command timed out.
+	}
+	if commandContext.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		// A token helper can hit its own deadline while stderr is blocked.
 		reportCtx, stop := context.WithTimeout(context.WithoutCancel(commandContext), 100*time.Millisecond)
 		defer stop()
+		if a.format == "json" && stderr.interruptedWriteMayHaveOutput(reportCtx) {
+			return classifyFailure(err).ExitCode
+		}
 		stderr = &commandStream{ctx: reportCtx, dest: options.Err}
 	}
 	a.writer.Err = stderr

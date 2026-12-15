@@ -250,9 +250,28 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
 
-The command prints the JobInstance ID and the operation ID as text or as `jobInstanceId` and `operationId` in JSON. If the operation initially has only the Job ID, the command polls until the JobInstance ID becomes available. The command can return while the run is still in progress. If it receives an operation error, the error output includes the operation ID, the JobInstance ID when available, and the API operation error code (`operationErrorCode` in JSON). The default timeout is 30 seconds.
+By default, `execute` shows logs as they arrive and waits for the run to finish. On success, it waits for the service to mark the logs as complete so you can see late messages. If the run fails or is cancelled, the CLI stops at the final batch or the first empty batch requested after it learned the outcome. It repeats any earlier request that returned an empty, nonfinal batch after the status changed. The same rules apply to [attach](#attach-to-a-lakehouse-jobinstance).
 
-The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. It retries transient submission failures with the same request and key until the command deadline. If the operation is pending, the CLI reads it through `getLakehouseOperation` and takes the instance ID from the Execute metadata.
+In text mode the program's stdout and stderr go to the corresponding streams. The CLI prints the JobInstance ID and the operation ID to stderr when the run starts. It reports the outcome there when the run finishes. With `--format=json`, stdout contains the same array of log records as [instances logs](#read-lakehouse-jobinstance-logs). On success, stderr contains `jobInstanceId` and `operationId` as JSON. A failed or cancelled run, a nonzero program exit code, or a log read error makes the command exit with a nonzero code. If the program receiving logs from stdout closes the pipe early, `execute` and `attach` exit with a nonzero code. The CLI prints a command to resume on stderr.
+
+Use `--async` to print the JobInstance ID and the operation ID to stdout as soon as they are available, without reading logs. Add `--output FILE` to save them in a new JSON file instead. This option requires `--async`. If the file exists, the CLI stops before starting the run. If the file is removed or replaced while the run starts, the CLI reports both IDs on stderr and leaves the replacement untouched.
+
+```sh
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID --async
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID --async --output=run.json
+```
+
+For example, `run.json` could contain `{"jobInstanceId":"instance-1","operationId":"operation-1"}`.
+
+Neither mode has an overall time limit by default. Set `--timeout` to limit the entire command, including authentication. Ctrl+C and timeouts stop the CLI without cancelling the run. If an error or interruption stops log reading early, stderr shows an [attach command](#attach-to-a-lakehouse-jobinstance) with the selected profile, JobInstance ID, and next offset. A partially printed batch may be repeated so you do not miss any messages.
+
+The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. It checks the operation with `getLakehouseOperation` and reads logs with `readLakehouseJobInstanceLogs`. When retrying a launch, the CLI reuses the same request and idempotency key.
+
+For `execute`, `attach`, and `logs`, authentication and each API request have separate 30-second limits. Each request allows up to five retries for temporary failures and five separate retries for HTTP 429. A successful request resets its retry counters. When an HTTP 429 response includes `Retry-After`, the CLI pauses both status checks and log reads for the requested time plus a small random delay. The pause counts toward `--timeout`.
+
+If a request keeps timing out, `API_REQUEST_TIMEOUT` names the affected API call. `TIMEOUT` indicates that authentication or the command as a whole timed out.
+
+In text mode, the CLI reports retries on stderr. With `--format=json --debug`, diagnostics are part of the JSON result. When `logs` has no continuation or `execute --async` saves the IDs to a file, stderr contains a JSON object with just the `diagnostics` field. If a timeout interrupts this write, check the exit code. The CLI avoids appending a second JSON object to stderr.
 
 The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
 
@@ -270,6 +289,48 @@ datalens lakehouse jobs instances list --profile=work --job-id=JOB_ID \
 List returns one page and defaults to 10 JobInstances. Use `--page-size` to set a value from 1 to 100. Pass a nonempty `nextPageToken` as `--page-token` with the same Job ID and page size to continue, even when `jobInstances` is empty. An empty token marks the last page.
 
 The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
+
+### Read Lakehouse JobInstance logs
+
+Use the JobInstance ID returned by Execute. By default, the command reads from the beginning. It calls `readLakehouseJobInstanceLogs` until it receives an empty batch or prints the final batch. The run can still be active when the command exits.
+
+```sh
+datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID
+```
+
+If more logs may appear, the command prints the last received offset and the offset to use when reading logs again. This message goes to stderr and appears only if the command read at least one record. For example, after record 42 it prints `Last offset: 42. Continue with --offset=43.` The starting offset is inclusive, so `--offset=42` would print record 42 again.
+
+```sh
+datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID --offset=43
+```
+
+In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. The CLI adds a newline to each record that does not already end in one. It preserves spaces and existing line breaks. Records from log files and records with no recognized stream go to stderr along with CLI messages.
+
+With `--format=json`, the CLI writes all records to stdout as one JSON array in the order received. Each record stores the message as a list of bytes in `content.data`. For example, `[79,75,10]` represents `OK` followed by a newline. When there is a continuation, stderr contains the two offsets as JSON, such as `{"lastOffset":"42","nextOffset":"43"}`.
+
+The exit code reports whether reading succeeded. It does not report the run's status. The CLI retries temporary read errors at the same offset. If reading fails after printing records, stderr shows where to resume with `--offset` or `error.nextOffset` in JSON. Interrupting a write can leave an incomplete JSON array.
+
+There is no overall time limit by default. Each request for a log batch has a 30-second limit. Set `--timeout` to limit the entire command, including authentication. Ctrl+C stops local reading and leaves the JobInstance running.
+
+### Attach to a Lakehouse JobInstance
+
+Use `attach` to watch an existing run without starting another one. Pass the JobInstance ID from `execute`. The command reads from the beginning by default. To resume after an interruption or a read error, use the command printed to stderr by `execute` or `attach`.
+
+```sh
+datalens lakehouse jobs instances attach --profile=work --job-instance-id=JOB_INSTANCE_ID
+datalens lakehouse jobs instances attach --profile=work --job-instance-id=JOB_INSTANCE_ID --offset=43
+```
+
+The second command starts at offset 43, including that record. If you interrupt a batch, the resume command starts at the beginning of that batch, so you may see some records again. Ctrl+C stops the CLI and leaves the run alone. Use `--timeout` to limit the entire command. There is no overall time limit by default.
+
+The CLI reads logs with `readLakehouseJobInstanceLogs` and checks the status with `getLakehouseJobInstance` in parallel. Each request has a 30-second limit. The CLI retries temporary log read errors at the same offset, even after the run ends. Both `execute` and `attach` check status every 3 seconds. After consecutive empty batches they wait 3, 6, then 12 seconds between log reads. New records reset the delay. Both requests share a rate limit, including when several batches are ready at once. Use [instances logs](#read-lakehouse-jobinstance-logs) to stop at the first empty batch.
+
+- On `SUCCESS`, the CLI waits for the final log batch and exits with code 0. If the service never marks the logs as complete, the CLI keeps waiting.
+- On `ERROR` or `CANCELLED`, the CLI prints the remaining available records and exits with code 1. If it reaches an empty batch before the service marks the logs as complete, it warns that more records may arrive and shows how to resume.
+
+Log output uses the same streams as `instances logs`. The final status goes to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
+
+If reading logs also fails, `error` describes the read failure and `executionError.status` holds the run status. The reason for the failed or cancelled run appears in `executionError.apiMessage` when available. If the CLI stops before it learns the outcome, it omits the run status.
 
 ### Cancel a Lakehouse JobInstance
 

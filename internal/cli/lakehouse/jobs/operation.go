@@ -13,11 +13,6 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/output"
 )
 
-const (
-	requestInterval      = time.Second
-	maxRequestRetryDelay = 10 * time.Second
-)
-
 func NewIdempotencyKey() string {
 	var id [16]byte
 	rand.Read(id[:])
@@ -26,18 +21,16 @@ func NewIdempotencyKey() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
 }
 
-func RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error)) (api.JobOperation, error) {
-	delay := requestInterval
-	for {
-		operation, err := submit()
-		if err == nil || !canRetryRequest(err) {
-			return operation, err
-		}
-		if err := waitForRequest(ctx, delay); err != nil {
-			return api.JobOperation{}, err
-		}
-		delay = min(delay*2, maxRequestRetryDelay)
-	}
+func (p *Polling) RetrySubmission(ctx context.Context, submit func() (api.JobOperation, error)) (api.JobOperation, error) {
+	return retry(ctx, p, submit, canRetryRequest, time.Second)
+}
+
+func RetryRead[T any](
+	ctx context.Context,
+	p *Polling,
+	read func() (T, error),
+) (T, error) {
+	return retry(ctx, p, read, canRetryPoll, time.Second)
 }
 
 // ShouldReportProgress reports whether to print a text update for a pending operation.
@@ -56,49 +49,38 @@ func WaitForCompletion(
 	if operation.Done {
 		return operation, nil
 	}
-	return PollOperation(ctx, client, operation.ID, func(operation api.JobOperation) bool {
+	return new(Polling).PollOperation(ctx, client, operation.ID, func(operation api.JobOperation) bool {
 		return !operation.Done
 	})
 }
 
-func PollOperation(
+func (p *Polling) PollOperation(
 	ctx context.Context,
 	client api.LakehouseClient,
 	operationID string,
 	shouldContinue func(api.JobOperation) bool,
 ) (api.JobOperation, error) {
-	delay := requestInterval
+	interval := time.Second
+	if p.run {
+		interval = RunPollInterval
+	}
 	for {
-		if err := waitForRequest(ctx, delay); err != nil {
+		if err := WaitForNextRead(ctx, interval); err != nil {
 			return api.JobOperation{}, err
 		}
-		operation, err := client.GetOperation(ctx, operationID)
+		operation, err := retry(ctx, p, func() (api.JobOperation, error) {
+			return client.GetOperation(ctx, operationID)
+		}, canRetryPoll, 2*time.Second)
 		if err != nil {
-			if !canRetryPoll(err) {
-				return api.JobOperation{}, err
-			}
-			delay = min(delay*2, maxRequestRetryDelay)
-			continue
+			return api.JobOperation{}, err
 		}
 		if operation.ID != operationID {
 			return api.JobOperation{}, InvalidOperationResponse()
 		}
-		if shouldContinue(operation) {
-			delay = requestInterval
-			continue
+		if !shouldContinue(operation) {
+			return operation, nil
 		}
-		return operation, nil
 	}
-}
-
-func waitForRequest(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-	}
-	return context.Cause(ctx)
 }
 
 func canRetryPoll(err error) bool {
@@ -107,11 +89,14 @@ func canRetryPoll(err error) bool {
 }
 
 func canRetryRequest(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	var failure *output.Error
-	if !errors.As(err, &failure) {
+	if !errors.As(err, &failure) || failure.PermanentTransportError {
 		return false
 	}
-	return failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
+	return failure.Code == "API_REQUEST_TIMEOUT" || failure.Code == "API_UNAVAILABLE" || failure.Code == "API_READ_FAILED" ||
 		failure.HTTPStatus == http.StatusTooManyRequests ||
 		(failure.HTTPStatus >= http.StatusInternalServerError && failure.HTTPStatus < 600)
 }

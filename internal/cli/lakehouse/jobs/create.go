@@ -151,7 +151,7 @@ func createJobWithRetry(
 	client api.LakehouseClient,
 	request api.CreateJobRequest,
 ) (api.JobOperation, error) {
-	return RetrySubmission(ctx, func() (api.JobOperation, error) {
+	return new(Polling).RetrySubmission(ctx, func() (api.JobOperation, error) {
 		return client.CreateJob(ctx, request)
 	})
 }

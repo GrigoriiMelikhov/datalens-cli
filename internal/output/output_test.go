@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -203,6 +204,34 @@ func TestWriteFailures(t *testing.T) {
 	}
 }
 
+func TestWriteContextSkipsCanceledWrite(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	stopped := errors.New("stop reading")
+	cancel(stopped)
+
+	var dst bytes.Buffer
+	written, err := WriteContext(ctx, &dst, []byte("data"))
+	if written != 0 || !errors.Is(err, stopped) || dst.Len() != 0 {
+		t.Fatalf("written=%d err=%v output=%q", written, err, dst.String())
+	}
+}
+
+func TestWriteContextDetectsPartialWrites(t *testing.T) {
+	for _, test := range []struct {
+		writeErr error
+		wantErr  error
+	}{
+		{nil, io.ErrShortWrite},
+		{io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		dst := partialContextWriter{err: test.writeErr}
+		written, err := WriteContext(t.Context(), &dst, []byte("data"))
+		if written != 1 || !errors.Is(err, test.wantErr) {
+			t.Fatalf("written=%d err=%v, want 1 and %v", written, err, test.wantErr)
+		}
+	}
+}
+
 func TestInvalidWriterUse(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	writer := Writer{Out: &stdout, Err: &stderr, Format: "xml"}
@@ -244,4 +273,13 @@ type failingWriter struct {
 
 func (w failingWriter) Write([]byte) (int, error) {
 	return 0, w.err
+}
+
+type partialContextWriter struct {
+	bytes.Buffer
+	err error
+}
+
+func (w *partialContextWriter) WriteContext(context.Context, []byte) (int, error) {
+	return 1, w.err
 }

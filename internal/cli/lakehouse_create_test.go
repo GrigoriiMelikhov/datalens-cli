@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -262,6 +262,15 @@ env:
 }
 
 func TestLakehouseCreateRetriesWithTheSameRequestBeforeAndAfterUploading(t *testing.T) {
+	for _, failure := range []error{io.ErrUnexpectedEOF, os.NewSyscallError("read", syscall.ECONNABORTED)} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			checkCreateRetryAfterUpload(t, failure)
+		})
+	}
+}
+
+func checkCreateRetryAfterUpload(t *testing.T, failure error) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		const yaml = "cmd: cat data.txt\ncloud-instance-types: [c1.4]\ninputs: [data.txt]\n"
 		const input = "job input"
@@ -325,7 +334,7 @@ func TestLakehouseCreateRetriesWithTheSameRequestBeforeAndAfterUploading(t *test
 					return jobHTTPResponse(http.StatusOK, string(response)), nil
 				}
 				acceptedOperations[key] = finishedJob()
-				return nil, errors.New("connection dropped after accepting Create")
+				return nil, failure
 			default:
 				t.Fatalf("unexpected request %s", request.URL)
 				return nil, nil
@@ -522,7 +531,7 @@ func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
 				polls = append(polls, time.Since(start))
 				switch len(polls) {
 				case 1:
-					return nil, errors.New("network unavailable")
+					return nil, io.ErrUnexpectedEOF
 				case 2:
 					return jobHTTPResponse(http.StatusTooManyRequests, `{}`), nil
 				case 3, 4, 5:

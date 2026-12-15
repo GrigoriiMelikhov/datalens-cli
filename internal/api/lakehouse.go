@@ -20,11 +20,12 @@ import (
 )
 
 type LakehouseClient struct {
-	Profile       config.Profile
-	ExplicitToken *string
-	LookupEnv     func(string) string
-	HelperStderr  io.Writer
-	Transport     http.RoundTripper
+	Profile        config.Profile
+	ExplicitToken  *string
+	LookupEnv      func(string) string
+	HelperStderr   io.Writer
+	Transport      http.RoundTripper
+	RequestTimeout time.Duration
 }
 
 // WithResolvedToken returns a client that reuses the selected token for the current command.
@@ -134,15 +135,70 @@ func (operation JobOperation) CreatedJobID() string {
 
 // JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
 func (operation JobOperation) JobInstanceID() string {
-	var payload struct {
-		Metadata struct {
-			ID string `json:"id"`
-		} `json:"metadata"`
-	}
-	if err := json.Unmarshal(operation.Metadata, &payload); err != nil {
+	var id string
+	if json.Unmarshal(operation.executionMetadata().ID, &id) != nil {
 		return ""
 	}
-	return strings.TrimSpace(payload.Metadata.ID)
+	return strings.TrimSpace(id)
+}
+
+type executionMetadata struct {
+	ID     json.RawMessage `json:"id"`
+	Status json.RawMessage `json:"status"`
+}
+
+func (operation JobOperation) executionMetadata() executionMetadata {
+	var payload struct {
+		Metadata executionMetadata `json:"metadata"`
+	}
+	if json.Unmarshal(operation.Metadata, &payload) != nil {
+		return executionMetadata{}
+	}
+	return payload.Metadata
+}
+
+func (operation JobOperation) ExecutionStatus() string {
+	raw := operation.executionMetadata().Status
+	if raw == nil {
+		// The operation can complete without any status metadata.
+		return "STATUS_UNSPECIFIED"
+	}
+	var status string
+	if json.Unmarshal(raw, &status) != nil {
+		return ""
+	}
+	return status
+}
+
+func (operation JobOperation) ValidExecutionResponse() bool {
+	if operation.Error != nil {
+		return true
+	}
+	if operation.Done && jsontext.Value(operation.Response).Kind() != '{' {
+		return false
+	}
+	return knownJobInstanceStatus(operation.ExecutionStatus())
+}
+
+func knownJobInstanceStatus(status string) bool {
+	switch status {
+	case "STATUS_UNSPECIFIED", "CREATED", "PREPARING", "EXECUTING", "UPLOADING_OUTPUT",
+		"CANCELLING", "SUCCESS", "ERROR", "CANCELLED":
+		return true
+	default:
+		return false
+	}
+}
+
+// ExecutionReturnCode is optional, for example when the program never started.
+func (operation JobOperation) ExecutionReturnCode() (*int32, error) {
+	var response struct {
+		ReturnCode *int32 `json:"returnCode"`
+	}
+	if len(operation.Response) != 0 && json.Unmarshal(operation.Response, &response) != nil {
+		return nil, invalidLakehouseResponse("getLakehouseOperation")
+	}
+	return response.ReturnCode, nil
 }
 
 type OperationError struct {
@@ -389,6 +445,45 @@ func (client LakehouseClient) GetJobInstance(ctx context.Context, id string) (js
 		return nil, invalidLakehouseResponse(getJobInstanceAction)
 	}
 	return result, nil
+}
+
+type JobInstanceState struct {
+	Status        string `json:"status"`
+	StatusDetails string `json:"statusDetails"`
+}
+
+// GetJobInstanceState returns the run status and a message safe to display.
+func (client LakehouseClient) GetJobInstanceState(ctx context.Context, id string) (JobInstanceState, error) {
+	raw, err := client.GetJobInstance(ctx, id)
+	if err != nil {
+		return JobInstanceState{}, err
+	}
+	var instance struct {
+		State jsontext.Value `json:"state"`
+	}
+	if err := jsonv2.Unmarshal(raw, &instance); err != nil || instance.State == nil {
+		return JobInstanceState{}, invalidLakehouseResponse(getJobInstanceAction)
+	}
+	if instance.State.Kind() == 'n' {
+		return JobInstanceState{Status: "STATUS_UNSPECIFIED"}, nil
+	}
+	return client.decodeJobInstanceState(instance.State)
+}
+
+func (client LakehouseClient) decodeJobInstanceState(raw jsontext.Value) (JobInstanceState, error) {
+	var state JobInstanceState
+	if err := jsonv2.Unmarshal(raw, &state); err != nil {
+		return JobInstanceState{}, invalidLakehouseResponse(getJobInstanceAction)
+	}
+	if !knownJobInstanceStatus(state.Status) {
+		return JobInstanceState{}, invalidLakehouseResponse(getJobInstanceAction)
+	}
+	if (state.Status == "ERROR" || state.Status == "CANCELLED") && client.ExplicitToken != nil {
+		state.StatusDetails = safeErrorMessage(state.StatusDetails, *client.ExplicitToken)
+	} else {
+		state.StatusDetails = ""
+	}
+	return state, nil
 }
 
 func (client LakehouseClient) ListJobInstances(ctx context.Context, request ListJobInstancesRequest) (ListJobInstancesResponse, error) {
@@ -716,7 +811,17 @@ func (client LakehouseClient) request(
 	return decodeLakehouseResponse(raw, action, response)
 }
 
-func (client LakehouseClient) call(ctx context.Context, action string, request any) (json.RawMessage, error) {
+func (client LakehouseClient) call(
+	ctx context.Context,
+	action string,
+	request any,
+) (json.RawMessage, error) {
+	if client.RequestTimeout > 0 {
+		timeout := &output.Error{Code: "API_REQUEST_TIMEOUT", Message: action + " request timed out.", ExitCode: 1}
+		requestCtx, cancel := context.WithTimeoutCause(ctx, client.RequestTimeout, timeout)
+		defer cancel()
+		ctx = requestCtx
+	}
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
