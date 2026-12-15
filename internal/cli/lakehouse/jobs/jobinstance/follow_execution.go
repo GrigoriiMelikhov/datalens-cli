@@ -148,10 +148,8 @@ func waitForExecutionResult(
 	session runSession,
 	operation api.JobOperation,
 ) error {
-	if operation.Error == nil && !operation.Done {
-		completed, err := session.polling.PollOperation(ctx, session.Client, operation.ID, func(current api.JobOperation) bool {
-			return !current.Done && current.Error == nil
-		})
+	if executionPending(operation) {
+		completed, err := session.polling.PollOperation(ctx, session.Client, operation.ID, executionPending)
 		if err != nil {
 			return err
 		}
@@ -167,7 +165,7 @@ func waitForExecutionResult(
 }
 
 func checkExecutionResult(operation api.JobOperation) error {
-	if operation.Done && !operation.HasResponse() {
+	if !operation.ValidExecutionResponse() {
 		return jobs.InvalidOperationResponse()
 	}
 	status := operation.ExecutionStatus()

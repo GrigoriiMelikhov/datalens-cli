@@ -75,8 +75,11 @@ func runExecuteJob(
 	}
 	instanceID := operation.JobInstanceID()
 	session.Output.ErrorJobInstanceID = instanceID
+	if !operation.ValidExecutionResponse() {
+		return jobs.InvalidOperationResponse()
+	}
 	if isAsyncExecution(cmd) || instanceID == "" {
-		return reportJobExecution(session, operation, file)
+		return reportJobExecution(cmd.Context(), session, operation, file)
 	}
 	return followExecution(cmd, session, operation)
 }
@@ -267,10 +270,15 @@ func submissionOutcomeUnknown(err error) bool {
 }
 
 func shouldWaitForJobInstanceID(operation api.JobOperation) bool {
-	return !operation.Done && operation.Error == nil && operation.JobInstanceID() == ""
+	return executionPending(operation) && operation.JobInstanceID() == ""
+}
+
+func executionPending(operation api.JobOperation) bool {
+	return !operation.Done && operation.Error == nil && operation.ValidExecutionResponse()
 }
 
 func reportJobExecution(
+	ctx context.Context,
 	session runSession,
 	operation api.JobOperation,
 	file *executionOutput,
@@ -279,7 +287,7 @@ func reportJobExecution(
 	if operation.Error != nil {
 		return jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
 	}
-	if instanceID == "" || (operation.Done && !operation.HasResponse()) {
+	if instanceID == "" {
 		return jobs.InvalidOperationResponse()
 	}
 	ids := executionIDs{JobInstanceID: instanceID, OperationID: operation.ID}
@@ -287,9 +295,11 @@ func reportJobExecution(
 		if err := file.save(ids); err != nil {
 			return err
 		}
-		return session.Output.WriteDiagnostics()
+		return session.logs.writeRunDiagnostics()
 	}
-	return session.Output.Result(ids, fmt.Sprintf("Started JobInstance %s (operation ID: %s).\n", instanceID, operation.ID))
+	writer := session.logs.Writer
+	writer.Out = runStdout{ctx: ctx, out: writer.Out}
+	return writer.Result(ids, fmt.Sprintf("Started JobInstance %s (operation ID: %s).\n", instanceID, operation.ID))
 }
 
 func (out *executionOutput) save(ids executionIDs) error {

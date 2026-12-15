@@ -2,6 +2,8 @@ package jobinstance
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
@@ -50,4 +52,22 @@ func (writer *logOutput) writeStderr(ctx context.Context, data []byte) error {
 	defer writer.stderrMu.Unlock()
 	_, err := output.WriteContext(ctx, writer.Err, data)
 	return err
+}
+
+// When the result goes to a file or stdout contains a log array, diagnostics
+// are the only document on stderr.
+func (writer *logOutput) writeRunDiagnostics() error {
+	if writer.Format != "json" || writer.Diagnostics == nil {
+		return writer.WriteDiagnostics()
+	}
+	return json.NewEncoder(writer.Err).Encode(map[string]*output.Diagnostics{"diagnostics": writer.Diagnostics})
+}
+
+type runStdout struct {
+	ctx context.Context
+	out io.Writer
+}
+
+func (stream runStdout) Write(data []byte) (int, error) {
+	return output.WriteContext(stream.ctx, stream.out, data)
 }

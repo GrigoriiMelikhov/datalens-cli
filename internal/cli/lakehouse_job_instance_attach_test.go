@@ -318,6 +318,36 @@ func TestLakehouseAttachResumeDuringAuthentication(t *testing.T) {
 	}
 }
 
+func TestLakehouseAttachRechecksEmptyBatchStartedBeforeFailure(t *testing.T) {
+	for _, status := range []string{"ERROR", "CANCELLED"} {
+		t.Run(status, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				empty := make(chan struct{})
+				reads := 0
+				options := attachOptions(t, func(*http.Request) (*http.Response, error) {
+					<-empty
+					return instanceState(status), nil
+				}, func(r *http.Request, offset string) (*http.Response, error) {
+					reads++
+					if offset != "43" {
+						t.Fatalf("offset=%q", offset)
+					}
+					if reads == 1 {
+						close(empty)
+						synctest.Wait()
+						return jobHTTPResponse(200, logBatch("0", false)), nil
+					}
+					return jobHTTPResponse(200, logBatch("43", true, logRecord("ERR", "last details"))), nil
+				})
+				got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=43")...)
+				if got.code != 1 || reads != 2 || !strings.HasPrefix(got.stderr, "last details\n") || !strings.Contains(got.stderr, status) {
+					t.Fatalf("reads=%d got=%#v", reads, got)
+				}
+			})
+		})
+	}
+}
+
 func TestLakehouseAttachDrainsFailedRun(t *testing.T) {
 	for _, status := range []string{"ERROR", "CANCELLED"} {
 		t.Run(status, func(t *testing.T) {

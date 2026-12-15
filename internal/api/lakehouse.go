@@ -135,12 +135,16 @@ func (operation JobOperation) CreatedJobID() string {
 
 // JobInstanceID reads the instance ID from the CPL ExecuteJobMetadata payload.
 func (operation JobOperation) JobInstanceID() string {
-	return strings.TrimSpace(operation.executionMetadata().ID)
+	var id string
+	if json.Unmarshal(operation.executionMetadata().ID, &id) != nil {
+		return ""
+	}
+	return strings.TrimSpace(id)
 }
 
 type executionMetadata struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
+	ID     json.RawMessage `json:"id"`
+	Status json.RawMessage `json:"status"`
 }
 
 func (operation JobOperation) executionMetadata() executionMetadata {
@@ -154,12 +158,36 @@ func (operation JobOperation) executionMetadata() executionMetadata {
 }
 
 func (operation JobOperation) ExecutionStatus() string {
-	return operation.executionMetadata().Status
+	raw := operation.executionMetadata().Status
+	if raw == nil {
+		// The operation can complete without any status metadata.
+		return "STATUS_UNSPECIFIED"
+	}
+	var status string
+	if json.Unmarshal(raw, &status) != nil {
+		return ""
+	}
+	return status
 }
 
-func (operation JobOperation) HasResponse() bool {
-	response := bytes.TrimSpace(operation.Response)
-	return len(response) != 0 && !bytes.Equal(response, []byte("null"))
+func (operation JobOperation) ValidExecutionResponse() bool {
+	if operation.Error != nil {
+		return true
+	}
+	if operation.Done && jsontext.Value(operation.Response).Kind() != '{' {
+		return false
+	}
+	return knownJobInstanceStatus(operation.ExecutionStatus())
+}
+
+func knownJobInstanceStatus(status string) bool {
+	switch status {
+	case "STATUS_UNSPECIFIED", "CREATED", "PREPARING", "EXECUTING", "UPLOADING_OUTPUT",
+		"CANCELLING", "SUCCESS", "ERROR", "CANCELLED":
+		return true
+	default:
+		return false
+	}
 }
 
 // ExecutionReturnCode is optional, for example when the program never started.
@@ -447,17 +475,13 @@ func (client LakehouseClient) decodeJobInstanceState(raw jsontext.Value) (JobIns
 	if err := jsonv2.Unmarshal(raw, &state); err != nil {
 		return JobInstanceState{}, invalidLakehouseResponse(getJobInstanceAction)
 	}
-	switch state.Status {
-	case "STATUS_UNSPECIFIED", "CREATED", "PREPARING", "EXECUTING", "UPLOADING_OUTPUT", "CANCELLING", "SUCCESS":
-		state.StatusDetails = ""
-	case "ERROR", "CANCELLED":
-		if client.ExplicitToken == nil {
-			state.StatusDetails = ""
-		} else {
-			state.StatusDetails = safeErrorMessage(state.StatusDetails, *client.ExplicitToken)
-		}
-	default:
+	if !knownJobInstanceStatus(state.Status) {
 		return JobInstanceState{}, invalidLakehouseResponse(getJobInstanceAction)
+	}
+	if (state.Status == "ERROR" || state.Status == "CANCELLED") && client.ExplicitToken != nil {
+		state.StatusDetails = safeErrorMessage(state.StatusDetails, *client.ExplicitToken)
+	} else {
+		state.StatusDetails = ""
 	}
 	return state, nil
 }

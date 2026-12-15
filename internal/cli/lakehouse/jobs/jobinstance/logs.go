@@ -129,15 +129,22 @@ func (reader *logReader) read(ctx context.Context, writer *logOutput) error {
 }
 
 func (reader *logReader) nextBatch(ctx context.Context) (api.JobLogBatch, error) {
+	var failedBeforeRead bool
 	read := func() (api.JobLogBatch, error) {
+		// Take the snapshot for each actual request, including retries.
+		failedBeforeRead = reader.runFailed.Load()
 		return readLogBatch(ctx, reader.client, reader.instanceID, reader.offset)
 	}
 	// A nonempty batch returns to read immediately and resets the idle delay.
 	interval := jobs.RunPollInterval
 	for {
 		batch, err := jobs.RetryRead(ctx, reader.polling, read)
-		if err != nil || !reader.follow || batch.Finished || len(batch.Records) != 0 || reader.runFailed.Load() {
+		if err != nil || !reader.follow || batch.Finished || len(batch.Records) != 0 || failedBeforeRead {
 			return batch, err
+		}
+		if reader.runFailed.Load() {
+			// This empty batch may predate the failure. Read the same offset once more.
+			continue
 		}
 		if err := jobs.WaitForNextRead(ctx, interval); err != nil {
 			return api.JobLogBatch{}, err
@@ -261,7 +268,7 @@ func (writer *logOutput) closeJSONArray(ctx context.Context) (int, error) {
 
 func (writer *logOutput) writeSummary(continuation *logContinuation) error {
 	if continuation == nil {
-		return writer.WriteDiagnostics()
+		return writer.writeRunDiagnostics()
 	}
 	// Keep stdout exclusively for log records.
 	writer.Out = writer.Err

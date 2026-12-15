@@ -201,6 +201,49 @@ func TestLakehouseExecuteAsyncOutput(t *testing.T) {
 	}
 }
 
+func TestLakehouseExecuteAsyncTimeoutCoversOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		options := acceptedExecutionOptions(t)
+		var stderr bytes.Buffer
+		options.Out = resultPipe{delay: 10 * time.Second}
+		options.Err = &stderr
+		start := time.Now()
+		code := cli.Execute(t.Context(), executeJobArgs("--async", "--timeout=1s", "--format=json"), options)
+		if code != 1 || time.Since(start) != time.Second {
+			t.Fatalf("elapsed=%v exit=%d", time.Since(start), code)
+		}
+		failure := document(t, stderr.String())["error"].(map[string]any)
+		if failure["code"] != "TIMEOUT" || failure["jobInstanceId"] != "instance" || failure["operationId"] != "operation" {
+			t.Fatalf("lost IDs on timeout: %s", &stderr)
+		}
+	})
+}
+
+func TestLakehouseExecuteAsyncTimeoutCoversDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ids.json")
+		options := acceptedExecutionOptions(t)
+		options.Err = resultPipe{delay: 10 * time.Second}
+		args := executeJobArgs("--async", "--output="+path, "--debug", "--timeout=1s", "--format=json")
+		start := time.Now()
+		code := cli.Execute(t.Context(), args, options)
+		if code != 1 || time.Since(start) != 1100*time.Millisecond {
+			t.Fatalf("elapsed=%v exit=%d", time.Since(start), code)
+		}
+		assertExecutionIDsFile(t, path)
+	})
+}
+
+func TestLakehouseExecuteAsyncFileJSONDiagnostics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ids.json")
+	options := acceptedExecutionOptions(t)
+	got := execute(t.Context(), options, executeJobArgs("--async", "--output="+path, "--debug", "--format=json")...)
+	if got.code != 0 || got.stdout != "" || document(t, got.stderr)["diagnostics"] == nil {
+		t.Fatalf("unexpected diagnostics: %#v", got)
+	}
+	assertExecutionIDsFile(t, path)
+}
+
 func TestLakehouseExecuteRejectsOutputShorthand(t *testing.T) {
 	options := testOptions(nil)
 	options.UserConfigDir = func() (string, error) { t.Fatal("opened profile"); return "", nil }
@@ -238,6 +281,36 @@ func TestLakehouseExecuteFailedSubmissionDiscardsOutput(t *testing.T) {
 	}
 }
 
+func TestLakehouseExecuteRejectsInvalidExecutionResponse(t *testing.T) {
+	for _, body := range []string{
+		`{"id":"operation","done":true,"metadata":{"metadata":{"id":"instance"}},"response":[]}`,
+		`{"id":"operation","done":true,"metadata":{"metadata":{"id":"instance","status":"NEW_VALUE"}},"response":{}}`,
+		`{"id":"operation","done":false,"metadata":{"metadata":{"id":"instance","status":"NEW_VALUE"}}}`,
+	} {
+		for _, async := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if !async && r.URL.Path == "/rpc/executeLakehouseJob" {
+						return jobHTTPResponse(200, acceptedJobExecution), nil
+					}
+					if r.URL.Path == jobLogsPath {
+						return jobHTTPResponse(200, logBatch("0", true)), nil
+					}
+					return jobHTTPResponse(200, body), nil
+				}))
+				args := executeJobArgs("--format=json", "--timeout=10s")
+				if async {
+					args = append(args, "--async")
+				}
+				got := execute(t.Context(), options, args...)
+				if got.code != 1 || document(t, got.stderr)["error"].(map[string]any)["code"] != "API_INVALID_RESPONSE" {
+					t.Fatalf("async=%t body=%s got=%#v", async, body, got)
+				}
+			})
+		}
+	}
+}
+
 func TestLakehouseExecuteReportsNonzeroReturnCode(t *testing.T) {
 	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
@@ -257,6 +330,34 @@ func TestLakehouseExecuteReportsNonzeroReturnCode(t *testing.T) {
 	if got.code != 1 || got.stdout != "last\n" || !strings.Contains(got.stderr, "program exited with code 42") {
 		t.Fatalf("unexpected follow result %#v", got)
 	}
+}
+
+func TestLakehouseExecuteRechecksEmptyBatchStartedBeforeFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reads := 0
+		options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/rpc/executeLakehouseJob":
+				return jobHTTPResponse(200, acceptedJobExecution), nil
+			case "/rpc/getLakehouseOperation":
+				return jobHTTPResponse(200, `{"id":"operation","done":true,"error":{"code":13,"message":"failed"}}`), nil
+			case jobLogsPath:
+				reads++
+				if reads == 1 {
+					// The operation fails at 3s while the empty response is in transit.
+					time.Sleep(4 * time.Second)
+					return jobHTTPResponse(200, logBatch("0", false)), nil
+				}
+				return jobHTTPResponse(200, logBatch("0", true, logRecord("OUT", "last details"))), nil
+			}
+			t.Errorf("unexpected RPC %s", r.URL)
+			return jobHTTPResponse(400, "{}"), nil
+		}))
+		got := execute(t.Context(), options, executeJobArgs("--timeout=6s")...)
+		if got.code != 1 || got.stdout != "last details\n" || reads != 2 || !strings.Contains(got.stderr, "Job execution failed") {
+			t.Fatalf("reads=%d got=%#v", reads, got)
+		}
+	})
 }
 
 func TestLakehouseExecuteReportsFailedRunWithoutFinalLogMarker(t *testing.T) {
@@ -450,4 +551,19 @@ func checkStatusErrorWithClosedPipe(t *testing.T, batch string) {
 			t.Fatalf("code=%d stderr=%q", code, stderr.String())
 		}
 	})
+}
+
+func acceptedExecutionOptions(t *testing.T) cli.Options {
+	t.Helper()
+	return mockJobOptions(t, "", nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(200, acceptedJobExecution), nil
+	}))
+}
+
+func assertExecutionIDsFile(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "{\"jobInstanceId\":\"instance\",\"operationId\":\"operation\"}\n" {
+		t.Fatalf("unexpected IDs: %s, error: %v", data, err)
+	}
 }

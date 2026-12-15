@@ -373,6 +373,16 @@ func TestLakehouseLogsJSONFinishesAfterInterruptBetweenRecords(t *testing.T) {
 	assertLogsJSON(t, stdout.String(), "["+entry+"]")
 }
 
+func TestLakehouseLogsJSONDiagnostics(t *testing.T) {
+	for _, batch := range []string{logBatch("0", false), logBatch("0", true, logRecord("OUT", "done"))} {
+		options := logOptions(t, func(string) (int, string) { return 200, batch })
+		got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--format=json", "--debug")...)
+		if got.code != 0 || !json.Valid([]byte(got.stdout)) || document(t, got.stderr)["diagnostics"] == nil {
+			t.Fatalf("unexpected result: %#v", got)
+		}
+	}
+}
+
 func TestLakehouseLogsDebugOutputHonorsCommandDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		options := logOptions(t, func(string) (int, string) { return 200, logBatch("0", true) })
