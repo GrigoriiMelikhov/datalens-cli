@@ -81,7 +81,7 @@ func TestLakehouseListJobsPagination(t *testing.T) {
 	options := mockJobRead(t, "listLakehouseJobs",
 		map[string]any{"collectionId": "collection", "pageSize": "20"},
 		http.StatusOK, `{"jobs":[],"nextPageToken":"`+token+`"}`)
-	first := execute(t.Context(), options, args...)
+	first := execute(t.Context(), options, append(args, "--format=text")...)
 	if first.code != 0 || first.stdout != "{\n  \"jobs\": [],\n  \"nextPageToken\": \""+token+"\"\n}\n" || first.stderr != "" {
 		t.Fatalf("first page = %#v", first)
 	}

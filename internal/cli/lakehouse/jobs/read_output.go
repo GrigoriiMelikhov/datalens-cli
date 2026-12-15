@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 )
 
 func BindReadOutput(cmd *cobra.Command) *cobra.Command {
+	cmd.Flags().String("format", "table", "Output format: table, text (indented JSON), or json (compact JSON)")
 	cmd.Flags().String("output", "", "Write the result to `FILE` instead of stdout, replacing an existing file")
 	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
 		if !cmd.Flags().Changed("output") {
@@ -38,26 +40,57 @@ func readOutputPathError(path string) error {
 func WriteResult(
 	cmd *cobra.Command,
 	writer *output.Writer,
-	result json.RawMessage,
+	result any,
+) error {
+	format, _ := cmd.Flags().GetString("format")
+	if format == "table" {
+		return writeTable(cmd, writer, result)
+	}
+	data, err := resultJSON(result)
+	if err != nil {
+		return err
+	}
+	return writeReadOutput(cmd, writer, func(out *output.Writer) error {
+		return out.APIResult(data)
+	})
+}
+
+func resultJSON(result any) (json.RawMessage, error) {
+	if raw, ok := result.(json.RawMessage); ok {
+		return raw, nil
+	}
+	var page bytes.Buffer
+	encoder := json.NewEncoder(&page)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(result); err != nil {
+		return nil, err
+	}
+	return page.Bytes(), nil
+}
+
+func writeReadOutput(
+	cmd *cobra.Command,
+	writer *output.Writer,
+	render func(*output.Writer) error,
 ) error {
 	outputPath, _ := cmd.Flags().GetString("output")
 	if outputPath == "" {
-		return writer.APIResult(result)
+		return render(writer)
 	}
-	return writeResultToFile(outputPath, *writer, result)
+	return writeResultToFile(outputPath, *writer, render)
 }
 
 func writeResultToFile(
 	path string,
 	destination output.Writer,
-	result json.RawMessage,
+	render func(*output.Writer) error,
 ) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".datalens-output-*")
 	if err != nil {
 		return readOutputPathError(path)
 	}
 	destination.Out = file
-	writeErr := destination.APIResult(result)
+	writeErr := render(&destination)
 	closeErr := file.Close()
 	// os.Rename replaces an existing output file. Wait for both the write
 	// and close to succeed so a failure leaves the previous result intact.

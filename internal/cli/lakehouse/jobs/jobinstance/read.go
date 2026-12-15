@@ -81,5 +81,5 @@ func runList(
 	if err != nil {
 		return err
 	}
-	return jobs.WritePage(cmd, session.Output, result)
+	return jobs.WriteResult(cmd, session.Output, result)
 }

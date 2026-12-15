@@ -33,7 +33,7 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 	if cmd.Flags().Changed("auth-token") {
 		client.ExplicitToken = &a.authToken
 	}
-	if a.format == "text" {
+	if a.format != "json" {
 		client.HelperStderr = &commandStream{ctx: cmd.Context(), dest: cmd.ErrOrStderr()}
 	}
 	client, err = client.WithResolvedToken(cmd.Context())

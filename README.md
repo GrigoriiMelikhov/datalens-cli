@@ -92,7 +92,7 @@ The CLI uses the first configured token source. A profile with a token command o
 4. `DATALENS_TOKEN`.
 5. The file named by `DATALENS_TOKEN_PATH`.
 
-The CLI runs a token command directly without a shell. Each `lakehouse jobs` command runs it once per invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
+The CLI runs a token command directly without a shell. Each `lakehouse jobs` command runs it once per invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text and table modes, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
 
 Use `profiles list` to find a profile with invalid settings. You can delete that profile or continue using another one. To change a profile’s settings, delete it and create it again. Use `datalens profiles delete work --confirm=yes` in scripts. You can delete any profile, including one named `default`. When you delete the active profile, the first remaining profile in alphabetical order becomes active.
 
@@ -227,12 +227,14 @@ The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouse
 
 ### Get and list Lakehouse Jobs
 
-Select a Cloud profile configured for your DataLens organization. Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
+Select a Cloud profile configured for your DataLens organization. Get takes the public Job ID returned by Create. Both commands show a table by default. Use `--format=text` for indented JSON or `--format=json` for compact JSON.
 
 ```sh
 datalens lakehouse jobs get --profile=work --job-id=JOB_ID
 datalens lakehouse jobs list --profile=work --collection-id=COLLECTION_ID
 ```
+
+For Jobs and JobInstances, the default table (`--format=table`) shows times in UTC and uses `-` for missing values. If another page exists, `list` prints `nextPageToken` below the table, even when the current page is empty.
 
 For both Jobs and JobInstances, add `--output FILE` to `get` or `list` to write the result to a file instead of stdout. Errors and diagnostics still go to stderr.
 
@@ -240,13 +242,14 @@ For both Jobs and JobInstances, add `--output FILE` to `get` or `list` to write 
 > For Job and JobInstance `get` and `list` commands, `--output FILE` **overwrites an existing file without prompting**. If the API request or the write fails, the previous file stays intact.
 
 ```sh
-datalens lakehouse jobs get --job-id=JOB_ID --output=job.json
+datalens lakehouse jobs get --job-id=JOB_ID --format=text --output=job.json
 datalens lakehouse jobs instances list --job-id=JOB_ID --format=json --output=runs.json
+datalens lakehouse jobs instances list --job-id=JOB_ID --output=runs.txt
 ```
 
-List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page returns `"jobs":[]` and can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
+List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
 
-The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
+The CLI calls `getLakehouseJob` and `listLakehouseJobs`. List sends `pageSize` as a JSON string. With `--format=text` or `--format=json`, Get prints the full Job object, including its YAML configuration and files, and List prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
 
 ### Execute a Lakehouse Job
 
@@ -287,7 +290,7 @@ The CLI generates a UUID as the idempotency key unless you provide `--idempotenc
 
 ### Get and list Lakehouse JobInstances
 
-Select a Cloud profile whose API exposes Lakehouse JobInstance actions. Get takes the JobInstance ID returned by Execute. List takes the ID of the parent Job. Both commands print indented JSON by default and compact JSON with `--format=json`.
+Select a Cloud profile whose API exposes Lakehouse JobInstance actions. Get takes the JobInstance ID returned by Execute. List takes the ID of the parent Job. Both commands show a table by default. Use `--format=text` for indented JSON or `--format=json` for compact JSON.
 
 ```sh
 datalens lakehouse jobs instances get --profile=work --job-instance-id=JOB_INSTANCE_ID
@@ -298,7 +301,7 @@ datalens lakehouse jobs instances list --profile=work --job-id=JOB_ID \
 
 List returns one page and defaults to 10 JobInstances. Use `--page-size` to set a value from 1 to 100. Pass a nonempty `nextPageToken` as `--page-token` with the same Job ID and page size to continue, even when `jobInstances` is empty. An empty token marks the last page.
 
-The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
+The CLI calls `getLakehouseJobInstance` with `jobInstanceId`. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. With `--format=text` or `--format=json`, Get prints the full JobInstance object, including its state, configuration, and file metadata, and List prints `jobInstances` and `nextPageToken`.
 
 ### Read Lakehouse JobInstance logs
 

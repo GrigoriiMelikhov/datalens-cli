@@ -1,15 +1,12 @@
 package jobs
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
-	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -94,7 +91,7 @@ func runListJobs(
 	if err != nil {
 		return err
 	}
-	return WritePage(cmd, session.Output, result)
+	return WriteResult(cmd, session.Output, result)
 }
 
 const maxPageSize = 100
@@ -117,18 +114,4 @@ func (page PageFlags) Size() (int, error) {
 		return 0, lakehouse.UsageError(fmt.Sprintf("--page-size must be between 1 and %d.", maxPageSize))
 	}
 	return int(size), nil
-}
-
-func WritePage(
-	cmd *cobra.Command,
-	writer *output.Writer,
-	page any,
-) error {
-	var result bytes.Buffer
-	encoder := json.NewEncoder(&result)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(page); err != nil {
-		return err
-	}
-	return WriteResult(cmd, writer, result.Bytes())
 }

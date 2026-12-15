@@ -80,6 +80,9 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	cmd, flagArgs, findErr := root.Find(args)
 	commandTimeout := a.timeout
 	hasTimeout := readOutputFlags(cmd, flagArgs)
+	if format, err := cmd.Flags().GetString("format"); err == nil {
+		a.format = format
+	}
 	if timeout, err := cmd.Flags().GetDuration("timeout"); err == nil {
 		commandTimeout = timeout
 	}
@@ -163,8 +166,8 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		if cmd.Flags().Changed("profile") && a.profile == "" {
 			return usageError("--profile requires a name")
 		}
-		if a.format != "text" && a.format != "json" {
-			return usageError("format must be text or json")
+		if err := validateOutputFormat(cmd, a.format); err != nil {
+			return err
 		}
 		if timeout, _ := cmd.Flags().GetDuration("timeout"); cmd.Flags().Changed("timeout") && timeout <= 0 {
 			return usageError("timeout must be greater than zero")
@@ -225,6 +228,19 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		return 1
 	}
 	return failure.ExitCode
+}
+
+func validateOutputFormat(cmd *cobra.Command, format string) error {
+	if format == "text" || format == "json" {
+		return nil
+	}
+	if cmd.Flag("format").DefValue != "table" {
+		return usageError("format must be text or json")
+	}
+	if format != "table" {
+		return usageError("format must be text, json or table")
+	}
+	return nil
 }
 
 func (a *app) shouldNotifyUpdate() bool {
