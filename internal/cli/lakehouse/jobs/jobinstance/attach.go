@@ -8,6 +8,7 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/downloadfiles"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
@@ -18,8 +19,9 @@ func attachCommand(
 ) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "attach --job-instance-id=JOB_INSTANCE_ID",
-		Short: "Follow logs and report the status of an existing Lakehouse JobInstance",
-		Long: "Read logs from the beginning or the specified offset and wait for the run's result. " +
+		Short: "Follow logs and download results of an existing Lakehouse JobInstance",
+		Long: "Read logs from the beginning or the specified offset. " +
+			"When the run finishes, download available output files to the working directory. " +
 			"Ctrl+C stops local reading without cancelling the run and prints a command to resume.",
 		Example: "  datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID\n" +
 			"  datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID --offset=43",
@@ -49,27 +51,49 @@ func runAttach(
 	if err := session.logs.notice(cmd.Context(), fmt.Sprintf("Following JobInstance %q.", reader.instanceID)); err != nil {
 		return reader.reportLogFailure(session.Output, session.logs, err)
 	}
-	writer, err := reader.followRun(cmd, session, reader.waitForInstance)
+	var outputs api.JobInstanceOutputs
+	runErr := reader.followRun(cmd, session, func(ctx context.Context) error {
+		return reader.waitForInstance(ctx, &outputs)
+	})
+	if !canDownload(runErr) {
+		return runErr
+	}
+	return session.finishAttach(cmd.Context(), reader.instanceID, outputs, runErr)
+}
+
+func (session runSession) finishAttach(
+	ctx context.Context,
+	instanceID string,
+	outputs api.JobInstanceOutputs,
+	runErr error,
+) error {
+	links, failed, linkErr := outputs.DownloadLinks(ctx, session.Client)
+	downloads, err := session.saveResults(ctx, links, failed, linkErr)
 	if err != nil {
 		return err
 	}
+	if runErr != nil {
+		return runErr
+	}
 	result := struct {
-		JobInstanceID string `json:"jobInstanceId"`
-		Status        string `json:"status"`
-	}{reader.instanceID, "SUCCESS"}
-	return writer.reportSuccess(cmd.Context(), result, fmt.Sprintf("JobInstance %q finished with status SUCCESS.", reader.instanceID))
+		JobInstanceID string                      `json:"jobInstanceId"`
+		Status        string                      `json:"status"`
+		Downloads     *downloadfiles.RunDownloads `json:"downloads,omitempty"`
+	}{instanceID, "SUCCESS", downloads}
+	return session.logs.reportSuccess(ctx, result, fmt.Sprintf("JobInstance %q finished with status SUCCESS.", instanceID))
 }
 
-func (reader *logReader) waitForInstance(ctx context.Context) error {
+func (reader *logReader) waitForInstance(ctx context.Context, outputs *api.JobInstanceOutputs) error {
 	for {
 		state, err := reader.instanceState(ctx)
 		if err != nil {
 			return err
 		}
-		switch state.Status {
-		case "SUCCESS":
-			return nil
-		case "ERROR", "CANCELLED":
+		if state.IsTerminal() {
+			*outputs = state.Outputs
+			if state.Status == "SUCCESS" {
+				return nil
+			}
 			failure := runFailure(state.Status, fmt.Sprintf("JobInstance finished with status %s.", state.Status))
 			failure.APIMessage = state.StatusDetails
 			return failure

@@ -102,10 +102,9 @@ func (reader *logReader) followOperation(
 	operation *api.JobOperation,
 ) error {
 	if executionPending(*operation) {
-		_, err := reader.followRun(cmd, session, func(ctx context.Context) error {
+		return reader.followRun(cmd, session, func(ctx context.Context) error {
 			return waitForExecutionResult(ctx, session, operation)
 		})
-		return err
 	}
 
 	// A known failure needs only the available logs. A successful run can
@@ -125,11 +124,11 @@ func (reader *logReader) followRun(
 	cmd *cobra.Command,
 	session runSession,
 	waitForResult func(context.Context) error,
-) (*logOutput, error) {
+) error {
 	reader.follow = true
 	writer := session.logs
 	err := watchExecution(cmd.Context(), reader, writer, waitForResult)
-	return writer, reader.reportLogFailure(session.Output, writer, err)
+	return reader.reportLogFailure(session.Output, writer, err)
 }
 
 func (reader *logReader) reportLogFailure(

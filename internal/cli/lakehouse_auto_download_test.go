@@ -187,6 +187,110 @@ func TestLakehouseExecuteInterruptsAutomaticDownload(t *testing.T) {
 	}
 }
 
+func TestLakehouseAttachAutomaticDownloads(t *testing.T) {
+	for _, status := range []string{"SUCCESS", "ERROR", "CANCELLED"} {
+		t.Run(status, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			file := jobDownloadDescriptor("results/report.csv", "REPORT", "NONE", []byte("report"))
+			manifest := strings.NewReplacer(
+				`"EXECUTING"`, fmt.Sprintf("%q", status),
+				`"outputFiles":[]`, `"outputFiles":[`+file+`]`,
+			).Replace(jobInstanceResponse)
+			reply := instanceFilesReply(instanceFileLink(file, "/report"))
+			opts := mockJobInstanceDownloads(t, manifest, []string{file}, reply, func(r *http.Request) (*http.Response, error) {
+				return jobHTTPResponse(200, "report"), nil
+			})
+			entry := logRecord("OUT", "tail")
+			opts = withAttachLogs(t, opts, entry)
+			got := execute(t.Context(), opts, jobInstanceArgs("attach", "--job-instance-id=instance-1", "--offset=43", "--format=json")...)
+			assertLogsJSON(t, got.stdout, "["+entry+"]")
+			assertSavedResult(t, "results/report.csv", "report")
+			info := document(t, got.stderr)
+			if strings.Contains(got.stderr, "signed-secret") {
+				t.Fatal("download URL leaked")
+			}
+			if status == "SUCCESS" {
+				if got.code != 0 || info["status"] != status || info["downloads"] == nil {
+					t.Fatalf("missing download summary: %#v", got)
+				}
+			} else if got.code != 1 || info["error"].(map[string]any)["status"] != status {
+				t.Fatalf("lost failure: %#v", got)
+			}
+		})
+	}
+}
+
+func TestLakehouseAttachDownloadWarnings(t *testing.T) {
+	t.Chdir(t.TempDir())
+	file := jobDownloadDescriptor("report", "", "NONE", []byte("report"))
+	manifest := strings.NewReplacer(
+		`"EXECUTING"`, `"SUCCESS"`,
+		`"outputFiles":[]`, `"outputFiles":[`+file+`]`,
+		`"outputFileErrors":[]`, `"outputFileErrors":[{"type":"NOT_FOUND"}]`,
+	).Replace(jobInstanceResponse)
+	opts := mockJobInstanceDownloads(t, manifest, []string{file}, jobHTTPResponse(403, "signed-secret"), nil)
+	opts = withAttachLogs(t, opts, logRecord("OUT", "tail"))
+	got := execute(t.Context(), opts, jobInstanceArgs("attach", "--job-instance-id=instance-1", "--offset=43")...)
+	if got.code != 0 || got.stderr != "" || strings.Contains(got.stdout, "signed-secret") ||
+		!strings.Contains(got.stdout, "could not save 1") || !strings.Contains(got.stdout, "links could not be read") ||
+		!strings.Contains(got.stdout, "finished with status SUCCESS") {
+		t.Fatalf("result=%#v", got)
+	}
+}
+
+func TestLakehouseAttachSkipsMalformedOutput(t *testing.T) {
+	t.Chdir(t.TempDir())
+	file := jobDownloadDescriptor("report", "", "NONE", []byte("report"))
+	manifest := strings.NewReplacer(
+		`"EXECUTING"`, `"SUCCESS"`,
+		`"outputFiles":[]`, `"outputFiles":[{},`+file+`]`,
+	).Replace(jobInstanceResponse)
+	reply := instanceFilesReply(instanceFileLink(file, "/report"))
+	opts := mockJobInstanceDownloads(t, manifest, []string{file}, reply, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(200, "report"), nil
+	})
+	opts = withAttachLogs(t, opts, logRecord("OUT", "tail"))
+	got := execute(t.Context(), opts, jobInstanceArgs("attach", "--job-instance-id=instance-1", "--offset=43")...)
+	if got.code != 0 || !strings.Contains(got.stdout, "links could not be read") || !strings.Contains(got.stdout, "Downloaded 1") {
+		t.Fatalf("result=%#v", got)
+	}
+	assertSavedResult(t, "report", "report")
+}
+
+func TestLakehouseAttachSkipsDownloadsOnLogError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	file := jobDownloadDescriptor("unused", "", "NONE", []byte("report"))
+	manifest := strings.NewReplacer(
+		"instance-1", "instance", `"EXECUTING"`, `"SUCCESS"`, `"outputFiles":[]`, `"outputFiles":[`+file+`]`,
+	).Replace(jobInstanceResponse)
+	opts := attachOptions(t, func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(200, manifest), nil
+	}, func(*http.Request, string) (*http.Response, error) {
+		return jobHTTPResponse(403, "{}"), nil
+	})
+	got := execute(t.Context(), opts, jobInstanceArgs("attach", logInstanceFlag)...)
+	if got.code == 0 || !strings.Contains(got.stderr, "Resume with:") {
+		t.Fatalf("result=%#v", got)
+	}
+}
+
+func withAttachLogs(
+	t *testing.T,
+	opts cli.Options,
+	entry string,
+) cli.Options {
+	t.Helper()
+	transport := opts.Transport
+	opts.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != jobLogsPath {
+			return transport.RoundTrip(r)
+		}
+		assertJSONRequest(t, r, map[string]any{"jobInstanceId": "instance-1", "offset": "43"})
+		return jobHTTPResponse(200, logBatch("43", true, entry)), nil
+	})
+	return opts
+}
+
 func automaticExecuteOptions(
 	t *testing.T,
 	poll bool,

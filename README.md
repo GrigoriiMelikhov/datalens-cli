@@ -290,7 +290,9 @@ The CLI generates a UUID as the idempotency key unless you provide `--idempotenc
 
 ### Automatic result downloads
 
-After the run and log reading finish, synchronous `execute` downloads the output files listed in the operation response to your current working directory. For example, `results/report.csv` is saved under `./results/`. The CLI downloads available results even if the program returned a nonzero exit code, then reports that failure. It skips downloads for `--async`, an interrupted wait, a log read error or an operation that returns an error.
+After the run and log reading finish, synchronous `execute` and `instances attach` download available output files to your current working directory. For example, `results/report.csv` is saved under `./results/`. The CLI downloads available results even if the program returned a nonzero exit code, then reports that failure. The CLI skips downloads for `--async`, an interrupted wait or a log read error.
+
+`execute` uses the links in the completed operation response. An operation error provides no links. `attach` uses the output files listed in the final JobInstance response, including available results of failed or cancelled runs. It requests download links only when there are output files. The log offset does not affect which files are downloaded.
 
 Files are downloaded smallest first, up to 1 GiB in total. The CLI verifies the size and SHA-256 of each download. When Lakehouse compresses an output directory as a ZIP archive, the CLI extracts it at the declared path. The combined size of extracted and uncompressed files is also limited to 1 GiB.
 
@@ -356,7 +358,7 @@ In text mode, synchronous `execute` and `attach` write CLI notices to both stdou
 
 ### Attach to a Lakehouse JobInstance
 
-Use `attach` to watch an existing run without starting another one. Pass the JobInstance ID from `execute`. The command reads from the beginning by default. To resume after an interruption or a read error, use the command printed to stderr by `execute` or `attach`.
+Use `attach` to watch an existing run and [download its results](#automatic-result-downloads) without starting another run. Pass the JobInstance ID from `execute`. The command reads from the beginning by default. To resume after an interruption or a read error, use the command printed to stderr by `execute` or `attach`.
 
 ```sh
 datalens lakehouse jobs instances attach --profile=work --job-instance-id=JOB_INSTANCE_ID
@@ -370,7 +372,7 @@ The CLI reads logs with `readLakehouseJobInstanceLogs` and checks the status wit
 - On `SUCCESS`, the CLI waits for the final log batch and exits with code 0. If the service never marks the logs as complete, the CLI keeps waiting.
 - On `ERROR` or `CANCELLED`, the CLI prints the remaining available records and exits with code 1. If it reaches an empty batch before the service marks the logs as complete, it warns that more records may arrive and shows how to resume.
 
-Like synchronous `execute`, `attach` saves [local log files](#local-log-files) and prints the program’s stdout and stderr in text mode. In text mode, the CLI prints the JobInstance ID and success message to stdout. Failures and resume commands go to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
+Like synchronous `execute`, `attach` saves [local log files](#local-log-files) and prints the program’s stdout and stderr in text mode. In text mode, the CLI prints the JobInstance ID, download notices and success message to stdout. Failures and resume commands go to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, plus `downloads` when there are saved files or warnings. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
 
 If reading logs also fails, `error` describes the read failure and `executionError.status` holds the run status. The reason for the failed or cancelled run appears in `executionError.apiMessage` when available. If the CLI stops before it learns the outcome, it omits the run status.
 
