@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -325,7 +324,7 @@ func TestLakehouseCreateRetriesWithTheSameRequestBeforeAndAfterUploading(t *test
 					return jobHTTPResponse(http.StatusOK, string(response)), nil
 				}
 				acceptedOperations[key] = finishedJob()
-				return nil, errors.New("connection dropped after accepting Create")
+				return nil, io.ErrUnexpectedEOF
 			default:
 				t.Fatalf("unexpected request %s", request.URL)
 				return nil, nil
@@ -522,7 +521,7 @@ func TestLakehouseCreateRetriesTransientPollErrors(t *testing.T) {
 				polls = append(polls, time.Since(start))
 				switch len(polls) {
 				case 1:
-					return nil, errors.New("network unavailable")
+					return nil, io.ErrUnexpectedEOF
 				case 2:
 					return jobHTTPResponse(http.StatusTooManyRequests, `{}`), nil
 				case 3, 4, 5:

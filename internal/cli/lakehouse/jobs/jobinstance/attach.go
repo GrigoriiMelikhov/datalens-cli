@@ -2,6 +2,7 @@ package jobinstance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -26,10 +27,13 @@ func attachCommand(
 	bindLogFlags(cmd, func(cmd *cobra.Command, reader *logReader) error {
 		out.ErrorJobInstanceID = reader.instanceID
 		defer reader.setResumeCommand(cmd, out)
-		session, err := openSession(cmd)
+		session, err := openRunSession(cmd, openSession)
+		reader.profile = session.ProfileName
 		if err != nil {
+			reader.needsResumeCommand = errors.Is(err, context.DeadlineExceeded)
 			return err
 		}
+		reader.polling = session.polling
 		reader.client = session.Client
 		return runAttach(cmd, session, reader)
 	})
@@ -38,10 +42,10 @@ func attachCommand(
 
 func runAttach(
 	cmd *cobra.Command,
-	session lakehouse.Session,
+	session runSession,
 	reader *logReader,
 ) error {
-	writer, err := reader.followRun(cmd, session.Output, reader.waitForInstance)
+	writer, err := reader.followRun(cmd, session, reader.waitForInstance)
 	if err != nil {
 		return err
 	}
@@ -67,14 +71,14 @@ func (reader *logReader) waitForInstance(ctx context.Context) error {
 			failure.APIMessage = state.StatusDetails
 			return failure
 		}
-		if err := jobs.WaitForNextRead(ctx); err != nil {
+		if err := jobs.WaitForNextRead(ctx, jobs.RunPollInterval); err != nil {
 			return err
 		}
 	}
 }
 
 func (reader *logReader) instanceState(ctx context.Context) (api.JobInstanceState, error) {
-	return jobs.RetryRead(ctx, func() (api.JobInstanceState, error) {
+	return jobs.RetryRead(ctx, reader.polling, func() (api.JobInstanceState, error) {
 		requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 		defer cancel()
 		return reader.client.GetJobInstanceState(requestCtx, reader.instanceID)

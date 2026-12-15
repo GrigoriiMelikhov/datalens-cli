@@ -38,10 +38,11 @@ func (a *app) lakehouseSession(cmd *cobra.Command) (lakehouse.Session, error) {
 	}
 	client, err = client.WithResolvedToken(cmd.Context())
 	if err != nil {
-		return lakehouse.Session{}, err
+		return lakehouse.Session{ProfileName: profile.name}, err
 	}
 	return lakehouse.Session{
-		Client: client,
-		Output: &a.writer,
+		ProfileName: profile.name,
+		Client:      client,
+		Output:      &a.writer,
 	}, nil
 }

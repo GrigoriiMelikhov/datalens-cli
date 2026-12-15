@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/datalens-tech/datalens-cli/internal/buildinfo"
@@ -119,9 +122,28 @@ func sendRPCRequest(transport http.RoundTripper, request *http.Request) (*http.R
 		if cause := context.Cause(request.Context()); cause != nil {
 			return nil, cause
 		}
-		return nil, &output.Error{Code: "API_UNAVAILABLE", Message: "Cannot reach the DataLens API. Check the API endpoint and network connection.", ExitCode: 1}
+		return nil, &output.Error{
+			Code: "API_UNAVAILABLE", ExitCode: 1,
+			Message:                 "Cannot reach the DataLens API. Check the API endpoint and network connection.",
+			PermanentTransportError: !transientTransportError(err),
+		}
 	}
 	return response, nil
+}
+
+// Only retry known connection failures. In particular, retrying an untrusted
+// certificate or an invalid URL cannot repair the request.
+func transientTransportError(err error) bool {
+	if network, ok := errors.AsType[net.Error](err); ok && network.Timeout() {
+		return true
+	}
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
+		return dns.IsTemporary
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH)
 }
 
 func readRPCResponse(
@@ -143,7 +165,10 @@ func readRPCResponse(
 		return nil, cause
 	}
 	if err != nil {
-		return nil, &output.Error{Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1}
+		return nil, &output.Error{
+			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
+			PermanentTransportError: !transientTransportError(err),
+		}
 	}
 	if len(data) > maxResponseSize {
 		return nil, &output.Error{Code: "API_RESPONSE_TOO_LARGE", Message: "The DataLens API response exceeds 64 MiB.", ExitCode: 1}

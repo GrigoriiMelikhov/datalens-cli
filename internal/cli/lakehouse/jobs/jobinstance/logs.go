@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,8 +18,6 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
-
-const requestTimeout = 30 * time.Second
 
 func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	cmd := &cobra.Command{
@@ -30,10 +29,11 @@ func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *c
 		Example: "  datalens lakehouse jobs instances logs --job-instance-id=JOB_INSTANCE_ID",
 	}
 	bindLogFlags(cmd, func(cmd *cobra.Command, reader *logReader) error {
-		session, err := openSession(cmd)
+		session, err := openRunSession(cmd, openSession)
 		if err != nil {
 			return err
 		}
+		reader.polling = session.polling
 		reader.client = session.Client
 		return printAvailableLogs(cmd, session, reader)
 	})
@@ -63,6 +63,7 @@ func bindLogFlags(
 }
 
 type logOutput struct {
+	stderrMu sync.Mutex
 	output.Writer
 	jsonArrayStarted   bool
 	partialJSONRecord  bool
@@ -76,15 +77,17 @@ type logContinuation struct {
 
 func printAvailableLogs(
 	cmd *cobra.Command,
-	session lakehouse.Session,
+	session runSession,
 	reader *logReader,
 ) error {
 	ctx := cmd.Context()
-	writer := logOutput{Writer: *session.Output}
-	writer.Err = cmd.ErrOrStderr()
+	writer := session.logs
 	startOffset := reader.offset
-	readErr := reader.read(ctx, &writer)
+	readErr := reader.read(ctx, writer)
 	if finishErr := writer.finish(ctx, readErr); finishErr != nil {
+		if !reader.finished {
+			session.Output.ErrorNextOffset = &reader.offset
+		}
 		return finishErr
 	}
 	var continuation *logContinuation
@@ -95,6 +98,8 @@ func printAvailableLogs(
 }
 
 type logReader struct {
+	polling            *jobs.Polling
+	profile            string
 	client             api.LakehouseClient
 	instanceID         string
 	offset             int64
@@ -129,17 +134,17 @@ func (reader *logReader) nextBatch(ctx context.Context) (api.JobLogBatch, error)
 	read := func() (api.JobLogBatch, error) {
 		return readLogBatch(ctx, reader.client, reader.instanceID, reader.offset)
 	}
-	if !reader.follow {
-		return read()
-	}
+	// A nonempty batch returns to read immediately and resets the idle delay.
+	interval := jobs.RunPollInterval
 	for {
-		batch, err := jobs.RetryRead(ctx, read)
-		if err != nil || batch.Finished || len(batch.Records) != 0 || reader.runFailed.Load() {
+		batch, err := jobs.RetryRead(ctx, reader.polling, read)
+		if err != nil || !reader.follow || batch.Finished || len(batch.Records) != 0 || reader.runFailed.Load() {
 			return batch, err
 		}
-		if err := jobs.WaitForNextRead(ctx); err != nil {
+		if err := jobs.WaitForNextRead(ctx, interval); err != nil {
 			return api.JobLogBatch{}, err
 		}
+		interval = min(2*interval, 12*time.Second)
 	}
 }
 
@@ -177,11 +182,9 @@ func (writer *logOutput) write(ctx context.Context, record api.JobLogRecord) err
 		_, err := output.WriteContext(ctx, writer.Out, record.Content)
 		return err
 	}
-	_, err := output.WriteContext(ctx, writer.Err, record.Content)
-	if err == nil && len(record.Content) > 0 {
-		writer.stderrNeedsNewline = record.Content[len(record.Content)-1] != '\n'
-	}
-	return err
+	writer.stderrMu.Lock()
+	defer writer.stderrMu.Unlock()
+	return writer.writeStderr(ctx, record.Content)
 }
 
 func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) error {
@@ -260,7 +263,7 @@ func (writer *logOutput) closeJSONArray(ctx context.Context) (int, error) {
 	return output.WriteContext(ctx, writer.Out, []byte(closing))
 }
 
-func (writer logOutput) writeSummary(continuation *logContinuation) error {
+func (writer *logOutput) writeSummary(continuation *logContinuation) error {
 	if writer.stderrNeedsNewline && (continuation != nil || writer.Diagnostics != nil) {
 		if _, err := io.WriteString(writer.Err, "\n"); err != nil {
 			return err

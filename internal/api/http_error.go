@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -63,7 +64,23 @@ func readHTTPErrorBody(
 
 func setHTTPErrorMetadata(resp *http.Response, credential string, failure *output.Error) {
 	failure.HTTPStatus = resp.StatusCode
+	if resp.StatusCode == http.StatusTooManyRequests {
+		failure.RetryAfter = retryAfter(resp.Header.Get("Retry-After"))
+	}
 	failure.RequestID = safeErrorID(resp.Header.Get("X-Request-Id"), credential)
+}
+
+func retryAfter(value string) *time.Duration {
+	value = strings.TrimSpace(value)
+	// Reserve room for jitter, including for dates beyond the duration range.
+	const maxDelay = time.Duration(1<<63-1) - time.Second
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return new(time.Duration(min(seconds, uint64(maxDelay/time.Second))) * time.Second)
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return new(min(maxDelay, max(0, time.Until(date))))
+	}
+	return nil
 }
 
 func decodeHTTPErrorDetails(data []byte, credential string, failure *output.Error) {

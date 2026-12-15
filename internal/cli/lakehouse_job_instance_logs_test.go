@@ -428,7 +428,7 @@ func TestLakehouseLogsTimeoutAndCancellation(t *testing.T) {
 		exit       int
 		limit      time.Duration
 	}{
-		{"request timeout", "TIMEOUT", 1, 30 * time.Second},
+		{"request timeout", "TIMEOUT", 1, 6*30*time.Second + 25*time.Second},
 		{"command timeout", "TIMEOUT", 1, time.Second},
 		{"interrupt", "INTERRUPTED", 130, 0},
 	} {
@@ -467,20 +467,26 @@ func TestLakehouseLogsAPIAndNetworkFailures(t *testing.T) {
 		{503, 1, "API_ERROR"}, {0, 1, "API_UNAVAILABLE"},
 	} {
 		t.Run(http.StatusText(test.status), func(t *testing.T) {
-			calls := 0
-			options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				checkLogRequest(t, r)
-				calls++
-				if test.status == 0 {
-					return nil, errors.New("connection dropped")
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					checkLogRequest(t, r)
+					calls++
+					if test.status == 0 {
+						return nil, errors.New("connection dropped")
+					}
+					return jobHTTPResponse(test.status, `{"code":"GATEWAY_REQUEST_ERROR","message":"Rejected"}`), nil
+				}))
+				got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--format=json")...)
+				assertFailure(t, got, test.exit, test.code)
+				wantCalls := 1
+				if test.status == 503 {
+					wantCalls = 6
 				}
-				return jobHTTPResponse(test.status, `{"code":"GATEWAY_REQUEST_ERROR","message":"Rejected"}`), nil
-			}))
-			got := execute(t.Context(), options, jobInstanceArgs("logs", logInstanceFlag, "--format=json")...)
-			assertFailure(t, got, test.exit, test.code)
-			if calls != 1 {
-				t.Fatalf("requests = %d", calls)
-			}
+				if calls != wantCalls {
+					t.Fatalf("requests = %d, want %d", calls, wantCalls)
+				}
+			})
 		})
 	}
 }

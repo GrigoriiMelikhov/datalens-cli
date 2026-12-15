@@ -10,7 +10,6 @@ import (
 	"unicode"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
-	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
@@ -18,19 +17,22 @@ import (
 
 func followExecution(
 	cmd *cobra.Command,
-	session lakehouse.Session,
+	session runSession,
 	operation api.JobOperation,
 ) error {
 	instanceID := operation.JobInstanceID()
-	reader := logReader{client: session.Client, instanceID: instanceID}
+	reader := logReader{
+		client: session.Client, instanceID: instanceID,
+		profile: session.ProfileName, polling: session.polling,
+	}
 	defer reader.setResumeCommand(cmd, session.Output)
 	if session.Output.Format == "text" {
 		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID); err != nil {
 			return err
 		}
 	}
-	writer, err := reader.followRun(cmd, session.Output, func(ctx context.Context) error {
-		return waitForExecutionResult(ctx, session.Client, operation)
+	writer, err := reader.followRun(cmd, session, func(ctx context.Context) error {
+		return waitForExecutionResult(ctx, session, operation)
 	})
 	if err != nil {
 		return err
@@ -41,14 +43,17 @@ func followExecution(
 
 func (reader *logReader) setResumeCommand(cmd *cobra.Command, out *output.Writer) {
 	if reader.needsResumeCommand || context.Cause(cmd.Context()) != nil {
-		profile, _ := cmd.Flags().GetString("profile")
+		profile := reader.profile
+		if profile == "" {
+			profile, _ = cmd.Flags().GetString("profile")
+		}
 		out.ResumeCommand = reader.generateAttachUserCommand(profile)
 	}
 }
 
 // Build a copyable command using the first offset that has not been fully printed.
 func (reader *logReader) generateAttachUserCommand(profile string) string {
-	if strings.IndexFunc(reader.instanceID, unicode.IsControl) >= 0 {
+	if strings.ContainsFunc(reader.instanceID, unicode.IsControl) || strings.ContainsFunc(profile, unicode.IsControl) {
 		return ""
 	}
 	command := "datalens lakehouse jobs instances attach"
@@ -70,14 +75,13 @@ func shellArgument(value string) string {
 
 func (reader *logReader) followRun(
 	cmd *cobra.Command,
-	out *output.Writer,
+	session runSession,
 	waitForResult func(context.Context) error,
 ) (*logOutput, error) {
 	reader.follow = true
-	writer := &logOutput{Writer: *out}
-	writer.Err = cmd.ErrOrStderr()
+	writer := session.logs
 	err := watchExecution(cmd.Context(), reader, writer, waitForResult)
-	return writer, reader.reportLogFailure(out, writer, err)
+	return writer, reader.reportLogFailure(session.Output, writer, err)
 }
 
 func (reader *logReader) reportLogFailure(
@@ -87,9 +91,9 @@ func (reader *logReader) reportLogFailure(
 ) error {
 	out.ErrorWarning = writer.ErrorWarning
 	out.ExecutionError = writer.ExecutionError
-	if !reader.finished && (executionFailure(err) != nil || writer.ExecutionError != nil) {
+	reader.needsResumeCommand = !reader.finished && err != nil
+	if reader.needsResumeCommand && (executionFailure(err) != nil || writer.ExecutionError != nil) {
 		out.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
-		reader.needsResumeCommand = true
 	}
 	if errors.Is(err, io.ErrClosedPipe) {
 		reader.needsResumeCommand = true
@@ -147,11 +151,11 @@ func (reader *logReader) startStatusCheck(
 
 func waitForExecutionResult(
 	ctx context.Context,
-	client api.LakehouseClient,
+	session runSession,
 	operation api.JobOperation,
 ) error {
 	if operation.Error == nil && !operation.Done {
-		completed, err := jobs.PollOperation(ctx, client, operation.ID, func(current api.JobOperation) bool {
+		completed, err := session.polling.PollOperation(ctx, session.Client, operation.ID, func(current api.JobOperation) bool {
 			return !current.Done && current.Error == nil
 		})
 		if err != nil {
@@ -163,12 +167,15 @@ func waitForExecutionResult(
 		operation = completed
 	}
 	if operation.Error != nil {
-		return jobs.OperationFailure(client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
+		return jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
 	}
 	return checkExecutionResult(operation)
 }
 
 func checkExecutionResult(operation api.JobOperation) error {
+	if operation.Done && !operation.HasResponse() {
+		return jobs.InvalidOperationResponse()
+	}
 	status := operation.ExecutionStatus()
 	if status == "CANCELLED" {
 		return runFailure("Job execution was cancelled.")

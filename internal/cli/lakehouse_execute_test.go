@@ -3,7 +3,6 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -103,7 +102,7 @@ func TestLakehouseExecuteRetriesSubmissionWithSameKey(t *testing.T) {
 				if !bytes.Equal(data, firstRequest) {
 					t.Fatal("Execute changed the request after a 503")
 				}
-				return nil, errors.New("connection dropped after accepting Execute")
+				return nil, io.ErrUnexpectedEOF
 			case 3:
 				if !bytes.Equal(data, firstRequest) {
 					t.Fatal("Execute changed the accepted request after losing the response")
@@ -144,7 +143,7 @@ func TestLakehouseExecuteReusesKeyAfterSubmissionTimeout(t *testing.T) {
 					t.Fatal(err)
 				}
 				key = assertJobIdempotencyKey(t, r, payload)
-				return nil, errors.New("connection dropped after accepting Execute")
+				return nil, io.ErrUnexpectedEOF
 			}
 			assertJSONRequest(t, r, map[string]any{"jobId": "saved-job", "idempotencyKey": key})
 			if attempts == 2 {
@@ -215,7 +214,7 @@ func TestLakehouseExecuteSubmissionRecoveryOutput(t *testing.T) {
 					attempts++
 					switch status {
 					case 0:
-						return nil, errors.New("connection dropped after accepting Execute")
+						return nil, io.ErrUnexpectedEOF
 					case http.StatusBadRequest:
 						return jobHTTPResponse(status, `{"message":"Invalid job configuration."}`), nil
 					default:
@@ -248,7 +247,7 @@ func TestLakehouseExecutePollTimeoutReportsOperationID(t *testing.T) {
 				return jobHTTPResponse(http.StatusOK, pendingJobExecution), nil
 			case "/rpc/getLakehouseOperation":
 				assertJSONRequest(t, r, map[string]any{"operationId": "operation"})
-				return nil, errors.New("poll response lost")
+				return nil, io.ErrUnexpectedEOF
 			default:
 				t.Fatalf("unexpected request %s", r.URL)
 				return nil, nil

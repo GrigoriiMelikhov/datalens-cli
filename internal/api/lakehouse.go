@@ -157,6 +157,11 @@ func (operation JobOperation) ExecutionStatus() string {
 	return operation.executionMetadata().Status
 }
 
+func (operation JobOperation) HasResponse() bool {
+	response := bytes.TrimSpace(operation.Response)
+	return len(response) != 0 && !bytes.Equal(response, []byte("null"))
+}
+
 // ExecutionReturnCode is optional, for example when the program never started.
 func (operation JobOperation) ExecutionReturnCode() (*int32, error) {
 	var response struct {

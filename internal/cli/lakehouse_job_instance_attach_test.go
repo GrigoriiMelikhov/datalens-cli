@@ -38,7 +38,7 @@ func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
 		start := time.Now()
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=042")...)
 		const want = "tail\nJobInstance \"instance\" finished with status SUCCESS.\n"
-		if got.code != 0 || got.stdout != "samesame" || got.stderr != want || reads != 4 || polls != 2 || time.Since(start) != 2*time.Second {
+		if got.code != 0 || got.stdout != "samesame" || got.stderr != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
 			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 	})
@@ -71,7 +71,7 @@ func TestLakehouseAttachWaitsForStatusAfterLogs(t *testing.T) {
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--format=json")...)
 		assertLogsJSON(t, got.stdout, "[]")
 		if got.code != 0 || got.stderr != "{\"jobInstanceId\":\"instance\",\"status\":\"SUCCESS\"}\n" ||
-			reads != 1 || polls != 10 || time.Since(start) != 40*time.Second {
+			reads != 1 || polls != 10 || time.Since(start) != 54*time.Second {
 			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 	})
@@ -122,7 +122,7 @@ func TestLakehouseAttachFailureWithoutFinalMarker(t *testing.T) {
 			}
 			return jobHTTPResponse(200, logBatch("0", false)), nil
 		})
-		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--timeout=5s")...)
+		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--timeout=12s")...)
 		if got.code != 1 || got.stdout != "before" || !strings.Contains(got.stderr, "status ERROR") ||
 			!strings.Contains(got.stderr, "Logs may be incomplete") || !strings.Contains(got.stderr, "--offset=11") ||
 			strings.Contains(got.stderr, "timed out") || polls != 2 {
@@ -372,7 +372,7 @@ func TestLakehouseAttachReportsBothFailures(t *testing.T) {
 		result := document(t, got.stderr)
 		failure := result["error"].(map[string]any)
 		run, _ := result["executionError"].(map[string]any)
-		const hint = "datalens lakehouse jobs instances attach --job-instance-id=instance --offset=23"
+		const hint = "datalens lakehouse jobs instances attach --profile=jobs --job-instance-id=instance --offset=23"
 		if failure["httpStatus"] != float64(403) || run["status"] != "CANCELLED" ||
 			run["apiMessage"] != "cancel requested" || result["resumeCommand"] != hint {
 			t.Fatalf("failure=%v", result)
@@ -500,7 +500,7 @@ func followOutputOptions(
 }
 
 func followArgs(command, format string) []string {
-	flags := []string{"--format=" + format, "--timeout=2s"}
+	flags := []string{"--format=" + format, "--timeout=4s"}
 	if command == "execute" {
 		return executeJobArgs(flags...)
 	}
@@ -522,7 +522,7 @@ func checkInterruptedClosing(
 	start := time.Now()
 	code := cli.Execute(t.Context(), followArgs(command, "json"), options)
 	failure := document(t, stderr.String())["error"].(map[string]any)
-	if code != 1 || time.Since(start) > 2100*time.Millisecond {
+	if code != 1 || time.Since(start) > 4100*time.Millisecond {
 		t.Fatalf("exit=%d elapsed=%v stderr=%s", code, time.Since(start), &stderr)
 	}
 	if scenario == "status error" {
@@ -533,7 +533,7 @@ func checkInterruptedClosing(
 		t.Fatalf("lost timeout: %v", failure)
 	}
 	if scenario == "blocked" {
-		if time.Since(start) != 2100*time.Millisecond || strings.HasSuffix(stdout.String(), "]\n") {
+		if time.Since(start) != 4100*time.Millisecond || strings.HasSuffix(stdout.String(), "]\n") {
 			t.Fatalf("pending write duplicated or abandoned early: %s", &stdout)
 		}
 		return

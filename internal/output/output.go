@@ -11,6 +11,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -25,9 +26,13 @@ type Error struct {
 	OperationID        string   `json:"operationId,omitempty"`
 	JobInstanceID      string   `json:"jobInstanceId,omitempty"`
 	JobInstanceStatus  string   `json:"status,omitempty"`
+	NextOffset         *int64   `json:"nextOffset,omitempty,string"`
 	OperationErrorCode *int     `json:"operationErrorCode,omitempty"`
 	IdempotencyKey     string   `json:"idempotencyKey,omitempty"`
 	UnavailableFiles   []string `json:"unavailableFiles,omitempty"`
+
+	RetryAfter              *time.Duration `json:"-"`
+	PermanentTransportError bool           `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -50,6 +55,9 @@ func (e *Error) Error() string {
 	if e.IdempotencyKey != "" {
 		message += " (idempotency key: " + strconv.Quote(e.IdempotencyKey) + ")"
 	}
+	if e.NextOffset != nil {
+		message += " Continue with --offset=" + strconv.FormatInt(*e.NextOffset, 10) + "."
+	}
 	return message
 }
 
@@ -64,6 +72,7 @@ type Writer struct {
 	Err                 io.Writer
 	Format              string
 	Diagnostics         *Diagnostics
+	ErrorNextOffset     *int64
 	ErrorOperationID    string
 	ErrorJobInstanceID  string
 	ResumeCommand       string
@@ -198,10 +207,11 @@ func (w Writer) Failure(failure *Error) error {
 }
 
 func (w Writer) withFailureContext(failure *Error) *Error {
-	if w.ErrorOperationID == "" && w.ErrorJobInstanceID == "" && w.ErrorIdempotencyKey == "" {
+	if w.ErrorOperationID == "" && w.ErrorJobInstanceID == "" && w.ErrorIdempotencyKey == "" && w.ErrorNextOffset == nil {
 		return failure
 	}
 	withContext := *failure
+	withContext.NextOffset = cmp.Or(w.ErrorNextOffset, failure.NextOffset)
 	withContext.OperationID = cmp.Or(w.ErrorOperationID, failure.OperationID)
 	withContext.JobInstanceID = cmp.Or(w.ErrorJobInstanceID, failure.JobInstanceID)
 	if w.ErrorIdempotencyKey != "" {

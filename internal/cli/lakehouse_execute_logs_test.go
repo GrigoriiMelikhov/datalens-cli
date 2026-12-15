@@ -3,7 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
-	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,7 +51,7 @@ func TestLakehouseExecuteWaitsForFinalLogs(t *testing.T) {
 		}))
 		start := time.Now()
 		got := execute(t.Context(), options, executeJobArgs()...)
-		if got.code != 0 || got.stdout != "samesame" || reads != 4 || polls != 2 || time.Since(start) != 3*time.Second {
+		if got.code != 0 || got.stdout != "samesame" || reads != 4 || polls != 2 || time.Since(start) != 9*time.Second {
 			t.Fatalf("result=%#v, reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 		const want = "Waiting for JobInstance ID (operation \"operation\").\nStarted JobInstance \"instance\" (operation ID: \"operation\").\ntail\nJobInstance \"instance\" completed successfully.\n"
@@ -86,7 +86,7 @@ func TestLakehouseExecuteRetriesLogReadAndWaitsForOperation(t *testing.T) {
 				}
 				switch reads {
 				case 2:
-					return nil, errors.New("connection dropped")
+					return nil, io.ErrUnexpectedEOF
 				case 3:
 					return jobHTTPResponse(503, "{}"), nil
 				case 4:
@@ -103,7 +103,7 @@ func TestLakehouseExecuteRetriesLogReadAndWaitsForOperation(t *testing.T) {
 		}))
 		start := time.Now()
 		got := execute(t.Context(), options, executeJobArgs("--format=json")...)
-		if got.code != 0 || polls != 47 || reads != 6 || time.Since(start) != 47*time.Second {
+		if got.code != 0 || polls != 47 || reads != 6 || time.Since(start) != 47*3*time.Second {
 			t.Fatalf("result=%#v polls=%d reads=%d elapsed=%s", got, polls, reads, time.Since(start))
 		}
 		assertLogsJSON(t, got.stdout, "["+entry+","+entry+"]")
@@ -155,7 +155,7 @@ func TestLakehouseExecuteResumeAfterInterruptOrTimeout(t *testing.T) {
 				assertLogsJSON(t, result.stdout, "["+entry+"]")
 				data := document(t, result.stderr)
 				failure := data["error"].(map[string]any)
-				if result.code != 1 || calls != 3 || failure["code"] != "TIMEOUT" || failure["jobInstanceId"] != "instance" || failure["operationId"] != "operation" || data["resumeCommand"] != hint {
+				if result.code != 1 || calls != 2 || failure["code"] != "TIMEOUT" || failure["jobInstanceId"] != "instance" || failure["operationId"] != "operation" || data["resumeCommand"] != hint {
 					t.Fatalf("result=%#v calls=%d", result, calls)
 				}
 			})
@@ -180,7 +180,7 @@ func TestLakehouseExecuteResumeReplaysPartiallyWrittenBatch(t *testing.T) {
 	options.Out = probeLogWriter{write: func(_ context.Context, data []byte) (int, error) { cancel(); return stdout.Write(data) }}
 	options.Err = &stderr
 	code := cli.Execute(ctx, executeJobArgs(), options)
-	if code != 130 || stdout.String() != "one" || !strings.Contains(stderr.String(), "attach --job-instance-id=instance --offset=0\n") {
+	if code != 130 || stdout.String() != "one" || !strings.Contains(stderr.String(), "attach --profile=jobs --job-instance-id=instance --offset=0\n") {
 		t.Fatalf("exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 }
@@ -277,7 +277,7 @@ func TestLakehouseExecuteReportsFailedRunWithoutFinalLogMarker(t *testing.T) {
 			t.Fatalf("unexpected request %s", r.URL)
 			return nil, nil
 		}))
-		got := execute(t.Context(), options, executeJobArgs("--timeout=5s", "--format=json")...)
+		got := execute(t.Context(), options, executeJobArgs("--timeout=12s", "--format=json")...)
 		assertLogsJSON(t, got.stdout, "[]")
 		if got.code != 1 {
 			t.Fatalf("unexpected exit code %d", got.code)
@@ -288,7 +288,7 @@ func TestLakehouseExecuteReportsFailedRunWithoutFinalLogMarker(t *testing.T) {
 		default:
 			t.Fatal("no status request before the log deadline")
 		}
-		if failure["warning"] == nil || failure["resumeCommand"] != "datalens lakehouse jobs instances attach --job-instance-id=instance --offset=0" {
+		if failure["warning"] == nil || failure["resumeCommand"] != "datalens lakehouse jobs instances attach --profile=jobs --job-instance-id=instance --offset=0" {
 			t.Fatalf("missing continuation: %#v", failure)
 		}
 		operationError, _ := failure["error"].(map[string]any)
@@ -354,7 +354,7 @@ func TestLakehouseExecuteStopsOnPermanentStatusError(t *testing.T) {
 		start := time.Now()
 		got := execute(t.Context(), options, executeJobArgs("--timeout=2h", "--format=json")...)
 		assertFailure(t, got, 1, "API_ERROR")
-		if time.Since(start) != time.Second || !strings.Contains(got.stderr, "Status denied") {
+		if time.Since(start) != 3*time.Second || !strings.Contains(got.stderr, "Status denied") {
 			t.Fatalf("elapsed=%s result=%#v", time.Since(start), got)
 		}
 	})
@@ -383,7 +383,7 @@ func TestLakehouseExecuteRetriesIndividualOutcomeTimeout(t *testing.T) {
 			}))
 			start := time.Now()
 			got := execute(t.Context(), options, executeJobArgs("--timeout=2h", "--format=json")...)
-			if got.code != 0 || polls != 2 || time.Since(start) != 33*time.Second {
+			if got.code != 0 || polls != 2 || time.Since(start) != 35*time.Second {
 				t.Fatalf("polls=%d elapsed=%s result=%#v", polls, time.Since(start), got)
 			}
 		})
@@ -444,7 +444,7 @@ func checkStatusErrorWithClosedPipe(t *testing.T, batch string) {
 			return 0, syscall.EPIPE
 		}}
 		options.Err = &stderr
-		code := cli.Execute(t.Context(), executeJobArgs("--format=json", "--timeout=2s"), options)
+		code := cli.Execute(t.Context(), executeJobArgs("--format=json", "--timeout=4s"), options)
 		failure, _ := document(t, stderr.String())["error"].(map[string]any)
 		if code != 1 || failure["httpStatus"] != float64(403) {
 			t.Fatalf("code=%d stderr=%q", code, stderr.String())

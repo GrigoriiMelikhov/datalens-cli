@@ -65,11 +65,10 @@ func runExecuteJob(
 	if file != nil {
 		defer file.discardIfUnwritten()
 	}
-	session, err := openSession(cmd)
+	session, err := openRunSession(cmd, openSession)
 	if err != nil {
 		return err
 	}
-	session.Client.OperationRequestTimeout = requestTimeout
 	operation, err := executeJob(cmd, session, request)
 	if err != nil {
 		return err
@@ -192,9 +191,14 @@ func (out *executionOutput) discardIfUnwritten() {
 	}
 	path := out.file.Name()
 	_ = out.file.Close()
-	if current, err := os.Lstat(path); err == nil && os.SameFile(out.created, current) {
+	if out.ownsPath() {
 		_ = os.Remove(path)
 	}
+}
+
+func (out *executionOutput) ownsPath() bool {
+	current, err := os.Lstat(out.file.Name())
+	return err == nil && os.SameFile(out.created, current)
 }
 
 type executionIDs struct {
@@ -204,14 +208,14 @@ type executionIDs struct {
 
 func executeJob(
 	cmd *cobra.Command,
-	session lakehouse.Session,
+	session runSession,
 	request api.ExecuteJobRequest,
 ) (api.JobOperation, error) {
 	ctx := cmd.Context()
 	if request.IdempotencyKey == "" {
 		request.IdempotencyKey = jobs.NewIdempotencyKey()
 	}
-	operation, err := jobs.RetrySubmission(ctx, func() (api.JobOperation, error) {
+	operation, err := session.polling.RetrySubmission(ctx, func() (api.JobOperation, error) {
 		operation, err := session.Client.ExecuteJob(ctx, request)
 		if err != nil && (errors.Is(err, context.Cause(ctx)) || submissionOutcomeUnknown(err)) {
 			session.Output.ErrorIdempotencyKey = request.IdempotencyKey
@@ -226,7 +230,7 @@ func executeJob(
 
 func waitForInstanceID(
 	cmd *cobra.Command,
-	session lakehouse.Session,
+	session runSession,
 	operation api.JobOperation,
 	key string,
 ) (api.JobOperation, error) {
@@ -241,7 +245,7 @@ func waitForInstanceID(
 		if session.Output.Format == "text" {
 			cmd.PrintErrf("Waiting for JobInstance ID (operation %q).\n", id)
 		}
-		return jobs.PollOperation(cmd.Context(), session.Client, id, shouldWaitForJobInstanceID)
+		return session.polling.PollOperation(cmd.Context(), session.Client, id, shouldWaitForJobInstanceID)
 	}
 	return operation, nil
 }
@@ -267,7 +271,7 @@ func shouldWaitForJobInstanceID(operation api.JobOperation) bool {
 }
 
 func reportJobExecution(
-	session lakehouse.Session,
+	session runSession,
 	operation api.JobOperation,
 	file *executionOutput,
 ) error {
@@ -275,7 +279,7 @@ func reportJobExecution(
 	if operation.Error != nil {
 		return jobs.OperationFailure(session.Client, operation.Error, "JOB_EXECUTE_FAILED", "Job execution failed.")
 	}
-	if instanceID == "" {
+	if instanceID == "" || (operation.Done && !operation.HasResponse()) {
 		return jobs.InvalidOperationResponse()
 	}
 	ids := executionIDs{JobInstanceID: instanceID, OperationID: operation.ID}
@@ -293,7 +297,7 @@ func (out *executionOutput) save(ids executionIDs) error {
 	if err == nil {
 		err = out.file.Close()
 	}
-	if err != nil {
+	if err != nil || !out.ownsPath() {
 		return &output.Error{
 			Code: "JOB_EXECUTE_OUTPUT_FAILED", ExitCode: 1,
 			Message: fmt.Sprintf("JobInstance started, but could not save the IDs to %q.", out.file.Name()),
