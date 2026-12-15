@@ -101,6 +101,19 @@ func openLogFile(path string) (*os.File, error) {
 	return file, nil
 }
 
+// Compare open files because --log-dir can also be absolute or a symlink.
+func (logs *logFiles) isLogFile(candidate os.FileInfo) bool {
+	if logs == nil {
+		return false
+	}
+	for _, file := range logs.files {
+		if info, err := file.Stat(); err == nil && os.SameFile(info, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
 // Polling notices and live records can arrive concurrently.
 func (logs *logFiles) message(text string) error {
 	if logs == nil {

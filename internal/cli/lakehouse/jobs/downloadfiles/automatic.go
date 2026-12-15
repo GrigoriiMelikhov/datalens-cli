@@ -23,6 +23,11 @@ import (
 const automaticDownloadLimit int64 = 1 << 30
 const automaticDownloadIdleTimeout = 30 * time.Second
 
+var (
+	errUnsafeDestination = errors.New("destination is unsafe or conflicts with an existing directory or archive")
+	errActiveLog         = errors.New("destination is an active log file")
+)
+
 type RunDownloads struct {
 	Files    []string `json:"files,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
@@ -34,6 +39,8 @@ type automaticDownloader struct {
 	remaining          int64
 	expansionRemaining int64
 	results            *RunDownloads
+	saved              map[string]bool
+	isLogFile          func(os.FileInfo) bool
 }
 
 // Automatic downloads are best effort. A failed transfer must not prevent
@@ -42,6 +49,7 @@ func (result *RunDownloads) Save(
 	ctx context.Context,
 	transport http.RoundTripper,
 	links []api.JobFileDownloadLink,
+	isLogFile func(os.FileInfo) bool,
 ) {
 	if len(links) == 0 {
 		return
@@ -56,6 +64,7 @@ func (result *RunDownloads) Save(
 		return cmp.Compare(a.File.SizeBytes, b.File.SizeBytes)
 	})
 	downloads := automaticDownloader{
+		saved: make(map[string]bool), isLogFile: isLogFile,
 		root: root, client: lakehouse.NewObjectStorageClient(transport),
 		remaining: automaticDownloadLimit, expansionRemaining: automaticDownloadLimit, results: result,
 	}
@@ -78,12 +87,8 @@ func (downloads *automaticDownloader) saveOne(ctx context.Context, link api.JobF
 		downloads.results.warn(file, "invalid or unavailable download")
 		return
 	}
-	if !transfer.allowedDestination(downloads.root) {
-		downloads.results.warn(file, "destination is unsafe or conflicts with an existing directory or archive")
-		return
-	}
-	if !downloads.reserve(transfer) {
-		downloads.results.warn(file, "1 GiB automatic download limit exceeded")
+	if err := downloads.prepareTransfer(transfer); err != nil {
+		downloads.results.warn(file, err.Error())
 		return
 	}
 	downloads.saveTransfer(ctx, file, transfer)
@@ -111,21 +116,47 @@ func automaticTransfer(link api.JobFileDownloadLink) (jobFileTransfer, bool) {
 	}, true
 }
 
+func (downloads *automaticDownloader) prepareTransfer(transfer jobFileTransfer) error {
+	if downloads.saved[strings.ToLower(transfer.relativePath)] {
+		return errors.New("another output was already saved to this path")
+	}
+	if err := downloads.checkDestination(downloads.root, transfer); err != nil {
+		return err
+	}
+	if !downloads.reserve(transfer) {
+		return errors.New("1 GiB automatic download limit exceeded")
+	}
+	return nil
+}
+
 // Unlike an explicit download, this runs in the caller's current directory.
 // Do not populate hidden configuration directories or follow local symlinks.
-func (transfer jobFileTransfer) allowedDestination(root *os.Root) bool {
+func (downloads *automaticDownloader) checkDestination(root *os.Root, transfer jobFileTransfer) error {
 	name := transfer.relativePath
-	if hiddenPath(name) {
-		return false
+	if hiddenPath(name) || !safeParents(root, name) {
+		return errUnsafeDestination
 	}
+	info, err := root.Lstat(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || transfer.unpack || !info.Mode().IsRegular() {
+		return errUnsafeDestination
+	}
+	if downloads.isLogFile(info) {
+		return errActiveLog
+	}
+	return nil
+}
+
+func safeParents(root *os.Root, name string) bool {
 	for path := filepath.Dir(name); path != "."; path = filepath.Dir(path) {
 		info, err := root.Lstat(path)
 		if (err == nil && !info.IsDir()) || (err != nil && !os.IsNotExist(err)) {
 			return false
 		}
 	}
-	info, err := root.Lstat(name)
-	return os.IsNotExist(err) || (err == nil && !transfer.unpack && info.Mode().IsRegular())
+	return true
 }
 
 func hiddenPath(name string) bool {
@@ -164,8 +195,13 @@ func (downloads *automaticDownloader) saveTransfer(
 		downloads.results.warn(file, "transfer, verification or extraction failed")
 		return
 	}
+	// Reserve paths only after publication, including files extracted from ZIPs.
 	for _, name := range paths {
-		downloads.results.Files = append(downloads.results.Files, filepath.ToSlash(name))
+		key := strings.ToLower(name)
+		if !downloads.saved[key] {
+			downloads.saved[key] = true
+			downloads.results.Files = append(downloads.results.Files, filepath.ToSlash(name))
+		}
 	}
 }
 
@@ -213,6 +249,9 @@ func (downloads *automaticDownloader) downloadAndPublish(
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
+	if err := downloads.checkDestination(parent, transfer); err != nil {
+		return nil, err
+	}
 	return paths, transfer.publish(parent, temp)
 }
 
@@ -237,9 +276,6 @@ func (downloads *automaticDownloader) stageTransfer(
 func (transfer jobFileTransfer) publish(parent *os.Root, temp string) error {
 	name := transfer.relativePath
 	source := filepath.Join(temp, name)
-	if !transfer.allowedDestination(parent) {
-		return os.ErrExist
-	}
 	if !transfer.unpack {
 		return parent.Rename(source, name)
 	}

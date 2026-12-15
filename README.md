@@ -299,7 +299,9 @@ Files are downloaded smallest first, up to 1 GiB in total. The CLI verifies the 
 > [!WARNING]
 > Synchronous `execute` and `instances attach` **replace existing regular files without prompting**, including files edited while the download is in progress. The CLI writes to a temporary location and replaces the destination only after size and SHA-256 verification. A failed transfer leaves the local file intact.
 
-The CLI skips hidden paths, symlinks and existing destinations for ZIP extraction. If Object Storage sends no data for 30 seconds, the CLI warns and moves on to the next file. Each new chunk resets this timer. The timer does not limit job execution or local ZIP extraction.
+The CLI skips active log files, hidden paths, symlinks and existing destinations for ZIP extraction. If several outputs map to the same local path (ignoring case), the CLI keeps the first successful download and warns about each conflict.
+
+If Object Storage sends no data for 30 seconds, the CLI warns and moves on to the next file. Each new chunk resets this timer. The timer does not limit job execution or local ZIP extraction.
 
 If `--timeout` or an interruption stops a download after the job has failed, stderr and `log.txt` report both failures. With `--format=json`, `error` describes the interruption and `executionError` contains the job failure.
 
@@ -346,7 +348,7 @@ There is no overall time limit by default. Each request for a log batch has a 30
 
 Synchronous `execute` and `instances attach` save logs as they arrive. By default, each invocation creates a private temporary directory and prints its path to stdout in text mode. Use `--log-dir DIR` to choose the directory. In JSON mode, specify the directory if you need to locate the files later.
 
-The CLI **appends to existing log files**. Use a separate directory for each run. To resume, use the same directory and the next `--offset`. Rereading an offset duplicates those records in the files. Logs can contain sensitive data.
+The CLI **appends to existing log files**. Use a separate directory for each run. To resume, use the same directory and the next `--offset`. Rereading an offset duplicates those records in the files. If the CLI suggests an `attach` command on stderr, it also saves the command and any incomplete-log warning in `log.txt`. Logs can contain sensitive data.
 
 ```sh
 datalens lakehouse jobs execute --job-id=JOB_ID --log-dir=./first-run

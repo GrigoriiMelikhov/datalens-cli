@@ -133,12 +133,12 @@ func (reader *logReader) reportLogFailure(
 	writer *logOutput,
 	err error,
 ) error {
-	out.ErrorWarning = writer.ErrorWarning
 	out.ExecutionError = writer.ExecutionError
 	reader.needsResumeCommand = !reader.finished && err != nil
 	if reader.needsResumeCommand && (executionFailure(err) != nil || writer.ExecutionError != nil) {
-		out.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
+		writer.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
 	}
+	out.ErrorWarning = writer.ErrorWarning
 	if errors.Is(err, io.ErrClosedPipe) {
 		reader.needsResumeCommand = true
 		if out.ExecutionError == nil {

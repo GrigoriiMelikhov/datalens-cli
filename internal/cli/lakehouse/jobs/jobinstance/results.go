@@ -42,7 +42,7 @@ func (session runSession) saveResults(
 	if linkErr != nil {
 		result.Warnings = append(result.Warnings, "Some output file links could not be read.")
 	}
-	result.Save(ctx, session.Client.Transport, links)
+	result.Save(ctx, session.Client.Transport, links, session.logs.files.isLogFile)
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}

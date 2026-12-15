@@ -28,16 +28,18 @@ func attachCommand(
 	}
 	bindLogFlags(cmd, func(cmd *cobra.Command, reader *logReader) error {
 		out.ErrorJobInstanceID = reader.instanceID
-		defer reader.setResumeCommand(cmd, out)
 		session, err := openRunSession(cmd, openSession)
 		reader.profile = session.ProfileName
 		if err != nil {
 			reader.needsResumeCommand = errors.Is(err, context.DeadlineExceeded)
+			reader.setResumeCommand(cmd, out)
 			return err
 		}
 		reader.polling = session.polling
 		reader.client = session.Client
-		return session.finishRun(runAttach(cmd, session, reader))
+		runErr := runAttach(cmd, session, reader)
+		reader.setResumeCommand(cmd, out)
+		return session.finishRun(runErr)
 	})
 	return cmd
 }

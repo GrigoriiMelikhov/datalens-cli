@@ -79,12 +79,23 @@ func (session runSession) finishRun(runErr error) error {
 	if runErr == nil {
 		return session.logs.closeFiles()
 	}
+	session.logFailure(runErr)
+	_ = session.logs.closeFiles()
+	return runErr
+}
+
+func (session runSession) logFailure(runErr error) {
+	// Download warnings are already logged separately, even in JSON mode.
+	if warning := session.logs.ErrorWarning; warning != "" {
+		_ = session.logs.files.message("Warning: " + warning)
+	}
 	if failure := session.Output.ExecutionError; failure != nil {
 		_ = session.logs.files.message(failure.Error())
 	}
 	_ = session.logs.files.message(session.Output.FailureMessage(runErr))
-	_ = session.logs.closeFiles()
-	return runErr
+	if command := session.Output.ResumeCommand; command != "" {
+		_ = session.logs.files.message("Resume with:\n" + command)
+	}
 }
 
 func (writer *logOutput) closeFiles() error {
