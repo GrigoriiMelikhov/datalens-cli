@@ -33,6 +33,7 @@ func attachCommand(
 			reader.needsResumeCommand = errors.Is(err, context.DeadlineExceeded)
 			return err
 		}
+		defer session.logs.closeFiles()
 		reader.polling = session.polling
 		reader.client = session.Client
 		return runAttach(cmd, session, reader)
@@ -45,6 +46,7 @@ func runAttach(
 	session runSession,
 	reader *logReader,
 ) error {
+	session.logs.files.message(fmt.Sprintf("Following JobInstance %q.", reader.instanceID))
 	writer, err := reader.followRun(cmd, session, reader.waitForInstance)
 	if err != nil {
 		return err

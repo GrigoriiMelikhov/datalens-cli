@@ -26,8 +26,10 @@ func followExecution(
 		profile: session.ProfileName, polling: session.polling,
 	}
 	defer reader.setResumeCommand(cmd, session.Output)
+	message := fmt.Sprintf("Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID)
+	session.logs.files.message(message)
 	if session.Output.Format == "text" {
-		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID); err != nil {
+		if _, err := io.WriteString(cmd.ErrOrStderr(), message); err != nil {
 			return err
 		}
 	}
@@ -45,12 +47,13 @@ func (reader *logReader) setResumeCommand(cmd *cobra.Command, out *output.Writer
 		if profile == "" {
 			profile, _ = cmd.Flags().GetString("profile")
 		}
-		out.ResumeCommand = reader.generateAttachUserCommand(profile)
+		dir, _ := cmd.Flags().GetString("log-dir")
+		out.ResumeCommand = reader.generateAttachUserCommand(profile, dir)
 	}
 }
 
 // Build a copyable command using the first offset that has not been fully printed.
-func (reader *logReader) generateAttachUserCommand(profile string) string {
+func (reader *logReader) generateAttachUserCommand(profile, dir string) string {
 	if strings.ContainsFunc(reader.instanceID, unicode.IsControl) || strings.ContainsFunc(profile, unicode.IsControl) {
 		return ""
 	}
@@ -58,7 +61,11 @@ func (reader *logReader) generateAttachUserCommand(profile string) string {
 	if profile != "" {
 		command += " --profile=" + shellArgument(profile)
 	}
-	return fmt.Sprintf("%s --job-instance-id=%s --offset=%d", command, shellArgument(reader.instanceID), reader.offset)
+	command += fmt.Sprintf(" --job-instance-id=%s --offset=%d", shellArgument(reader.instanceID), reader.offset)
+	if dir != "" && !strings.ContainsFunc(dir, unicode.IsControl) {
+		command += " --log-dir=" + shellArgument(dir)
+	}
+	return command
 }
 
 var simpleArgument = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
@@ -111,6 +118,9 @@ func (reader *logReader) reportLogFailure(
 	writer *logOutput,
 	err error,
 ) error {
+	if err != nil {
+		writer.files.message(err.Error())
+	}
 	out.ErrorWarning = writer.ErrorWarning
 	out.ExecutionError = writer.ExecutionError
 	reader.needsResumeCommand = !reader.finished && err != nil
@@ -261,6 +271,10 @@ func executionFailure(err error) *output.Error {
 }
 
 func (writer *logOutput) reportSuccess(result any, message string) error {
+	writer.files.message(message)
+	if err := writer.closeFiles(); err != nil {
+		return err
+	}
 	writer.Out = writer.Err
 	return writer.Result(result, message)
 }

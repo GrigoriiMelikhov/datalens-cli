@@ -1,0 +1,191 @@
+package cli_test
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLakehouseLiveLogFiles(t *testing.T) {
+	for _, cmd := range []string{"execute", "attach", "logs"} {
+		t.Run(cmd, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "logs")
+			opts := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/rpc/executeLakehouseJob":
+					return jobHTTPResponse(200, strings.Replace(acceptedJobExecution, `"done":false`, `"done":true,"response":{"returnCode":0}`, 1)), nil
+				case "/rpc/getLakehouseJobInstance":
+					return instanceState("SUCCESS"), nil
+				case jobLogsPath:
+					return jobHTTPResponse(200, liveLogBatch()), nil
+				}
+				t.Errorf("unexpected request %s", r.URL)
+				return jobHTTPResponse(400, "{}"), nil
+			}))
+			args := jobInstanceArgs(cmd, logInstanceFlag)
+			if cmd == "execute" {
+				args = executeJobArgs()
+			}
+			got := execute(t.Context(), opts, append(args, "--log-dir="+dir)...)
+			if got.code != 0 || got.stdout != "one\ntwo\n" || !strings.Contains(got.stderr, "warning\n") ||
+				strings.Contains(got.stderr, "boot") || strings.Contains(got.stderr, "usage") {
+				t.Fatalf("output=%#v", got)
+			}
+			assertLiveLogs(t, dir)
+		})
+	}
+}
+
+func TestLakehouseLogFilesAndJSON(t *testing.T) {
+	dir := t.TempDir()
+	body := liveLogBatch()
+	opts := mockJobOptions(t, "", nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jobHTTPResponse(200, body), nil
+	}))
+	got := execute(t.Context(), opts, jobInstanceArgs("logs", logInstanceFlag, "--log-dir="+dir, "--format=json")...)
+	if got.code != 0 || got.stderr != "" {
+		t.Fatalf("output=%#v", got)
+	}
+	assertLogsJSON(t, got.stdout, strings.Split(strings.TrimPrefix(body, `{"logs":`), `,"offset":`)[0])
+	assertLiveLogs(t, dir)
+}
+
+func TestLakehouseLogFilesProtectExistingData(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(path, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path, filepath.Join(dir, "log.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	opts := mockJobOptions(t, "", nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("started a run with invalid log options")
+		return nil, nil
+	}))
+	for _, flags := range [][]string{{"--log-dir=" + dir}, {"--log-dir="}, {"--async", "--log-dir=" + dir}} {
+		got := execute(t.Context(), opts, executeJobArgs(flags...)...)
+		if got.code != 2 {
+			t.Errorf("flags=%v got=%#v", flags, got)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != "existing" || err != nil || len(entries) != 2 {
+		t.Fatalf("dir=%v data=%q, %v %v", entries, data, err, readErr)
+	}
+}
+
+func TestLakehouseLogFileIsUpdatedBeforeCompletion(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts := attachOptions(t, func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}, func(r *http.Request, offset string) (*http.Response, error) {
+		if offset == "" {
+			return jobHTTPResponse(200, logBatch("42", false, logRecord("OUT", "ready"))), nil
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "stdout.txt"))
+		if err != nil || string(data) != "ready\n" {
+			t.Errorf("before completion: %q, %v", data, err)
+		}
+		cancel()
+		return nil, ctx.Err()
+	})
+	got := execute(ctx, opts, jobInstanceArgs("attach", logInstanceFlag, "--log-dir="+dir)...)
+	if got.code != 130 || !strings.Contains(got.stderr, "--offset=43 --log-dir=") || !strings.Contains(got.stderr, dir) {
+		t.Fatalf("interrupted attach: %#v", got)
+	}
+}
+
+func TestLakehouseAttachAppendsToExistingLogs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stdout.txt")
+	if err := os.WriteFile(path, []byte("first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := attachOptions(t, func(*http.Request) (*http.Response, error) {
+		return instanceState("SUCCESS"), nil
+	}, func(_ *http.Request, offset string) (*http.Response, error) {
+		if offset != "43" {
+			t.Errorf("offset=%q", offset)
+		}
+		return jobHTTPResponse(200, logBatch("43", true, logRecord("OUT", "second"))), nil
+	})
+	got := execute(t.Context(), opts, jobInstanceArgs("attach", logInstanceFlag, "--log-dir="+dir, "--offset=43")...)
+	data, err := os.ReadFile(path)
+	if got.code != 0 || got.stdout != "second\n" || err != nil || string(data) != "first\nsecond\n" {
+		t.Fatalf("got=%#v, stdout.txt=%q, err=%v", got, data, err)
+	}
+}
+
+func TestLakehouseNoLogDirectoryForAsyncOrSnapshot(t *testing.T) {
+	opts := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == jobLogsPath {
+			return jobHTTPResponse(200, logBatch("0", true, logRecord("OUT", "line"))), nil
+		}
+		return jobHTTPResponse(200, acceptedJobExecution), nil
+	}))
+	for _, args := range [][]string{executeJobArgs("--async"), jobInstanceArgs("logs", logInstanceFlag)} {
+		got := execute(t.Context(), opts, args...)
+		dirs, err := filepath.Glob(filepath.Join(os.TempDir(), "datalens-job-*"))
+		if got.code != 0 || len(dirs) != 0 || err != nil {
+			t.Fatalf("args=%v result=%#v dirs=%v err=%v", args, got, dirs, err)
+		}
+	}
+}
+
+func logOutputWithoutDirectory(t *testing.T, stderr string) string {
+	t.Helper()
+	header, tail, ok := strings.Cut(stderr, "\n")
+	dir, found := strings.CutPrefix(header, "Log directory: ")
+	if !ok || !found || !filepath.IsAbs(dir) {
+		t.Fatalf("missing temporary log directory: %q", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "log.txt")); err != nil {
+		t.Fatal(err)
+	}
+	return tail
+}
+
+func liveLogBatch() string {
+	file := func(path, content string) string {
+		return strings.Replace(logRecord("ERR", content), `"source":"standardStream","standardStream":"ERR"`,
+			`"source":"filePath","filePath":"`+path+`"`, 1)
+	}
+	return logBatch("6", true, logRecord("OUT", "one"), logRecord("ERR", "warning\n"),
+		file(".system.log", "boot\nready\n"), file(".docker_stats.tsv", "usage\t1\n"), file(".gpu_stats.tsv", "usage\t2"),
+		logRecord("OUT", "two\n"), file("../untrusted.log", "other"))
+}
+
+func assertLiveLogs(t *testing.T, dir string) {
+	t.Helper()
+	read := func(name string) string {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	for name, want := range map[string]string{
+		"stdout.txt": "one\ntwo\n", "stderr.txt": "warning\n", "docker_stats.tsv": "usage\t1\n", "gpu_stats.tsv": "usage\t2\n",
+		"system.log": "2023-11-14T22:13:20.000000004Z - boot\n2023-11-14T22:13:20.000000004Z - ready\n",
+	} {
+		if got := read(name); got != want {
+			t.Errorf("%s=%q, want %q", name, got, want)
+		}
+	}
+	combined := read("log.txt")
+	for _, tag := range []string{"[OUT]", "[ERR]", "[SYS]", "[CLI]"} {
+		if !strings.Contains(combined, tag) || strings.Contains(combined, "usage") {
+			t.Fatalf("invalid combined log %q", combined)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "..", "untrusted.log")); !os.IsNotExist(err) {
+		t.Fatal("remote filename used as a path")
+	}
+}

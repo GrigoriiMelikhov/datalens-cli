@@ -37,6 +37,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 			return runExecuteJob(cmd, request, specs, args, openSession)
 		},
 	}
+	bindLogDirectory(command)
 	flags := command.Flags()
 	flags.Bool("async", false, "Return the JobInstance and operation IDs without waiting for completion")
 	flags.String("output", "", "Write the JobInstance ID and operation ID as JSON to a new file (requires --async)")
@@ -69,6 +70,7 @@ func runExecuteJob(
 	if err != nil {
 		return err
 	}
+	defer session.logs.closeFiles()
 	operation, err := executeJob(cmd, session, request)
 	if err != nil {
 		return err
@@ -245,9 +247,7 @@ func waitForInstanceID(
 	session.Output.ErrorIdempotencyKey = ""
 	session.Output.ErrorOperationID = id
 	if shouldWaitForJobInstanceID(operation) {
-		if session.Output.Format == "text" {
-			cmd.PrintErrf("Waiting for JobInstance ID (operation %q).\n", id)
-		}
+		session.logs.notice(cmd.Context(), fmt.Sprintf("Waiting for JobInstance ID (operation %q).", id))
 		return session.polling.PollOperation(cmd.Context(), session.Client, id, shouldWaitForJobInstanceID)
 	}
 	return operation, nil

@@ -38,7 +38,7 @@ func TestLakehouseAttachWaitsForLateLogs(t *testing.T) {
 		start := time.Now()
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=042")...)
 		const want = "tail\nJobInstance \"instance\" finished with status SUCCESS.\n"
-		if got.code != 0 || got.stdout != "same\nsame\n" || got.stderr != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
+		if got.code != 0 || got.stdout != "same\nsame\n" || logOutputWithoutDirectory(t, got.stderr) != want || reads != 4 || polls != 2 || time.Since(start) != 6*time.Second {
 			t.Fatalf("got=%#v reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 	})
@@ -340,7 +340,7 @@ func TestLakehouseAttachRechecksEmptyBatchStartedBeforeFailure(t *testing.T) {
 					return jobHTTPResponse(200, logBatch("43", true, logRecord("ERR", "last details"))), nil
 				})
 				got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag, "--offset=43")...)
-				if got.code != 1 || reads != 2 || !strings.HasPrefix(got.stderr, "last details\n") || !strings.Contains(got.stderr, status) {
+				if got.code != 1 || reads != 2 || !strings.HasPrefix(logOutputWithoutDirectory(t, got.stderr), "last details\n") || !strings.Contains(got.stderr, status) {
 					t.Fatalf("reads=%d got=%#v", reads, got)
 				}
 			})

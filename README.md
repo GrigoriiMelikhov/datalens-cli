@@ -317,13 +317,34 @@ If more logs may appear, the command prints the last received offset and the off
 datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID --offset=43
 ```
 
-In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. The CLI adds a newline to each record that does not already end in one. It preserves spaces and existing line breaks. Records from log files and records with no recognized stream go to stderr along with CLI messages.
+In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. The CLI adds a newline to each record that does not already end in one. It preserves spaces and existing line breaks. By default, `instances logs` sends file records and unrecognized streams to stderr. With `--log-dir`, system messages and resource statistics go to [local log files](#local-log-files) instead.
 
 With `--format=json`, the CLI writes all records to stdout as one JSON array in the order received. Each record stores the message as a list of bytes in `content.data`. For example, `[79,75,10]` represents `OK` followed by a newline. When there is a continuation, stderr contains the two offsets as JSON, such as `{"lastOffset":"42","nextOffset":"43"}`.
 
 The exit code reports whether reading succeeded. It does not report the run's status. The CLI retries temporary read errors at the same offset. If reading fails after printing records, stderr shows where to resume with `--offset` or `error.nextOffset` in JSON. Interrupting a write can leave an incomplete JSON array.
 
 There is no overall time limit by default. Each request for a log batch has a 30-second limit. Set `--timeout` to limit the entire command, including authentication. Ctrl+C stops local reading and leaves the JobInstance running.
+
+### Local log files
+
+Synchronous `execute` and `instances attach` save logs as they arrive. By default, each invocation creates a private temporary directory and prints its path to stderr in text mode. Use `--log-dir DIR` to choose the directory. In JSON mode, specify the directory if you need to locate the files later.
+
+The CLI **appends to existing log files**. Use a separate directory for each run. To resume, use the same directory and the next `--offset`. Rereading an offset duplicates those records in the files. Logs can contain sensitive data.
+
+```sh
+datalens lakehouse jobs execute --job-id=JOB_ID --log-dir=./first-run
+datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID --offset=43 --log-dir=./first-run
+datalens lakehouse jobs instances logs --job-instance-id=JOB_INSTANCE_ID --log-dir=./snapshot
+```
+
+| File | Contents |
+| --- | --- |
+| `stdout.txt` and `stderr.txt` | The program's output and errors, also shown in text mode |
+| `system.log` | Timestamped system messages |
+| `docker_stats.tsv` and `gpu_stats.tsv` | Resource statistics when available |
+| `log.txt` | CLI messages, system messages and both program streams with timestamps and source tags |
+
+In text mode, the CLI keeps printing program output and errors while saving system messages and statistics to files only. JSON output still includes every original record. `instances logs` writes files only with `--log-dir`. `execute --async` does not read logs and rejects this flag.
 
 ### Attach to a Lakehouse JobInstance
 
@@ -341,7 +362,7 @@ The CLI reads logs with `readLakehouseJobInstanceLogs` and checks the status wit
 - On `SUCCESS`, the CLI waits for the final log batch and exits with code 0. If the service never marks the logs as complete, the CLI keeps waiting.
 - On `ERROR` or `CANCELLED`, the CLI prints the remaining available records and exits with code 1. If it reaches an empty batch before the service marks the logs as complete, it warns that more records may arrive and shows how to resume.
 
-Log output uses the same streams as `instances logs`. The final status goes to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
+Like synchronous `execute`, `attach` saves [local log files](#local-log-files) and prints the program’s stdout and stderr in text mode. The final status goes to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
 
 If reading logs also fails, `error` describes the read failure and `executionError.status` holds the run status. The reason for the failed or cancelled run appears in `executionError.apiMessage` when available. If the CLI stops before it learns the outcome, it omits the run status.
 

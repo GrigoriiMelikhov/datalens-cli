@@ -55,7 +55,7 @@ func TestLakehouseExecuteWaitsForFinalLogs(t *testing.T) {
 			t.Fatalf("result=%#v, reads=%d polls=%d elapsed=%v", got, reads, polls, time.Since(start))
 		}
 		const want = "Waiting for JobInstance ID (operation \"operation\").\nStarted JobInstance \"instance\" (operation ID: \"operation\").\ntail\nJobInstance \"instance\" completed successfully.\n"
-		if got.stderr != want {
+		if logOutputWithoutDirectory(t, got.stderr) != want {
 			t.Fatalf("stderr=%q", got.stderr)
 		}
 	})
