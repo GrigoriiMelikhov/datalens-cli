@@ -3,6 +3,7 @@ package jobs
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -82,10 +83,11 @@ func writeReadOutput(
 	if outputPath == "" {
 		return render(writer)
 	}
-	return writeResultToFile(outputPath, *writer, render)
+	return writeResultToFile(cmd.Context(), outputPath, *writer, render)
 }
 
 func writeResultToFile(
+	ctx context.Context,
 	path string,
 	destination output.Writer,
 	render func(*output.Writer) error,
@@ -105,8 +107,13 @@ func writeResultToFile(
 	destination.Out = file
 	writeErr := render(&destination)
 	closeErr := file.Close()
-	// Recheck after the API request and replace only after a successful write and close.
-	if writeErr == nil && closeErr == nil && regularOrMissing(root.Lstat(name)) && root.Rename(temp, name) == nil {
+	// A regular file write can succeed even after the command was cancelled.
+	canReplace := writeErr == nil && closeErr == nil && regularOrMissing(root.Lstat(name))
+	if err := context.Cause(ctx); err != nil {
+		_ = root.Remove(temp)
+		return err
+	}
+	if canReplace && root.Rename(temp, name) == nil {
 		return nil
 	}
 	_ = root.Remove(temp)
