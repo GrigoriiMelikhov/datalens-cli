@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"bytes"
+	"cmp"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -24,13 +26,16 @@ func BindReadOutput(cmd *cobra.Command) *cobra.Command {
 		if strings.TrimSpace(path) == "" || strings.ContainsRune(path, 0) {
 			return lakehouse.UsageError("Provide a file path with --output.")
 		}
-		info, err := os.Lstat(path)
-		if (err != nil && !os.IsNotExist(err)) || (err == nil && !info.Mode().IsRegular()) {
+		if !regularOrMissing(os.Lstat(path)) {
 			return readOutputPathError(path)
 		}
 		return nil
 	}
 	return cmd
+}
+
+func regularOrMissing(info os.FileInfo, err error) bool {
+	return os.IsNotExist(err) || (err == nil && info.Mode().IsRegular())
 }
 
 func readOutputPathError(path string) error {
@@ -85,19 +90,26 @@ func writeResultToFile(
 	destination output.Writer,
 	render func(*output.Writer) error,
 ) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".datalens-output-*")
+	// Keep the temporary file, destination check and rename in the same directory.
+	dir, name := filepath.Split(path)
+	root, err := os.OpenRoot(cmp.Or(dir, "."))
 	if err != nil {
-		return readOutputPathError(path)
+		return readOutputFailure(path)
+	}
+	defer root.Close()
+	temp := ".datalens-output-" + rand.Text()
+	file, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return readOutputFailure(path)
 	}
 	destination.Out = file
 	writeErr := render(&destination)
 	closeErr := file.Close()
-	// os.Rename replaces an existing output file. Wait for both the write
-	// and close to succeed so a failure leaves the previous result intact.
-	if writeErr == nil && closeErr == nil && os.Rename(file.Name(), path) == nil {
+	// Recheck after the API request and replace only after a successful write and close.
+	if writeErr == nil && closeErr == nil && regularOrMissing(root.Lstat(name)) && root.Rename(temp, name) == nil {
 		return nil
 	}
-	_ = os.Remove(file.Name())
+	_ = root.Remove(temp)
 	return readOutputFailure(path)
 }
 

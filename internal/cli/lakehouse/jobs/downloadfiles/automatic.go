@@ -25,8 +25,9 @@ const automaticDownloadLimit int64 = 1 << 30
 const automaticDownloadIdleTimeout = 30 * time.Second
 
 var (
+	errAlreadySaved      = errors.New("another output was already saved to this path")
 	errUnsafeDestination = errors.New("destination is unsafe or conflicts with an existing directory or archive")
-	errActiveLog         = errors.New("destination is an active log file")
+	errActiveOutput      = errors.New("destination is an active log file or redirected output")
 )
 
 type RunDownloads struct {
@@ -40,7 +41,7 @@ type automaticDownloader struct {
 	expansionRemaining int64
 	results            *RunDownloads
 	saved              map[string]bool
-	isLogFile          func(os.FileInfo) bool
+	isActiveOutput     func(os.FileInfo) bool
 }
 
 // Automatic downloads are best effort. A failed transfer must not prevent
@@ -49,7 +50,7 @@ func (result *RunDownloads) Save(
 	ctx context.Context,
 	transport http.RoundTripper,
 	links []api.JobFileDownloadLink,
-	isLogFile func(os.FileInfo) bool,
+	isActiveOutput func(os.FileInfo) bool,
 ) {
 	if len(links) == 0 {
 		return
@@ -64,7 +65,7 @@ func (result *RunDownloads) Save(
 		return cmp.Compare(a.File.SizeBytes, b.File.SizeBytes)
 	})
 	downloads := automaticDownloader{
-		saved: make(map[string]bool), isLogFile: isLogFile,
+		saved: make(map[string]bool), isActiveOutput: isActiveOutput,
 		root: root, client: lakehouse.NewObjectStorageClient(transport),
 		remaining: automaticDownloadLimit, expansionRemaining: automaticDownloadLimit, results: result,
 	}
@@ -118,7 +119,7 @@ func automaticTransfer(link api.JobFileDownloadLink) (jobFileTransfer, bool) {
 
 func (downloads *automaticDownloader) prepareTransfer(transfer jobFileTransfer) error {
 	if downloads.saved[strings.ToLower(transfer.relativePath)] {
-		return errors.New("another output was already saved to this path")
+		return errAlreadySaved
 	}
 	if err := downloads.checkDestination(downloads.root, transfer); err != nil {
 		return err
@@ -143,8 +144,8 @@ func (downloads *automaticDownloader) checkDestination(root *os.Root, transfer j
 	if err != nil || transfer.unpack || !info.Mode().IsRegular() {
 		return errUnsafeDestination
 	}
-	if downloads.isLogFile(info) {
-		return errActiveLog
+	if downloads.isActiveOutput(info) {
+		return errActiveOutput
 	}
 	return nil
 }
@@ -191,6 +192,10 @@ func (downloads *automaticDownloader) saveTransfer(
 		downloads.results.warn(file, "download interrupted")
 		return
 	}
+	if errors.Is(err, errAlreadySaved) || errors.Is(err, errActiveOutput) || errors.Is(err, errUnsafeDestination) {
+		downloads.results.warn(file, err.Error())
+		return
+	}
 	if errors.Is(err, errDownloadIdle) {
 		downloads.results.warn(file, "no data from Object Storage for "+automaticDownloadIdleTimeout.String())
 		return
@@ -209,36 +214,32 @@ func (downloads *automaticDownloader) saveTransfer(
 	}
 }
 
-// Keep the destination intact until the download and any extraction succeed.
-// A sibling staging directory keeps publication on the same filesystem.
+// Stage under the nearest existing parent, on the destination filesystem.
+// Missing directories are published with the file only after verification.
 func (downloads *automaticDownloader) saveStaged(ctx context.Context, transfer jobFileTransfer) ([]string, error) {
 	dir := filepath.Dir(transfer.relativePath)
-	parent, err := downloads.destinationParent(dir)
-	if err != nil {
-		return nil, err
+	for {
+		parent, err := downloads.root.OpenRoot(dir)
+		if os.IsNotExist(err) && dir != "." {
+			dir = filepath.Dir(dir)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer parent.Close()
+		transfer.relativePath, err = filepath.Rel(dir, transfer.relativePath)
+		if err != nil {
+			return nil, err
+		}
+		return downloads.downloadAndPublish(ctx, parent, dir, transfer)
 	}
-	defer parent.Close()
-	transfer.relativePath = filepath.Base(transfer.relativePath)
-	paths, err := downloads.downloadAndPublish(ctx, parent, transfer)
-	if err != nil {
-		return nil, err
-	}
-	for index, path := range paths {
-		paths[index] = filepath.Join(dir, path)
-	}
-	return paths, nil
-}
-
-func (downloads *automaticDownloader) destinationParent(dir string) (*os.Root, error) {
-	if err := downloads.root.MkdirAll(dir, 0755); err != nil {
-		return nil, err
-	}
-	return downloads.root.OpenRoot(dir)
 }
 
 func (downloads *automaticDownloader) downloadAndPublish(
 	ctx context.Context,
 	parent *os.Root,
+	dir string,
 	transfer jobFileTransfer,
 ) ([]string, error) {
 	temp := ".datalens-output-" + rand.Text()
@@ -253,10 +254,26 @@ func (downloads *automaticDownloader) downloadAndPublish(
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
+	if err := downloads.resolveStagedPaths(dir, paths); err != nil {
+		return nil, err
+	}
 	if err := downloads.checkDestination(parent, transfer); err != nil {
 		return nil, err
 	}
 	return paths, transfer.publish(parent, temp)
+}
+
+// Compare extracted entries with previously published files in the working
+// directory, including any parent directories outside the staging area.
+func (downloads *automaticDownloader) resolveStagedPaths(dir string, paths []string) error {
+	for index, name := range paths {
+		fullPath := filepath.Join(dir, name)
+		if downloads.saved[strings.ToLower(fullPath)] {
+			return errAlreadySaved
+		}
+		paths[index] = fullPath
+	}
+	return nil
 }
 
 func (downloads *automaticDownloader) stageTransfer(
@@ -278,8 +295,15 @@ func (downloads *automaticDownloader) stageTransfer(
 }
 
 func (transfer jobFileTransfer) publish(parent *os.Root, temp string) error {
-	name := transfer.relativePath
+	name, _, nested := strings.Cut(transfer.relativePath, string(filepath.Separator))
 	source := filepath.Join(temp, name)
+	if nested {
+		// Never replace a directory created by someone else during the transfer.
+		if _, err := parent.Lstat(name); !os.IsNotExist(err) {
+			return errUnsafeDestination
+		}
+		return parent.Rename(source, name)
+	}
 	if !transfer.unpack {
 		return parent.Rename(source, name)
 	}

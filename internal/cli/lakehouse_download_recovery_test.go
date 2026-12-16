@@ -35,6 +35,9 @@ func TestLakehouseAutomaticFileReplacement(t *testing.T) {
 				want = "edited"
 			}
 			assertSavedResult(t, "report", want)
+			if content == "result" {
+				assertPrivateResult(t, "report")
+			}
 			if entries, err := os.ReadDir("."); err != nil || len(entries) != 1 {
 				t.Fatalf("temporary files remain: %v, %v", entries, err)
 			}
@@ -126,7 +129,7 @@ func TestLakehouseLogsSubmissionKey(t *testing.T) {
 
 func writeLocalReport(t *testing.T, data string) {
 	t.Helper()
-	if err := os.WriteFile("local-edit", []byte(data), 0600); err != nil {
+	if err := os.WriteFile("local-edit", []byte(data), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename("local-edit", "report"); err != nil {

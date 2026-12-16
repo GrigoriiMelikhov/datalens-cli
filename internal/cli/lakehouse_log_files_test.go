@@ -2,12 +2,16 @@ package cli_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
+
+	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
 func TestLakehouseLiveLogFiles(t *testing.T) {
@@ -76,6 +80,71 @@ func TestLakehouseLogFilesProtectExistingData(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != "existing" || err != nil || len(entries) != 2 {
 		t.Fatalf("dir=%v data=%q, %v %v", entries, data, err, readErr)
+	}
+}
+
+func TestLakehouseLogDirectoryResolvesSymlinkBeforeParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix path resolution")
+	}
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("sub/child", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/child", "link"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	opts := logOptions(t, func(string) (int, string) { return 200, liveLogBatch() })
+	got := execute(t.Context(), opts, jobInstanceArgs("logs", logInstanceFlag, "--log-dir=link/..")...)
+	if _, err := os.Stat("stdout.txt"); got.code != 0 || !os.IsNotExist(err) {
+		t.Fatalf("result=%#v unexpected stdout.txt: %v", got, err)
+	}
+	assertLiveLogs(t, "sub")
+}
+
+func TestLakehouseTemporaryLogDirectoryFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TMPDIR is Unix-specific")
+	}
+	opts := mockJobOptions(t, "", nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("submitted a job without logs")
+		return nil, nil
+	}))
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	got := execute(t.Context(), opts, executeJobArgs("--format=json")...)
+	assertFailure(t, got, 1, "JOB_LOG_WRITE_FAILED")
+}
+
+func TestLakehouseInvalidLogDestinationBeforeSubmission(t *testing.T) {
+	for _, target := range []string{"directory", "stdout", "stderr"} {
+		t.Run(target, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			opts := mockJobOptions(t, "", nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("submitted a job with invalid logs")
+				return nil, nil
+			}))
+			if err := os.Mkdir("logs", 0700); err != nil {
+				t.Fatal(err)
+			}
+			opts.Err = io.Discard
+			args := executeJobArgs("--format=json", "--log-dir=logs")
+			switch target {
+			case "directory":
+				if err := os.Mkdir("logs/stdout.txt", 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "stdout":
+				opts.Out = redirectOutput(t, "logs/stdout.txt")
+			case "stderr":
+				opts.Err = redirectOutput(t, "logs/log.txt")
+			}
+			if code := cli.Execute(t.Context(), args, opts); code != 2 {
+				t.Fatalf("exit=%d", code)
+			}
+			if entries, err := os.ReadDir("logs"); err != nil || len(entries) != 1 {
+				t.Fatalf("unexpected log files: %v, %v", entries, err)
+			}
+		})
 	}
 }
 

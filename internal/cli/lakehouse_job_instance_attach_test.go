@@ -471,6 +471,39 @@ func TestLakehouseAttachReportsStatusDetails(t *testing.T) {
 	}
 }
 
+func TestLakehouseAttachResumeOnFirstNotice(t *testing.T) {
+	for _, interrupt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interrupt=%t", interrupt), func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opts := mockJobOptions(t, "", nil, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("unexpected request")
+				return nil, nil
+			}))
+			var stderr bytes.Buffer
+			opts.Err = &stderr
+			opts.Out = probeLogWriter{write: func(context.Context, []byte) (int, error) {
+				if interrupt {
+					cancel()
+					return 0, ctx.Err()
+				}
+				return 0, syscall.EPIPE
+			}}
+			args := jobInstanceArgs("attach", logInstanceFlag, "--log-dir=logs", "--offset=43")
+			want := 1
+			if interrupt {
+				want = 130
+			}
+			const hint = "--offset=43 --log-dir=logs"
+			if code := cli.Execute(ctx, args, opts); code != want || !strings.Contains(stderr.String(), hint) {
+				t.Fatalf("exit=%d, stderr=%s", code, &stderr)
+			}
+			assertRunLogContainsOnce(t, hint)
+		})
+	}
+}
+
 func TestLakehouseFollowClosedOutputOnStart(t *testing.T) {
 	for _, command := range []string{"execute", "attach"} {
 		t.Run(command, func(t *testing.T) {

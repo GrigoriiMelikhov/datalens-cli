@@ -2,10 +2,13 @@ package cli_test
 
 import (
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
+
+	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
 func TestLakehouseAutomaticDownloadProtectsRunLogs(t *testing.T) {
@@ -33,6 +36,84 @@ func TestLakehouseAutomaticDownloadProtectsRunLogs(t *testing.T) {
 	assertSavedResult(t, "other/log.txt", "artifact")
 	for _, name := range names {
 		assertRunLogContainsOnce(t, `Skipped "logs/`+name+`"`)
+	}
+}
+
+func TestLakehouseAutomaticDownloadProtectsRedirectedOutput(t *testing.T) {
+	t.Chdir(t.TempDir())
+	body := `{"outputFiles":[` + reportLink("logs.json", "bad") + "," + reportLink("summary.json", "bad") + `]}`
+	opts := automaticExecuteOptions(t, false, body, func(r *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected download: %s", r.URL.Path)
+		return jobHTTPResponse(200, "bad"), nil
+	})
+	// The executable wraps the files in a writer embedding *os.File.
+	opts.Out = struct{ *os.File }{redirectOutput(t, "logs.json")}
+	opts.Err = redirectOutput(t, "summary.json")
+	if code := cli.Execute(t.Context(), executeJobArgs("--format=json"), opts); code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	logs, err := os.ReadFile("logs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLogsJSON(t, string(logs), "[]")
+	summary, err := os.ReadFile("summary.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	downloads := document(t, string(summary))["downloads"].(map[string]any)
+	if len(downloads["warnings"].([]any)) != 2 {
+		t.Fatalf("summary=%s, err=%v", summary, err)
+	}
+}
+
+func redirectOutput(t *testing.T, name string) *os.File {
+	t.Helper()
+	file, err := os.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return file
+}
+
+func TestLakehouseFailedDownloadDoesNotBlockArchive(t *testing.T) {
+	t.Chdir(t.TempDir())
+	archive := makeJobZip(t, "report/data", "complete")
+	file := jobDownloadDescriptor("nested/report", "", "ZIP", archive)
+	first := jobDownloadDescriptor("../nested/report/data", "DATA", "NONE", []byte("x"))
+	body := `{"outputFiles":[` + instanceFileLink(first, "/denied") + "," + instanceFileLink(file, "/archive") + `]}`
+	opts := automaticExecuteOptions(t, false, body, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/denied" {
+			return jobHTTPResponse(403, ""), nil
+		}
+		return jobHTTPResponse(200, string(archive)), nil
+	})
+	got := execute(t.Context(), opts, executeJobArgs("--format=json")...)
+	if got.code != 0 || !strings.Contains(got.stderr, "Skipped") {
+		t.Fatalf("result=%#v", got)
+	}
+	assertSavedResult(t, "nested/report/data", "complete")
+}
+
+func TestLakehouseArchiveChecksFullPathsBeforePublication(t *testing.T) {
+	t.Chdir(t.TempDir())
+	archive := makeJobZip(t, "report/data", "archive")
+	file := jobDownloadDescriptor("saved/report", "", "ZIP", archive)
+	body := `{"outputFiles":[` + reportLink("saved/REPORT/data", "x") + "," + instanceFileLink(file, "/archive") + `]}`
+	opts := automaticExecuteOptions(t, false, body, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/archive" {
+			return jobHTTPResponse(200, string(archive)), nil
+		}
+		return jobHTTPResponse(200, "x"), nil
+	})
+	got := execute(t.Context(), opts, executeJobArgs("--format=json")...)
+	if got.code != 0 || !strings.Contains(got.stderr, `Skipped \"saved/report\"`) {
+		t.Fatalf("missing conflict warning: %#v", got)
+	}
+	assertSavedResult(t, "saved/REPORT/data", "x")
+	if entries, err := os.ReadDir("saved"); err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected archive published: %v, %v", entries, err)
 	}
 }
 

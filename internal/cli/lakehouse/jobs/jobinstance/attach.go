@@ -22,6 +22,7 @@ func attachCommand(
 		Short: "Follow logs and download results of an existing Lakehouse JobInstance",
 		Long: "Read logs from the beginning or the specified offset. " +
 			"When the run finishes, download available output files to the working directory. " +
+			"Existing regular files are overwritten without prompting. Use instances logs to read logs without downloading files. " +
 			"Ctrl+C stops local reading without cancelling the run and prints a command to resume.",
 		Example: "  datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID\n" +
 			"  datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID --offset=43",
@@ -49,6 +50,9 @@ func runAttach(
 	session runSession,
 	reader *logReader,
 ) error {
+	if err := session.logs.reportDirectory(cmd.Context()); err != nil {
+		return reader.reportLogFailure(session.Output, session.logs, err)
+	}
 	if err := session.logs.notice(cmd.Context(), fmt.Sprintf("Following JobInstance %q.", reader.instanceID)); err != nil {
 		return reader.reportLogFailure(session.Output, session.logs, err)
 	}

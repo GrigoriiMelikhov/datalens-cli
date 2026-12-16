@@ -3,8 +3,8 @@ package jobinstance
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -42,10 +42,11 @@ func validateLogDirectory(cmd *cobra.Command, _ []string) error {
 var logFilenames = []string{"log.txt", "stdout.txt", "stderr.txt", "system.log", "docker_stats.tsv", "gpu_stats.tsv"}
 
 type logFiles struct {
-	dir   string
-	files map[string]*os.File
-	mu    sync.Mutex
-	err   error
+	dir    string
+	files  map[string]*os.File
+	active []os.FileInfo
+	mu     sync.Mutex
+	err    error
 }
 
 func openLogFiles(cmd *cobra.Command) (*logFiles, error) {
@@ -53,61 +54,101 @@ func openLogFiles(cmd *cobra.Command) (*logFiles, error) {
 	if isAsyncExecution(cmd) || (cmd.Name() == "logs" && dir == "") {
 		return nil, nil
 	}
-	var err error
 	if dir == "" {
-		dir, err = os.MkdirTemp("", "datalens-job-*")
-	} else {
-		err = os.MkdirAll(dir, 0700)
-	}
-	if err != nil {
+		temp, err := os.MkdirTemp("", "datalens-job-*")
+		if err != nil {
+			return nil, &output.Error{Code: "JOB_LOG_WRITE_FAILED", ExitCode: 1,
+				Message: "Cannot create a temporary log directory. Specify a writable directory with --log-dir."}
+		}
+		dir = temp
+	} else if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, lakehouse.UsageError(fmt.Sprintf("Cannot create log directory %q.", dir))
 	}
-	return openLogDirectory(dir)
+	return openLogDirectory(cmd, dir)
 }
 
-func openLogDirectory(dir string) (*logFiles, error) {
+func openLogDirectory(cmd *cobra.Command, dir string) (*logFiles, error) {
+	// Resolve the supplied path once. Cleaning "link/.." can select a different directory.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, lakehouse.UsageError(fmt.Sprintf("Cannot open log directory %q.", dir))
+	}
+	defer root.Close()
 	logs := &logFiles{dir: dir, files: make(map[string]*os.File)}
-	for _, name := range logFilenames {
-		path := filepath.Join(dir, name)
-		file, err := openLogFile(path)
-		if err != nil {
-			_ = logs.close()
-			return nil, lakehouse.UsageError(fmt.Sprintf("Cannot append to %q. Use a writable directory with regular log files.", path))
-		}
-		logs.files[name] = file
+	logs.protectStream(cmd.OutOrStdout())
+	logs.protectStream(cmd.ErrOrStderr())
+	if err := logs.openFiles(root); err != nil {
+		_ = logs.close()
+		return nil, err
 	}
 	return logs, nil
 }
 
-// A resumed attach can reuse the same directory. Check the opened file before
-// appending so a symlink or a replacement cannot redirect the log stream.
-func openLogFile(path string) (*os.File, error) {
-	const flags = os.O_APPEND | os.O_WRONLY
-	existing, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return os.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, 0600)
+func (logs *logFiles) protectStream(stream io.Writer) {
+	if file, ok := streamDestination(stream).(interface{ Stat() (os.FileInfo, error) }); ok {
+		if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+			logs.active = append(logs.active, info)
+		}
 	}
-	if err != nil || !existing.Mode().IsRegular() {
-		return nil, os.ErrInvalid
-	}
-	file, err := os.OpenFile(path, flags, 0)
-	if err != nil {
-		return nil, err
-	}
-	if current, err := file.Stat(); err != nil || !os.SameFile(existing, current) {
-		_ = file.Close()
-		return nil, os.ErrInvalid
-	}
-	return file, nil
 }
 
-// Compare open files because --log-dir can also be absolute or a symlink.
-func (logs *logFiles) isLogFile(candidate os.FileInfo) bool {
-	if logs == nil {
-		return false
+// Check existing files before creating any missing logs. A resumed attach
+// may append to regular files, but never to a symlink or another stream.
+func (logs *logFiles) openFiles(root *os.Root) error {
+	var missing []string
+	for _, name := range logFilenames {
+		info, err := root.Lstat(name)
+		if os.IsNotExist(err) {
+			missing = append(missing, name)
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return logs.invalidFile(name)
+		}
+		if err := logs.openFile(root, name, info); err != nil {
+			return err
+		}
 	}
-	for _, file := range logs.files {
-		if info, err := file.Stat(); err == nil && os.SameFile(info, candidate) {
+	for _, name := range missing {
+		if err := logs.openFile(root, name, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (logs *logFiles) openFile(
+	root *os.Root,
+	name string,
+	existing os.FileInfo,
+) error {
+	flags := os.O_APPEND | os.O_WRONLY
+	if existing == nil {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	file, err := root.OpenFile(name, flags, 0600)
+	if err != nil {
+		return logs.invalidFile(name)
+	}
+	logs.files[name] = file
+	current, err := file.Stat()
+	if err != nil || (existing != nil && !os.SameFile(existing, current)) {
+		return logs.invalidFile(name)
+	}
+	if logs.isActiveOutput(current) {
+		return lakehouse.UsageError(fmt.Sprintf("Log file %q in %q conflicts with another log, stdout or stderr.", name, logs.dir))
+	}
+	logs.active = append(logs.active, current)
+	return nil
+}
+
+func (logs *logFiles) invalidFile(name string) error {
+	return lakehouse.UsageError(fmt.Sprintf("Cannot append to %q in %q. Use a writable directory with regular log files.", name, logs.dir))
+}
+
+func (logs *logFiles) isActiveOutput(candidate os.FileInfo) bool {
+	for _, info := range logs.active {
+		if os.SameFile(info, candidate) {
 			return true
 		}
 	}

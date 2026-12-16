@@ -84,6 +84,9 @@ func printAvailableLogs(
 ) error {
 	ctx := cmd.Context()
 	writer := session.logs
+	if err := writer.reportDirectory(ctx); err != nil {
+		return err
+	}
 	startOffset := reader.offset
 	readErr := reader.read(ctx, writer)
 	if !reader.finished {

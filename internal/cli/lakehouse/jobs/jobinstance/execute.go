@@ -27,7 +27,9 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 		Use:   "execute --job-id JOB_ID",
 		Short: "Start a run of an existing Lakehouse Job",
 		Long: "Start a run using the saved Job configuration and any overrides. " +
-			"Read logs and wait for the result. Use --async to return when the JobInstance ID is available. " +
+			"Read logs, wait for the result and download available output files to the working directory. " +
+			"Existing regular files are overwritten without prompting. " +
+			"Use --async to return when the JobInstance ID is available without downloading files. " +
 			"Ctrl+C stops the local wait without cancelling the run.",
 		Example: "  datalens lakehouse jobs execute --job-id JOB_ID\n" +
 			"  datalens lakehouse jobs execute --job-id JOB_ID --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64\n" +
@@ -78,6 +80,9 @@ func (session runSession) startExecution(
 	request api.ExecuteJobRequest,
 	file *executionOutput,
 ) error {
+	if err := session.logs.reportDirectory(cmd.Context()); err != nil {
+		return err
+	}
 	operation, err := executeJob(cmd, session, request)
 	if err != nil {
 		return err

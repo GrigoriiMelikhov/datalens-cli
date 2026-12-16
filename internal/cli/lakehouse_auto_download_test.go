@@ -16,6 +16,19 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli"
 )
 
+func TestLakehouseDownloadWarningInHelp(t *testing.T) {
+	for _, command := range []string{"execute", "attach"} {
+		got := execute(t.Context(), testOptions(nil), append(followArgs(command, "text"), "--help")...)
+		alternative := "--async"
+		if command == "attach" {
+			alternative = "instances logs"
+		}
+		if got.code != 0 || !strings.Contains(got.stdout, "overwritten without prompting") || !strings.Contains(got.stdout, alternative) {
+			t.Fatalf("%s help: %#v", command, got)
+		}
+	}
+}
+
 func TestLakehouseExecuteAutomaticDownloads(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -239,6 +252,41 @@ func TestLakehouseAttachDownloadWarnings(t *testing.T) {
 		!strings.Contains(got.stdout, "could not save 1") || !strings.Contains(got.stdout, "links could not be read") ||
 		!strings.Contains(got.stdout, "finished with status SUCCESS") {
 		t.Fatalf("result=%#v", got)
+	}
+}
+
+func TestLakehouseAttachInterruptedWhileFetchingLinks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	file := jobDownloadDescriptor("report", "", "NONE", []byte("report"))
+	manifest := strings.NewReplacer(
+		`"EXECUTING"`, `"ERROR"`,
+		`"outputFiles":[]`, `"outputFiles":[`+file+`]`,
+		`"outputFileErrors":[]`, `"outputFileErrors":[{"type":"NOT_FOUND"}]`,
+	).Replace(jobInstanceResponse)
+	opts := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/rpc/getLakehouseJobInstance":
+			return jobHTTPResponse(200, manifest), nil
+		case "/rpc/downloadLakehouseJobInstanceFiles":
+			cancel()
+			return nil, ctx.Err()
+		}
+		t.Errorf("unexpected transfer: %s", r.URL)
+		return jobHTTPResponse(400, "{}"), nil
+	}))
+	opts = withAttachLogs(t, opts, logRecord("OUT", "tail"))
+	args := jobInstanceArgs("attach", "--job-instance-id=instance-1", "--offset=43", "--log-dir=logs", "--format=json")
+	got := execute(ctx, opts, args...)
+	if got.code != 130 || document(t, got.stderr)["executionError"] == nil {
+		t.Fatalf("result=%#v", got)
+	}
+	for _, warning := range []string{"could not save 1", "links could not be read"} {
+		if !strings.Contains(got.stderr, warning) {
+			t.Fatalf("missing %q in %s", warning, got.stderr)
+		}
+		assertRunLogContainsOnce(t, warning)
 	}
 }
 

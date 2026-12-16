@@ -245,7 +245,7 @@ func validateOutputFormat(cmd *cobra.Command, format string) error {
 
 func (a *app) shouldNotifyUpdate() bool {
 	options := a.options
-	if options.NotifyUpdate == nil || !options.OutputsAreTerminals || a.nonInteractive || a.format != "text" {
+	if options.NotifyUpdate == nil || !options.OutputsAreTerminals || a.nonInteractive || (a.format != "text" && a.format != "table") {
 		return false
 	}
 	ci := options.LookupEnv("CI")

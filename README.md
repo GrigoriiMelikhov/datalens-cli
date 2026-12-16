@@ -239,7 +239,7 @@ For Jobs and JobInstances, the default table (`--format=table`) shows times in U
 For both Jobs and JobInstances, add `--output FILE` to `get` or `list` to write the result to a file instead of stdout. Errors and diagnostics still go to stderr.
 
 > [!WARNING]
-> For Job and JobInstance `get` and `list` commands, `--output FILE` **overwrites an existing file without prompting**. If the API request or the write fails, the previous file stays intact.
+> For Job and JobInstance `get` and `list` commands, `--output FILE` **overwrites an existing file without prompting**. On Unix, the new file has mode `0600` (owner read/write only). Previous permissions are not preserved. If the API request or the write fails, the previous file stays intact.
 
 ```sh
 datalens lakehouse jobs get --job-id=JOB_ID --format=text --output=job.json
@@ -297,9 +297,9 @@ After the run and log reading finish, synchronous `execute` and `instances attac
 Files are downloaded smallest first, up to 1 GiB in total. The CLI verifies the size and SHA-256 of each download. When Lakehouse compresses an output directory as a ZIP archive, the CLI extracts it at the declared path. The combined size of extracted and uncompressed files is also limited to 1 GiB.
 
 > [!WARNING]
-> Synchronous `execute` and `instances attach` **replace existing regular files without prompting**, including files edited while the download is in progress. The CLI writes to a temporary location and replaces the destination only after size and SHA-256 verification. A failed transfer leaves the local file intact.
+> Synchronous `execute` and `instances attach` **replace existing regular files without prompting**, including files edited while the download is in progress. The CLI writes to a temporary location and replaces the destination only after size and SHA-256 verification. On Unix, downloaded files have mode `0600` (owner read/write only), even when replacing a shared or executable file. A failed transfer leaves the local file intact.
 
-The CLI skips active log files, hidden paths, symlinks and existing destinations for ZIP extraction. If several outputs map to the same local path (ignoring case), the CLI keeps the first successful download and warns about each conflict.
+The CLI skips active log files, files used for redirected stdout or stderr, hidden paths, symlinks and existing destinations for ZIP extraction. If several outputs map to the same local path (ignoring case), the CLI keeps the first successful download and warns about each conflict.
 
 If Object Storage sends no data for 30 seconds, the CLI warns and moves on to the next file. Each new chunk resets this timer. The timer does not limit job execution or local ZIP extraction.
 

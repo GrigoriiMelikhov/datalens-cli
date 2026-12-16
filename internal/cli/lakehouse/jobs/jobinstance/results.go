@@ -29,11 +29,8 @@ func (session runSession) saveResults(
 	failed int,
 	linkErr error,
 ) (*downloadfiles.RunDownloads, error) {
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
-	}
 	if len(links) == 0 && failed == 0 && linkErr == nil {
-		return nil, nil
+		return nil, context.Cause(ctx)
 	}
 	result := &downloadfiles.RunDownloads{}
 	if failed > 0 {
@@ -42,7 +39,9 @@ func (session runSession) saveResults(
 	if linkErr != nil {
 		result.Warnings = append(result.Warnings, "Some output file links could not be read.")
 	}
-	result.Save(ctx, session.Client.Transport, links, session.logs.files.isLogFile)
+	if ctx.Err() == nil {
+		result.Save(ctx, session.Client.Transport, links, session.logs.files.isActiveOutput)
+	}
 	if err := context.Cause(ctx); err != nil {
 		session.recordPartialDownloads(result)
 		return nil, err

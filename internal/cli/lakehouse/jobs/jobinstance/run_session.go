@@ -35,13 +35,37 @@ func openRunSession(
 		return runSession{Session: session}, err
 	}
 	logs := newLogOutput(cmd, session.Output, files)
-	run := runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}
-	if files != nil {
-		if err := logs.notice(cmd.Context(), "Log directory: "+files.dir); err != nil {
-			return run, run.finishRun(err)
-		}
+	notice := logs.notice
+	if cmd.Name() == "logs" {
+		notice = logs.standaloneRetryNotice
 	}
-	return run, nil
+	return runSession{Session: session, polling: jobs.NewRunPolling(notice), logs: logs}, nil
+}
+
+func (writer *logOutput) reportDirectory(ctx context.Context) error {
+	if writer.files == nil {
+		return nil
+	}
+	return writer.notice(ctx, "Log directory: "+writer.files.dir)
+}
+
+// Standalone logs can still deliver records when a retry notice cannot reach
+// stderr. Bypass the command stream's sticky error for this notice only.
+func (writer *logOutput) standaloneRetryNotice(ctx context.Context, message string) error {
+	if err := writer.files.message(message); err != nil {
+		return err
+	}
+	if writer.Format == "text" {
+		_ = writer.writeText(ctx, streamDestination(writer.Err), []byte(message+"\n"))
+	}
+	return context.Cause(ctx)
+}
+
+func streamDestination(stream io.Writer) io.Writer {
+	if wrapped, ok := stream.(interface{ Unwrap() io.Writer }); ok {
+		return wrapped.Unwrap()
+	}
+	return stream
 }
 
 func authenticateRun(
