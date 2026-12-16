@@ -727,7 +727,14 @@ func jobArgs(configPath string, flags ...string) []string {
 
 func mockJobOptions(t *testing.T, endpoint string, tokenCommand []string, transport http.RoundTripper) cli.Options {
 	t.Helper()
-	base := filepath.Join(t.TempDir(), "config")
+	// Keep temporary execute and attach logs inside the test's cleanup scope.
+	tmp := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("TMP", tmp)
+	} else {
+		t.Setenv("TMPDIR", tmp)
+	}
+	base := filepath.Join(tmp, "config")
 	profile := map[string]any{"installationType": "cloud", "organizationId": "org"}
 	if endpoint != "" {
 		profile["apiEndpoint"] = endpoint

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"time"
 )
 
 const readLogsAction = "readLakehouseJobInstanceLogs"
@@ -19,9 +20,11 @@ type JobLogBatch struct {
 }
 
 type JobLogRecord struct {
-	Content []byte
-	Stream  string
-	JSON    json.RawMessage
+	Content   []byte
+	Stream    string
+	FilePath  string
+	CreatedAt time.Time
+	JSON      json.RawMessage
 }
 
 // ParseJobLogOffset parses the decimal nonnegative int64 used by the log RPC.
@@ -87,11 +90,12 @@ func (record *JobLogRecord) UnmarshalJSON(raw []byte) error {
 	if err := jsonv2.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
+	createdAt, validTime := logTimestamp(wire.CreatedAt)
 	if wire.Content == nil || wire.Content.Type != "Buffer" || wire.Content.Data == nil ||
-		!validLogTimestamp(wire.CreatedAt) || wire.Level == "" {
+		!validTime || wire.Level == "" {
 		return errors.New("invalid JobInstance log record")
 	}
-	stream := ""
+	var stream, filename string
 	switch wire.Source {
 	case "standardStream":
 		if wire.Stream == "" || wire.FilePath != nil {
@@ -102,20 +106,31 @@ func (record *JobLogRecord) UnmarshalJSON(raw []byte) error {
 		if wire.FilePath == nil || wire.Stream != "" {
 			return errors.New("invalid JobInstance log file source")
 		}
+		filename = *wire.FilePath
 	}
-	*record = JobLogRecord{Content: *wire.Content.Data, Stream: stream, JSON: append(json.RawMessage(nil), raw...)}
+	*record = JobLogRecord{
+		Content: *wire.Content.Data, Stream: stream, FilePath: filename, CreatedAt: createdAt,
+		JSON: append(json.RawMessage(nil), raw...),
+	}
 	return nil
 }
 
-func validLogTimestamp(raw jsontext.Value) bool {
+func logTimestamp(raw jsontext.Value) (time.Time, bool) {
 	if raw.Kind() == 'n' {
-		return true
+		return time.Time{}, true
 	}
 	var timestamp struct {
-		Seconds *string  `json:"seconds"`
-		Nanos   *float64 `json:"nanos"`
+		Seconds *string `json:"seconds"`
+		Nanos   int32   `json:"nanos"`
 	}
-	return jsonv2.Unmarshal(raw, &timestamp) == nil && timestamp.Seconds != nil
+	if jsonv2.Unmarshal(raw, &timestamp) != nil || timestamp.Seconds == nil {
+		return time.Time{}, false
+	}
+	seconds, err := strconv.ParseInt(*timestamp.Seconds, 10, 64)
+	if err != nil || timestamp.Nanos < 0 || timestamp.Nanos >= 1e9 {
+		return time.Time{}, false
+	}
+	return time.Unix(seconds, int64(timestamp.Nanos)).UTC(), true
 }
 
 type logOctets []byte

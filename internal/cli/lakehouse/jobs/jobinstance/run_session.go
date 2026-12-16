@@ -3,6 +3,7 @@ package jobinstance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 
@@ -24,33 +25,132 @@ func openRunSession(
 	cmd *cobra.Command,
 	open func(*cobra.Command) (lakehouse.Session, error),
 ) (runSession, error) {
+	session, err := authenticateRun(cmd, open)
+	if err != nil {
+		return runSession{Session: session}, err
+	}
+	session.Client.RequestTimeout = requestTimeout
+	files, err := openLogFiles(cmd)
+	if err != nil {
+		return runSession{Session: session}, err
+	}
+	logs := newLogOutput(cmd, session.Output, files)
+	notice := logs.notice
+	if cmd.Name() == "logs" {
+		notice = logs.standaloneRetryNotice
+	}
+	return runSession{Session: session, polling: jobs.NewRunPolling(notice), logs: logs}, nil
+}
+
+func (writer *logOutput) reportDirectory(ctx context.Context) error {
+	if writer.files == nil {
+		return nil
+	}
+	return writer.notice(ctx, "Log directory: "+writer.files.dir)
+}
+
+// Standalone logs can still deliver records when a retry notice cannot reach
+// stderr. Bypass the command stream's sticky error for this notice only.
+func (writer *logOutput) standaloneRetryNotice(ctx context.Context, message string) error {
+	if err := writer.files.message(message); err != nil {
+		return err
+	}
+	if writer.Format == "text" {
+		_ = writer.writeText(ctx, streamDestination(writer.Err), []byte(message+"\n"))
+	}
+	return context.Cause(ctx)
+}
+
+func streamDestination(stream io.Writer) io.Writer {
+	if wrapped, ok := stream.(interface{ Unwrap() io.Writer }); ok {
+		return wrapped.Unwrap()
+	}
+	return stream
+}
+
+func authenticateRun(
+	cmd *cobra.Command,
+	open func(*cobra.Command) (lakehouse.Session, error),
+) (lakehouse.Session, error) {
 	parent := cmd.Context()
 	auth, cancel := context.WithTimeout(parent, requestTimeout)
 	defer cancel()
 	cmd.SetContext(auth)
 	defer cmd.SetContext(parent)
-	session, err := open(cmd)
-	if err != nil {
-		return runSession{Session: session}, err
-	}
-	session.Client.RequestTimeout = requestTimeout
-	logs := &logOutput{Writer: *session.Output}
+	return open(cmd)
+}
+
+func newLogOutput(
+	cmd *cobra.Command,
+	out *output.Writer,
+	files *logFiles,
+) *logOutput {
+	logs := &logOutput{Writer: *out, files: files, noticeStream: out.Out}
 	logs.Err = cmd.ErrOrStderr()
-	return runSession{Session: session, polling: jobs.NewRunPolling(logs.notice), logs: logs}, nil
-}
-
-// Retry notices and the program's stderr can come from different goroutines.
-func (writer *logOutput) notice(ctx context.Context, message string) {
-	if writer.Format != "text" {
-		return
+	// Keep standalone log records and async execution IDs usable in pipelines.
+	if cmd.Name() == "logs" || isAsyncExecution(cmd) {
+		logs.noticeStream = logs.Err
 	}
-	_ = writer.writeStderr(ctx, []byte(message+"\n"))
+	return logs
 }
 
-func (writer *logOutput) writeStderr(ctx context.Context, data []byte) error {
-	writer.stderrMu.Lock()
-	defer writer.stderrMu.Unlock()
-	_, err := output.WriteContext(ctx, writer.Err, data)
+// The root command reports the error on stderr. Record it once, even if
+// submission failed before the CLI received a JobInstance ID.
+func (session runSession) finishRun(runErr error) error {
+	if session.logs.files == nil {
+		return runErr
+	}
+	if runErr == nil {
+		return session.logs.closeFiles()
+	}
+	session.logFailure(runErr)
+	_ = session.logs.closeFiles()
+	return runErr
+}
+
+func (session runSession) logFailure(runErr error) {
+	// Download warnings are already logged separately, even in JSON mode.
+	if warning := session.logs.ErrorWarning; warning != "" {
+		_ = session.logs.files.message("Warning: " + warning)
+	}
+	if failure := session.Output.ExecutionError; failure != nil {
+		_ = session.logs.files.message(failure.Error())
+	}
+	_ = session.logs.files.message(session.Output.FailureMessage(runErr))
+	if command := session.Output.ResumeCommand; command != "" {
+		_ = session.logs.files.message("Resume with:\n" + command)
+	}
+}
+
+func (writer *logOutput) closeFiles() error {
+	err := writer.files.close()
+	writer.files = nil
+	return err
+}
+
+func (writer *logOutput) notice(ctx context.Context, message string) error {
+	if err := writer.files.message(message); err != nil {
+		return err
+	}
+	if writer.Format != "text" {
+		return nil
+	}
+	err := writer.writeText(ctx, writer.noticeStream, []byte(message+"\n"))
+	if errors.Is(err, io.ErrClosedPipe) {
+		return &output.Error{Code: "OUTPUT_CLOSED", Message: "The output pipe closed while reporting job progress.", ExitCode: 1}
+	}
+	return err
+}
+
+// The status poller and log reader can write to the same stream concurrently.
+func (writer *logOutput) writeText(
+	ctx context.Context,
+	stream io.Writer,
+	data []byte,
+) error {
+	writer.textMu.Lock()
+	defer writer.textMu.Unlock()
+	_, err := output.WriteContext(ctx, stream, data)
 	return err
 }
 

@@ -448,11 +448,17 @@ func (client LakehouseClient) GetJobInstance(ctx context.Context, id string) (js
 }
 
 type JobInstanceState struct {
-	Status        string `json:"status"`
-	StatusDetails string `json:"statusDetails"`
+	Status        string             `json:"status"`
+	StatusDetails string             `json:"statusDetails"`
+	Outputs       JobInstanceOutputs `json:"-"`
 }
 
-// GetJobInstanceState returns the run status and a message safe to display.
+func (state JobInstanceState) IsTerminal() bool {
+	return state.Status == "SUCCESS" || state.Status == "ERROR" || state.Status == "CANCELLED"
+}
+
+// GetJobInstanceState captures output descriptors on the final status poll.
+// A malformed output must not turn a known job outcome into a polling error.
 func (client LakehouseClient) GetJobInstanceState(ctx context.Context, id string) (JobInstanceState, error) {
 	raw, err := client.GetJobInstance(ctx, id)
 	if err != nil {
@@ -467,7 +473,14 @@ func (client LakehouseClient) GetJobInstanceState(ctx context.Context, id string
 	if instance.State.Kind() == 'n' {
 		return JobInstanceState{Status: "STATUS_UNSPECIFIED"}, nil
 	}
-	return client.decodeJobInstanceState(instance.State)
+	state, err := client.decodeJobInstanceState(instance.State)
+	if err != nil {
+		return JobInstanceState{}, err
+	}
+	if state.IsTerminal() {
+		state.Outputs = decodeJobInstanceOutputs(id, raw)
+	}
+	return state, nil
 }
 
 func (client LakehouseClient) decodeJobInstanceState(raw jsontext.Value) (JobInstanceState, error) {
@@ -538,9 +551,9 @@ func (file JobFile) hasInvalidDownloadDescriptor() bool {
 	return strings.TrimSpace(file.FileDescriptor.Path) == "" || strings.TrimSpace(file.SHA256) == "" || file.SizeBytes < 0
 }
 
-func (file JobFile) supportsDownloadCompression() bool {
+func (file JobFile) SupportsDownloadCompression() bool {
 	switch file.CompressionType {
-	case "FILE_COMPRESSION_TYPE_UNSPECIFIED", "NONE", "ZIP":
+	case "", "FILE_COMPRESSION_TYPE_UNSPECIFIED", "NONE", "ZIP":
 		return true
 	default:
 		return false
@@ -562,8 +575,34 @@ func (file JobFile) downloadKey() jobFileDownloadKey {
 }
 
 type JobFileDownloadLink struct {
-	File        JobFile
-	DownloadURL string
+	File        JobFile `json:"file"`
+	DownloadURL string  `json:"downloadUrl"`
+}
+
+type jobOutputFiles struct {
+	Files  []json.RawMessage `json:"outputFiles"`
+	Errors []json.RawMessage `json:"outputFileErrors"`
+}
+
+// ExecutionFiles reads links supplied by the completed Execute operation.
+// The return code is independent of whether the service saved any outputs.
+func (operation JobOperation) ExecutionFiles() ([]JobFileDownloadLink, int, error) {
+	var response jobOutputFiles
+	if err := jsonv2.Unmarshal(operation.Response, &response); err != nil {
+		return nil, 0, invalidLakehouseResponse("getLakehouseOperation")
+	}
+	// Decode links separately so a malformed file cannot hide the other results.
+	links := make([]JobFileDownloadLink, 0, len(response.Files))
+	var linkErr error
+	for _, raw := range response.Files {
+		var link JobFileDownloadLink
+		if err := jsonv2.Unmarshal(raw, &link); err != nil {
+			linkErr = invalidLakehouseResponse("getLakehouseOperation")
+			continue
+		}
+		links = append(links, link)
+	}
+	return links, len(response.Errors), linkErr
 }
 
 type JobDownload struct {
@@ -598,6 +637,41 @@ func (client LakehouseClient) GetJobDownload(ctx context.Context, jobID string) 
 	return JobDownload{YAMLConfig: job.YAMLConfig, Files: links}, nil
 }
 
+type JobInstanceOutputs struct {
+	instanceID      string
+	files           []JobFile
+	FailedFileCount int
+	DecodeErr       error
+}
+
+func decodeJobInstanceOutputs(id string, raw json.RawMessage) JobInstanceOutputs {
+	var response jobOutputFiles
+	result := JobInstanceOutputs{instanceID: id}
+	if err := jsonv2.Unmarshal(raw, &response); err != nil {
+		result.DecodeErr = invalidLakehouseResponse(getJobInstanceAction)
+		return result
+	}
+	result.FailedFileCount = len(response.Errors)
+	for _, item := range response.Files {
+		var file JobFile
+		if err := jsonv2.Unmarshal(item, &file); err != nil || file.hasInvalidDownloadDescriptor() {
+			result.DecodeErr = invalidLakehouseResponse(getJobInstanceAction)
+			continue
+		}
+		result.files = append(result.files, file)
+	}
+	return result
+}
+
+func (outputs JobInstanceOutputs) HasFiles() bool {
+	return len(outputs.files) != 0
+}
+
+// DownloadLinks requests fresh URLs only after the remaining logs have been read.
+func (outputs JobInstanceOutputs) DownloadLinks(ctx context.Context, client LakehouseClient) ([]JobFileDownloadLink, error) {
+	return client.jobInstanceDownloadLinks(ctx, outputs.instanceID, outputs.files)
+}
+
 // GetJobInstanceFileDownloadLinks returns links for saved outputs and any requested logs or diagnostics.
 func (client LakehouseClient) GetJobInstanceFileDownloadLinks(
 	ctx context.Context,
@@ -624,6 +698,14 @@ func (client LakehouseClient) GetJobInstanceFileDownloadLinks(
 	if withDiagnostics {
 		files = append(files, instance.DiagnosticFiles...)
 	}
+	return client.jobInstanceDownloadLinks(ctx, id, files)
+}
+
+func (client LakehouseClient) jobInstanceDownloadLinks(
+	ctx context.Context,
+	id string,
+	files []JobFile,
+) ([]JobFileDownloadLink, error) {
 	request := fileDownloadRequest{JobInstanceID: id}
 	return client.getFileDownloadLinks(ctx, getJobInstanceAction, "downloadLakehouseJobInstanceFiles", request, files)
 }
@@ -651,7 +733,7 @@ func (client LakehouseClient) getFileDownloadLinks(
 			file.CompressionType = "FILE_COMPRESSION_TYPE_UNSPECIFIED"
 		}
 		links = append(links, JobFileDownloadLink{File: file})
-		if file.supportsDownloadCompression() {
+		if file.SupportsDownloadCompression() {
 			supportedFiles = append(supportedFiles, file)
 		}
 	}
@@ -665,7 +747,7 @@ func (client LakehouseClient) getFileDownloadLinks(
 		return nil, err
 	}
 	for i, link := range links {
-		if link.File.supportsDownloadCompression() {
+		if link.File.SupportsDownloadCompression() {
 			links[i].DownloadURL = urlsByFile[link.File.downloadKey()]
 		}
 	}

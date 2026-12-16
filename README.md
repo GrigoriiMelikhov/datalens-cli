@@ -92,7 +92,7 @@ The CLI uses the first configured token source. A profile with a token command o
 4. `DATALENS_TOKEN`.
 5. The file named by `DATALENS_TOKEN_PATH`.
 
-The CLI runs a token command directly without a shell. Each `lakehouse jobs` command runs it once per invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text mode, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
+The CLI runs a token command directly without a shell. Each `lakehouse jobs` command runs it once per invocation. Other commands run it once per API call. A bare executable name such as `yc` uses `PATH`. When you create a profile with a relative executable path such as `./get-token`, the CLI saves its absolute path. If a v0.1.0 profile already contains a relative helper path, set the first entry of its `tokenCommand` array in `config.json` to the absolute path. Quote arguments containing spaces inside the command string. To select a specific `yc` profile, use e.g. `--token-cmd='yc iam create-token --profile work-cloud'`. The program must exit successfully and print one token to stdout. In text and table modes, its stderr reaches your terminal, so you can follow sign-in instructions. With `--format=json`, the CLI suppresses the helper’s stderr to keep its own errors machine-readable. If the helper fails, the request stops. The CLI never saves the returned token.
 
 Use `profiles list` to find a profile with invalid settings. You can delete that profile or continue using another one. To change a profile’s settings, delete it and create it again. Use `datalens profiles delete work --confirm=yes` in scripts. You can delete any profile, including one named `default`. When you delete the active profile, the first remaining profile in alphabetical order becomes active.
 
@@ -227,16 +227,29 @@ The CLI calls `parseLakehouseJobConfig`, `createLakehouseJob`, and `getLakehouse
 
 ### Get and list Lakehouse Jobs
 
-Select a Cloud profile configured for your DataLens organization. Get takes the public Job ID returned by Create. Both commands print indented JSON by default and compact JSON with `--format=json`.
+Select a Cloud profile configured for your DataLens organization. Get takes the public Job ID returned by Create. Both commands show a table by default. Use `--format=text` for indented JSON or `--format=json` for compact JSON.
 
 ```sh
 datalens lakehouse jobs get --profile=work --job-id=JOB_ID
 datalens lakehouse jobs list --profile=work --collection-id=COLLECTION_ID
 ```
 
-List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page returns `"jobs":[]` and can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
+For Jobs and JobInstances, the default table (`--format=table`) shows times in UTC and uses `-` for missing values. If another page exists, `list` prints `nextPageToken` below the table, even when the current page is empty.
 
-The CLI calls `getLakehouseJob` and `listLakehouseJobs`. Get prints the Job object, including its YAML configuration and files. List sends `pageSize` as a JSON string and prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
+For both Jobs and JobInstances, add `--output FILE` to `get` or `list` to write the result to a file instead of stdout. Errors and diagnostics still go to stderr.
+
+> [!WARNING]
+> For Job and JobInstance `get` and `list` commands, `--output FILE` **overwrites an existing file without prompting**. On Unix, the new file has mode `0600` (owner read/write only). Previous permissions are not preserved. If the API request or the write fails, the previous file stays intact.
+
+```sh
+datalens lakehouse jobs get --job-id=JOB_ID --format=text --output=job.json
+datalens lakehouse jobs instances list --job-id=JOB_ID --format=json --output=runs.json
+datalens lakehouse jobs instances list --job-id=JOB_ID --output=runs.txt
+```
+
+List returns one page. Pass its `nextPageToken` as `--page-token` with the same collection and page size to continue. An empty page can still have a continuation token. The CLI defaults to 10 Jobs per page. Use `--page-size` to set a value from 1 to 100.
+
+The CLI calls `getLakehouseJob` and `listLakehouseJobs`. List sends `pageSize` as a JSON string. With `--format=text` or `--format=json`, Get prints the full Job object, including its YAML configuration and files, and List prints `jobs` and `nextPageToken`. An empty `nextPageToken` marks the last page.
 
 ### Execute a Lakehouse Job
 
@@ -250,9 +263,9 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
 
-By default, `execute` shows logs as they arrive and waits for the run to finish. On success, it waits for the service to mark the logs as complete so you can see late messages. If the run fails or is cancelled, the CLI stops at the final batch or the first empty batch requested after it learned the outcome. It repeats any earlier request that returned an empty, nonfinal batch after the status changed. The same rules apply to [attach](#attach-to-a-lakehouse-jobinstance).
+By default, `execute` shows logs as they arrive, waits for the run to finish and [downloads results](#automatic-result-downloads). On success, it waits for the service to mark the logs as complete so you can see late messages. If the run fails or is cancelled, the CLI stops at the final batch or the first empty batch requested after it learned the outcome. It repeats any earlier request that returned an empty, nonfinal batch after the status changed. [Attach](#attach-to-a-lakehouse-jobinstance) follows the same rules for reading logs.
 
-In text mode the program's stdout and stderr go to the corresponding streams. The CLI prints the JobInstance ID and the operation ID to stderr when the run starts. It reports the outcome there when the run finishes. With `--format=json`, stdout contains the same array of log records as [instances logs](#read-lakehouse-jobinstance-logs). On success, stderr contains `jobInstanceId` and `operationId` as JSON. A failed or cancelled run, a nonzero program exit code, or a log read error makes the command exit with a nonzero code. If the program receiving logs from stdout closes the pipe early, `execute` and `attach` exit with a nonzero code. The CLI prints a command to resume on stderr.
+In text mode, synchronous `execute` prints the JobInstance ID, operation ID, download notices and successful completion to stdout alongside the program's output. Program errors, CLI failures and resume commands go to stderr. To read only the program's stdout, use `stdout.txt` in the [log directory](#local-log-files). With `--format=json`, stdout contains the same array of log records as [instances logs](#read-lakehouse-jobinstance-logs). On success, stderr contains `jobInstanceId` and `operationId` as JSON. A failed or cancelled run, a nonzero program exit code, or a log read error makes the command exit with a nonzero code. If the program receiving logs from stdout closes the pipe early, `execute` and `attach` exit with a nonzero code. The CLI prints a command to resume on stderr.
 
 Use `--async` to print the JobInstance ID and the operation ID to stdout as soon as they are available, without reading logs. Add `--output FILE` to save them in a new JSON file instead. This option requires `--async`. If the file exists, the CLI stops before starting the run. If the file is removed or replaced while the run starts, the CLI reports both IDs on stderr and leaves the replacement untouched.
 
@@ -271,13 +284,34 @@ For `execute`, `attach`, and `logs`, authentication and each API request have se
 
 If a request keeps timing out, `API_REQUEST_TIMEOUT` names the affected API call. `TIMEOUT` indicates that authentication or the command as a whole timed out.
 
-In text mode, the CLI reports retries on stderr. With `--format=json --debug`, diagnostics are part of the JSON result. When `logs` has no continuation or `execute --async` saves the IDs to a file, stderr contains a JSON object with just the `diagnostics` field. If a timeout interrupts this write, check the exit code. The CLI avoids appending a second JSON object to stderr.
+In text mode, synchronous `execute` and `attach` report retries on stdout. `instances logs` and `execute --async` send these notices to stderr to keep stdout available for log records and execution IDs. With `--format=json --debug`, diagnostics are part of the JSON result. When `logs` has no continuation or `execute --async` saves the IDs to a file, stderr contains a JSON object with just the `diagnostics` field. If a timeout interrupts this write, check the exit code. The CLI avoids appending a second JSON object to stderr.
 
-The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
+The CLI generates a UUID as the idempotency key unless you provide `--idempotency-key=UUID`. The supplied key must be a UUID in the hyphenated 8-4-4-4-12 format. If a request may have been accepted but the CLI cannot confirm it and has no operation ID, the error includes the key (`idempotencyKey` in JSON). Synchronous `execute` also records this key and retry instructions in `log.txt`. Retry with the same profile, Job ID, and overrides, and pass the reported key with `--idempotency-key`. Once the operation ID is known, the CLI includes it in any error while checking the result. Use a new key for each independent launch.
+
+### Automatic result downloads
+
+After the run and log reading finish, synchronous `execute` and `instances attach` download available output files to your current working directory. For example, `results/report.csv` is saved under `./results/`. The CLI downloads available results even if the program returned a nonzero exit code, then reports that failure. The CLI skips downloads for `--async`, an interrupted wait or a log read error.
+
+`execute` uses the links in the completed operation response. An operation error provides no links. `attach` uses the output files listed in the final JobInstance response, including available results of failed or cancelled runs. It requests download links only when there are output files. The log offset does not affect which files are downloaded.
+
+Files are downloaded smallest first, up to 1 GiB in total. The CLI verifies the size and SHA-256 of each download. When Lakehouse compresses an output directory as a ZIP archive, the CLI extracts it at the declared path. The combined size of extracted and uncompressed files is also limited to 1 GiB.
+
+> [!WARNING]
+> Synchronous `execute` and `instances attach` **replace existing regular files without prompting**, including files edited while the download is in progress. The CLI writes to a temporary location and replaces the destination only after size and SHA-256 verification. On Unix, downloaded files have mode `0600` (owner read/write only), even when replacing a shared or executable file. A failed transfer leaves the local file intact.
+
+The CLI skips active log files, files used for redirected stdout or stderr, hidden paths, symlinks and existing destinations for ZIP extraction. If several outputs map to the same local path (ignoring case), the CLI keeps the first successful download and warns about each conflict.
+
+If Object Storage sends no data for 30 seconds, the CLI warns and moves on to the next file. Each new chunk resets this timer. The timer does not limit job execution or local ZIP extraction.
+
+If `--timeout` or Ctrl+C stops a download, stderr and `log.txt` list the files already saved and any warnings, including the interrupted transfer. With `--format=json`, the error response on stderr includes `downloads.files` and `downloads.warnings` when available.
+
+If `--timeout` or an interruption stops a download after the job has failed, stderr and `log.txt` report both failures. With `--format=json`, `error` describes the interruption and `executionError` contains the job failure.
+
+Skipped files and download failures produce warnings and leave the program outcome unchanged. To retrieve files separately, use `instances download-files --output-dir=DIR`. With `--format=json`, stdout remains the log array and the success summary on stderr includes `downloads.files` and `downloads.warnings` when applicable.
 
 ### Get and list Lakehouse JobInstances
 
-Select a Cloud profile whose API exposes Lakehouse JobInstance actions. Get takes the JobInstance ID returned by Execute. List takes the ID of the parent Job. Both commands print indented JSON by default and compact JSON with `--format=json`.
+Select a Cloud profile whose API exposes Lakehouse JobInstance actions. Get takes the JobInstance ID returned by Execute. List takes the ID of the parent Job. Both commands show a table by default. Use `--format=text` for indented JSON or `--format=json` for compact JSON.
 
 ```sh
 datalens lakehouse jobs instances get --profile=work --job-instance-id=JOB_INSTANCE_ID
@@ -288,7 +322,7 @@ datalens lakehouse jobs instances list --profile=work --job-id=JOB_ID \
 
 List returns one page and defaults to 10 JobInstances. Use `--page-size` to set a value from 1 to 100. Pass a nonempty `nextPageToken` as `--page-token` with the same Job ID and page size to continue, even when `jobInstances` is empty. An empty token marks the last page.
 
-The CLI calls `getLakehouseJobInstance` with `jobInstanceId` and prints the JobInstance object, including its state, configuration, and file metadata. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. List prints `jobInstances` and `nextPageToken`.
+The CLI calls `getLakehouseJobInstance` with `jobInstanceId`. It calls `listLakehouseJobInstances` with `jobId`, a JSON string for `pageSize`, and `pageToken` when supplied. With `--format=text` or `--format=json`, Get prints the full JobInstance object, including its state, configuration, and file metadata, and List prints `jobInstances` and `nextPageToken`.
 
 ### Read Lakehouse JobInstance logs
 
@@ -304,7 +338,7 @@ If more logs may appear, the command prints the last received offset and the off
 datalens lakehouse jobs instances logs --profile=work --job-instance-id=JOB_INSTANCE_ID --offset=43
 ```
 
-In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. The CLI adds a newline to each record that does not already end in one. It preserves spaces and existing line breaks. Records from log files and records with no recognized stream go to stderr along with CLI messages.
+In text mode the CLI sends the program's standard output to stdout and its standard error to stderr. The CLI adds a newline to each record that does not already end in one. It preserves spaces and existing line breaks. By default, `instances logs` sends file records and unrecognized streams to stderr. With `--log-dir`, system messages and resource statistics go to [local log files](#local-log-files) instead.
 
 With `--format=json`, the CLI writes all records to stdout as one JSON array in the order received. Each record stores the message as a list of bytes in `content.data`. For example, `[79,75,10]` represents `OK` followed by a newline. When there is a continuation, stderr contains the two offsets as JSON, such as `{"lastOffset":"42","nextOffset":"43"}`.
 
@@ -312,9 +346,30 @@ The exit code reports whether reading succeeded. It does not report the run's st
 
 There is no overall time limit by default. Each request for a log batch has a 30-second limit. Set `--timeout` to limit the entire command, including authentication. Ctrl+C stops local reading and leaves the JobInstance running.
 
+### Local log files
+
+Synchronous `execute` and `instances attach` save logs as they arrive. By default, each invocation creates a private temporary directory and prints its path to stdout in text mode. Use `--log-dir DIR` to choose the directory. In JSON mode, specify the directory if you need to locate the files later.
+
+The CLI **appends to existing log files**. Use a separate directory for each run. To resume, use the same directory and the next `--offset`. Rereading an offset duplicates those records in the files. If the CLI suggests an `attach` command on stderr, it also saves the command and any incomplete-log warning in `log.txt`. Logs can contain sensitive data.
+
+```sh
+datalens lakehouse jobs execute --job-id=JOB_ID --log-dir=./first-run
+datalens lakehouse jobs instances attach --job-instance-id=JOB_INSTANCE_ID --offset=43 --log-dir=./first-run
+datalens lakehouse jobs instances logs --job-instance-id=JOB_INSTANCE_ID --log-dir=./snapshot
+```
+
+| File | Contents |
+| --- | --- |
+| `stdout.txt` and `stderr.txt` | The program's output and errors, also shown in text mode |
+| `system.log` | Timestamped system messages |
+| `docker_stats.tsv` and `gpu_stats.tsv` | Resource statistics when available |
+| `log.txt` | CLI messages, system messages and both program streams with timestamps and source tags |
+
+In text mode, synchronous `execute` and `attach` write CLI notices to both stdout and `log.txt`. System messages and statistics go to files only. `stdout.txt` and `stderr.txt` contain only the program's own streams. JSON output still includes every original record. `instances logs` writes files only with `--log-dir`. `execute --async` does not read logs and rejects this flag.
+
 ### Attach to a Lakehouse JobInstance
 
-Use `attach` to watch an existing run without starting another one. Pass the JobInstance ID from `execute`. The command reads from the beginning by default. To resume after an interruption or a read error, use the command printed to stderr by `execute` or `attach`.
+Use `attach` to watch an existing run and [download its results](#automatic-result-downloads) without starting another run. Pass the JobInstance ID from `execute`. The command reads from the beginning by default. To resume after an interruption or a read error, use the command printed to stderr by `execute` or `attach`.
 
 ```sh
 datalens lakehouse jobs instances attach --profile=work --job-instance-id=JOB_INSTANCE_ID
@@ -328,7 +383,7 @@ The CLI reads logs with `readLakehouseJobInstanceLogs` and checks the status wit
 - On `SUCCESS`, the CLI waits for the final log batch and exits with code 0. If the service never marks the logs as complete, the CLI keeps waiting.
 - On `ERROR` or `CANCELLED`, the CLI prints the remaining available records and exits with code 1. If it reaches an empty batch before the service marks the logs as complete, it warns that more records may arrive and shows how to resume.
 
-Log output uses the same streams as `instances logs`. The final status goes to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, for example `{"jobInstanceId":"instance-1","status":"SUCCESS"}`. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
+Like synchronous `execute`, `attach` saves [local log files](#local-log-files) and prints the program’s stdout and stderr in text mode. In text mode, the CLI prints the JobInstance ID, download notices and success message to stdout. Failures and resume commands go to stderr. With `--format=json`, stdout contains one array of records. On success, stderr contains the JobInstance ID and status, plus `downloads` when there are saved files or warnings. For a failed or cancelled run, `error.status` contains `ERROR` or `CANCELLED`. When the service provides a reason that is safe to display, the CLI includes it in the text error or in `error.apiMessage`.
 
 If reading logs also fails, `error` describes the read failure and `executionError.status` holds the run status. The reason for the failed or cancelled run appears in `executionError.apiMessage` when available. If the CLI stops before it learns the outcome, it omits the run status.
 

@@ -621,6 +621,32 @@ func TestLakehouseLogsAPIAndNetworkFailures(t *testing.T) {
 	}
 }
 
+func TestLakehouseLogsRetryNoticeIsBestEffort(t *testing.T) {
+	for _, stream := range []string{"OUT", "ERR"} {
+		t.Run(stream, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				opts := logOptions(t, func(string) (int, string) {
+					calls++
+					if calls == 1 {
+						return 503, "{}"
+					}
+					return 200, logBatch("0", true, logRecord(stream, "record"))
+				})
+				var stdout bytes.Buffer
+				opts.Out = &stdout
+				opts.Err = probeLogWriter{write: func(context.Context, []byte) (int, error) {
+					return 0, syscall.ENOSPC
+				}}
+				code := cli.Execute(t.Context(), jobInstanceArgs("logs", logInstanceFlag), opts)
+				if calls != 2 || (stream == "OUT" && (code != 0 || stdout.String() != "record\n")) || (stream == "ERR" && code != 1) {
+					t.Fatalf("stream=%s calls=%d exit=%d stdout=%q", stream, calls, code, stdout.String())
+				}
+			})
+		})
+	}
+}
+
 func TestLakehouseLogsStopsOnOutputFailure(t *testing.T) {
 	for _, test := range []struct {
 		name string

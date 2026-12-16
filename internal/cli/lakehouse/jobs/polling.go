@@ -22,7 +22,7 @@ const (
 // overall deadline and use the zero value to keep their existing cadence.
 type Polling struct {
 	run    bool
-	notice func(context.Context, string)
+	notice func(context.Context, string) error
 
 	mu          sync.Mutex
 	pausedUntil time.Time
@@ -30,7 +30,7 @@ type Polling struct {
 	nextSlot    time.Time
 }
 
-func NewRunPolling(notice func(context.Context, string)) *Polling {
+func NewRunPolling(notice func(context.Context, string) error) *Polling {
 	return &Polling{run: true, notice: notice}
 }
 
@@ -70,7 +70,7 @@ func (p *Polling) reserve() time.Duration {
 	return 0
 }
 
-func (p *Polling) pause(ctx context.Context, delay time.Duration) {
+func (p *Polling) pause(ctx context.Context, delay time.Duration) error {
 	p.mu.Lock()
 	now := time.Now()
 	announce := !now.Before(p.pausedUntil)
@@ -79,13 +79,14 @@ func (p *Polling) pause(ctx context.Context, delay time.Duration) {
 	}
 	p.mu.Unlock()
 	if announce && p.notice != nil {
-		p.notice(ctx, fmt.Sprintf("Rate limit reached (HTTP 429). Waiting %s before retrying.", delay.Round(time.Millisecond)))
+		return p.notice(ctx, fmt.Sprintf("Rate limit reached (HTTP 429). Waiting %s before retrying.", delay.Round(time.Millisecond)))
 	}
+	return nil
 }
 
-func (p *Polling) reportRetry(ctx context.Context, delay time.Duration) {
+func (p *Polling) reportRetry(ctx context.Context, delay time.Duration) error {
 	if p.notice == nil {
-		return
+		return nil
 	}
 	p.mu.Lock()
 	now := time.Now()
@@ -95,8 +96,9 @@ func (p *Polling) reportRetry(ctx context.Context, delay time.Duration) {
 	}
 	p.mu.Unlock()
 	if report {
-		p.notice(ctx, fmt.Sprintf("Temporary API failure. Retrying in %s.", delay))
+		return p.notice(ctx, fmt.Sprintf("Temporary API failure. Retrying in %s.", delay))
 	}
+	return nil
 }
 
 // Each call owns its failure count. Successful reads start a fresh budget,
@@ -151,7 +153,9 @@ func (p *Polling) backoff(
 	delay time.Duration,
 ) error {
 	if failure == nil || failure.HTTPStatus != http.StatusTooManyRequests {
-		p.reportRetry(ctx, delay)
+		if err := p.reportRetry(ctx, delay); err != nil {
+			return err
+		}
 		return WaitForNextRead(ctx, delay)
 	}
 	if failure.RetryAfter != nil {
@@ -160,8 +164,7 @@ func (p *Polling) backoff(
 	if !p.run {
 		return WaitForNextRead(ctx, delay)
 	}
-	p.pause(ctx, delay)
-	return nil
+	return p.pause(ctx, delay)
 }
 
 func WaitForNextRead(ctx context.Context, delay time.Duration) error {

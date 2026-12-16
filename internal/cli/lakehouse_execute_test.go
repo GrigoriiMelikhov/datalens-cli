@@ -255,7 +255,9 @@ func TestLakehouseExecuteSubmissionRecoveryOutput(t *testing.T) {
 				}))
 
 				result := execute(t.Context(), options, executeJobArgs("--idempotency-key="+retryKey, "--timeout=2s")...)
-				if result.code != 1 || result.stdout != "" || attempts != len(test.responses) ||
+				notices := logOutputWithoutDirectory(t, result.stdout)
+				if result.code != 1 || strings.Contains(notices, "Error:") || strings.Contains(notices, "Started JobInstance") ||
+					attempts != len(test.responses) || !strings.HasPrefix(result.stderr, "Error: ") ||
 					!strings.Contains(result.stderr, test.wantError) {
 					t.Fatalf("unexpected execution error after %d attempts: %#v", attempts, result)
 				}

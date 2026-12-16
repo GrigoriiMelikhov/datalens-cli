@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -34,7 +35,7 @@ func logsCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *c
 		}
 		reader.polling = session.polling
 		reader.client = session.Client
-		return printAvailableLogs(cmd, session, reader)
+		return session.finishRun(printAvailableLogs(cmd, session, reader))
 	})
 	return cmd
 }
@@ -44,6 +45,7 @@ func bindLogFlags(
 	run func(*cobra.Command, *logReader) error,
 ) {
 	var instanceID, from string
+	bindLogDirectory(cmd)
 	flags := cmd.Flags()
 	flags.StringVar(&instanceID, "job-instance-id", "", "JobInstance ID returned by Execute (required)")
 	flags.StringVar(&from, "offset", "0", "Start reading at this offset, inclusive (nonnegative decimal)")
@@ -62,7 +64,9 @@ func bindLogFlags(
 }
 
 type logOutput struct {
-	stderrMu sync.Mutex
+	files        *logFiles
+	textMu       sync.Mutex
+	noticeStream io.Writer
 	output.Writer
 	jsonArrayStarted   bool
 	remainingJSONBytes int
@@ -80,6 +84,9 @@ func printAvailableLogs(
 ) error {
 	ctx := cmd.Context()
 	writer := session.logs
+	if err := writer.reportDirectory(ctx); err != nil {
+		return err
+	}
 	startOffset := reader.offset
 	readErr := reader.read(ctx, writer)
 	if !reader.finished {
@@ -88,6 +95,9 @@ func printAvailableLogs(
 	}
 	if finishErr := writer.finish(ctx, readErr); finishErr != nil {
 		return finishErr
+	}
+	if err := writer.closeFiles(); err != nil {
+		return err
 	}
 	var continuation *logContinuation
 	if !reader.finished && reader.offset > startOffset {
@@ -167,18 +177,24 @@ func (writer *logOutput) writeRecords(ctx context.Context, records []api.JobLogR
 }
 
 func (writer *logOutput) write(ctx context.Context, record api.JobLogRecord) error {
-	if writer.Format == "json" {
-		return writer.writeJSON(ctx, record.JSON)
-	}
 	line := record.Content
 	if !bytes.HasSuffix(line, []byte("\n")) {
 		line = append(line, '\n')
 	}
-	if record.Stream == "OUT" {
-		_, err := output.WriteContext(ctx, writer.Out, line)
+	fileOnly, err := writer.files.record(record, line)
+	if err != nil {
 		return err
 	}
-	return writer.writeStderr(ctx, line)
+	if writer.Format == "json" {
+		return writer.writeJSON(ctx, record.JSON)
+	}
+	if fileOnly {
+		return nil
+	}
+	if record.Stream == "OUT" {
+		return writer.writeText(ctx, writer.Out, line)
+	}
+	return writer.writeText(ctx, writer.Err, line)
 }
 
 func (writer *logOutput) writeJSON(ctx context.Context, raw json.RawMessage) error {

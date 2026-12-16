@@ -27,7 +27,9 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 		Use:   "execute --job-id JOB_ID",
 		Short: "Start a run of an existing Lakehouse Job",
 		Long: "Start a run using the saved Job configuration and any overrides. " +
-			"Read logs and wait for the result. Use --async to return when the JobInstance ID is available. " +
+			"Read logs, wait for the result and download available output files to the working directory. " +
+			"Existing regular files are overwritten without prompting. " +
+			"Use --async to return when the JobInstance ID is available without downloading files. " +
 			"Ctrl+C stops the local wait without cancelling the run.",
 		Example: "  datalens lakehouse jobs execute --job-id JOB_ID\n" +
 			"  datalens lakehouse jobs execute --job-id JOB_ID --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64\n" +
@@ -37,6 +39,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 			return runExecuteJob(cmd, request, specs, args, openSession)
 		},
 	}
+	bindLogDirectory(command)
 	flags := command.Flags()
 	flags.Bool("async", false, "Return the JobInstance and operation IDs without waiting for completion")
 	flags.String("output", "", "Write the JobInstance ID and operation ID as JSON to a new file (requires --async)")
@@ -67,6 +70,17 @@ func runExecuteJob(
 	}
 	session, err := openRunSession(cmd, openSession)
 	if err != nil {
+		return err
+	}
+	return session.finishRun(session.startExecution(cmd, request, file))
+}
+
+func (session runSession) startExecution(
+	cmd *cobra.Command,
+	request api.ExecuteJobRequest,
+	file *executionOutput,
+) error {
+	if err := session.logs.reportDirectory(cmd.Context()); err != nil {
 		return err
 	}
 	operation, err := executeJob(cmd, session, request)
@@ -245,8 +259,9 @@ func waitForInstanceID(
 	session.Output.ErrorIdempotencyKey = ""
 	session.Output.ErrorOperationID = id
 	if shouldWaitForJobInstanceID(operation) {
-		if session.Output.Format == "text" {
-			cmd.PrintErrf("Waiting for JobInstance ID (operation %q).\n", id)
+		message := fmt.Sprintf("Waiting for JobInstance ID (operation %q).", id)
+		if err := session.logs.notice(cmd.Context(), message); err != nil {
+			return api.JobOperation{}, err
 		}
 		return session.polling.PollOperation(cmd.Context(), session.Client, id, shouldWaitForJobInstanceID)
 	}

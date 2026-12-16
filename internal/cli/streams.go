@@ -15,6 +15,10 @@ type commandStream struct {
 	wroteBytes bool
 }
 
+func (stream *commandStream) Unwrap() io.Writer {
+	return stream.dest
+}
+
 func (stream *commandStream) Write(data []byte) (int, error) {
 	bytesWritten, err := stream.WriteContext(stream.ctx, data)
 	stream.err = err

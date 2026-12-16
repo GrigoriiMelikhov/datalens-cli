@@ -265,7 +265,7 @@ func TestLakehouseAttachSharesRateLimit(t *testing.T) {
 			return jobHTTPResponse(200, logBatch("0", true)), nil
 		})
 		got := execute(t.Context(), options, jobInstanceArgs("attach", logInstanceFlag)...)
-		if got.code != 0 || reads != 2 || polls != 2 || strings.Count(got.stderr, "HTTP 429") != 1 || !strings.Contains(got.stderr, "45.") {
+		if got.code != 0 || reads != 2 || polls != 2 || strings.Count(got.stdout, "HTTP 429") != 1 || !strings.Contains(got.stdout, "45.") || got.stderr != "" {
 			t.Fatalf("reads=%d polls=%d got=%#v", reads, polls, got)
 		}
 	})

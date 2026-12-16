@@ -19,7 +19,7 @@ func getCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *co
 		},
 	}
 	get.Flags().StringVar(&instanceID, "job-instance-id", "", "JobInstance ID returned by Execute (required)")
-	return get
+	return jobs.BindReadOutput(get)
 }
 
 func runGet(
@@ -38,7 +38,7 @@ func runGet(
 	if err != nil {
 		return err
 	}
-	return session.Output.APIResult(instance)
+	return jobs.WriteResult(cmd, session.Output, instance)
 }
 
 func listCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
@@ -56,7 +56,7 @@ func listCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *c
 	}
 	list.Flags().StringVar(&jobID, "job-id", "", "Parent Job ID (required)")
 	page.Bind(list, "JobInstances")
-	return list
+	return jobs.BindReadOutput(list)
 }
 
 func runList(
@@ -81,5 +81,5 @@ func runList(
 	if err != nil {
 		return err
 	}
-	return jobs.WritePage(session.Output, result)
+	return jobs.WriteResult(cmd, session.Output, result)
 }

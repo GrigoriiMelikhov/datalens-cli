@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 )
@@ -27,6 +28,7 @@ type jobFileTransfer struct {
 	sizeBytes    int64
 	sha256       string
 	unpack       bool
+	idleTimeout  time.Duration
 }
 
 func (resource Resource) saveJobDownloads(
@@ -124,6 +126,55 @@ func (resource Resource) saveJobDownload(
 	if err := root.MkdirAll(filepath.Dir(transfer.relativePath), 0755); err != nil {
 		return nil, resource.jobDownloadFailure(transfer.relativePath, err.Error())
 	}
+	if transfer.idleTimeout == 0 {
+		return resource.download(ctx, client, root, transfer, restoration, nil)
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(transfer.idleTimeout, func() { cancel(errDownloadIdle) })
+	defer timer.Stop()
+	return resource.download(ctx, client, root, transfer, restoration, timer)
+}
+
+var errDownloadIdle = errors.New("download stalled")
+
+func (resource Resource) download(
+	ctx context.Context,
+	client *http.Client,
+	root *os.Root,
+	transfer jobFileTransfer,
+	restoration *jobRestoration,
+	timer *time.Timer,
+) ([]string, error) {
+	body, err := resource.openDownload(ctx, client, transfer)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	var source io.Reader = body
+	if timer != nil {
+		timer.Reset(transfer.idleTimeout)
+		source = progressReader{body, timer, transfer.idleTimeout}
+	}
+	if transfer.unpack {
+		return restoration.unpackModule(ctx, root, transfer, source)
+	}
+	if restoration != nil {
+		err = restoration.writeFile(ctx, root, transfer, source)
+	} else {
+		err = resource.writeJobDownload(ctx, root, transfer, source)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return []string{transfer.relativePath}, nil
+}
+
+func (resource Resource) openDownload(
+	ctx context.Context,
+	client *http.Client,
+	transfer jobFileTransfer,
+) (io.ReadCloser, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, transfer.signedURL.String(), nil)
 	if err != nil {
 		return nil, resource.jobDownloadFailure(transfer.relativePath, "cannot build the Object Storage request")
@@ -136,22 +187,28 @@ func (resource Resource) saveJobDownload(
 		}
 		return nil, resource.jobDownloadFailure(transfer.relativePath, "cannot reach Object Storage")
 	}
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		_ = response.Body.Close()
 		return nil, resource.jobDownloadFailure(transfer.relativePath, fmt.Sprintf("Object Storage returned HTTP %d", response.StatusCode))
 	}
-	if transfer.unpack {
-		return restoration.unpackModule(ctx, root, transfer, response.Body)
-	}
-	if restoration != nil {
-		err = restoration.writeFile(ctx, root, transfer, response.Body)
-	} else {
-		err = resource.writeJobDownload(ctx, root, transfer, response.Body)
-	}
+	return response.Body, nil
+}
+
+// Stop timing at EOF so local verification and ZIP extraction have no network deadline.
+type progressReader struct {
+	source      io.Reader
+	timer       *time.Timer
+	idleTimeout time.Duration
+}
+
+func (reader progressReader) Read(buffer []byte) (int, error) {
+	bytesRead, err := reader.source.Read(buffer)
 	if err != nil {
-		return nil, err
+		reader.timer.Stop()
+	} else if bytesRead > 0 {
+		reader.timer.Reset(reader.idleTimeout)
 	}
-	return []string{transfer.relativePath}, nil
+	return bytesRead, err
 }
 
 func (resource Resource) writeJobDownload(

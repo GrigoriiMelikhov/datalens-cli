@@ -16,8 +16,10 @@ import (
 )
 
 type jobRestoration struct {
-	mu    sync.Mutex
-	files map[string]*restoredJobFile
+	// Automatic downloads also check the whole archive before extracting any entries.
+	checkArchive func(string, []*zip.File) error
+	mu           sync.Mutex
+	files        map[string]*restoredJobFile
 }
 
 type restoredJobFile struct {
@@ -116,6 +118,11 @@ func (restoration *jobRestoration) unpackModule(
 	archive, err := zip.NewReader(staged, transfer.sizeBytes)
 	if err != nil {
 		return nil, Job.jobDownloadFailure(transfer.relativePath, "invalid ZIP archive")
+	}
+	if restoration.checkArchive != nil {
+		if err := restoration.checkArchive(transfer.relativePath, archive.File); err != nil {
+			return nil, err
+		}
 	}
 	if len(archive.File) == 0 {
 		if err := root.MkdirAll(transfer.relativePath, 0755); err != nil {

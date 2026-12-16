@@ -11,6 +11,7 @@ import (
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs"
+	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse/jobs/downloadfiles"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
@@ -26,17 +27,33 @@ func followExecution(
 		profile: session.ProfileName, polling: session.polling,
 	}
 	defer reader.setResumeCommand(cmd, session.Output)
-	if session.Output.Format == "text" {
-		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Started JobInstance %q (operation ID: %q).\n", instanceID, operation.ID); err != nil {
-			return err
-		}
+	message := fmt.Sprintf("Started JobInstance %q (operation ID: %q).", instanceID, operation.ID)
+	if err := session.logs.notice(cmd.Context(), message); err != nil {
+		return reader.reportLogFailure(session.Output, session.logs, err)
 	}
-	writer, err := reader.followOperation(cmd, session, operation)
-	if err != nil {
-		return err
+	runErr := reader.followOperation(cmd, session, &operation)
+	if !canDownload(runErr) || operation.Error != nil {
+		return runErr
 	}
-	ids := executionIDs{JobInstanceID: instanceID, OperationID: operation.ID}
-	return writer.reportSuccess(ids, fmt.Sprintf("JobInstance %q completed successfully.\n", instanceID))
+	return session.finishExecution(cmd.Context(), instanceID, operation, runErr)
+}
+
+func (session runSession) finishExecution(
+	ctx context.Context,
+	instanceID string,
+	operation api.JobOperation,
+	runErr error,
+) error {
+	links, failed, linkErr := operation.ExecutionFiles()
+	downloads, err := session.saveResults(ctx, links, failed, linkErr)
+	if failure := session.resultError(runErr, err); failure != nil {
+		return failure
+	}
+	result := struct {
+		executionIDs
+		Downloads *downloadfiles.RunDownloads `json:"downloads,omitempty"`
+	}{executionIDs{JobInstanceID: instanceID, OperationID: operation.ID}, downloads}
+	return session.logs.reportSuccess(ctx, result, fmt.Sprintf("JobInstance %q completed successfully.", instanceID))
 }
 
 func (reader *logReader) setResumeCommand(cmd *cobra.Command, out *output.Writer) {
@@ -45,12 +62,13 @@ func (reader *logReader) setResumeCommand(cmd *cobra.Command, out *output.Writer
 		if profile == "" {
 			profile, _ = cmd.Flags().GetString("profile")
 		}
-		out.ResumeCommand = reader.generateAttachUserCommand(profile)
+		dir, _ := cmd.Flags().GetString("log-dir")
+		out.ResumeCommand = reader.generateAttachUserCommand(profile, dir)
 	}
 }
 
 // Build a copyable command using the first offset that has not been fully printed.
-func (reader *logReader) generateAttachUserCommand(profile string) string {
+func (reader *logReader) generateAttachUserCommand(profile, dir string) string {
 	if strings.ContainsFunc(reader.instanceID, unicode.IsControl) || strings.ContainsFunc(profile, unicode.IsControl) {
 		return ""
 	}
@@ -58,7 +76,11 @@ func (reader *logReader) generateAttachUserCommand(profile string) string {
 	if profile != "" {
 		command += " --profile=" + shellArgument(profile)
 	}
-	return fmt.Sprintf("%s --job-instance-id=%s --offset=%d", command, shellArgument(reader.instanceID), reader.offset)
+	command += fmt.Sprintf(" --job-instance-id=%s --offset=%d", shellArgument(reader.instanceID), reader.offset)
+	if dir != "" && !strings.ContainsFunc(dir, unicode.IsControl) {
+		command += " --log-dir=" + shellArgument(dir)
+	}
+	return command
 }
 
 var simpleArgument = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
@@ -74,9 +96,9 @@ func shellArgument(value string) string {
 func (reader *logReader) followOperation(
 	cmd *cobra.Command,
 	session runSession,
-	operation api.JobOperation,
-) (*logOutput, error) {
-	if executionPending(operation) {
+	operation *api.JobOperation,
+) error {
+	if executionPending(*operation) {
 		return reader.followRun(cmd, session, func(ctx context.Context) error {
 			return waitForExecutionResult(ctx, session, operation)
 		})
@@ -85,25 +107,25 @@ func (reader *logReader) followOperation(
 	// A known failure needs only the available logs. A successful run can
 	// still have late records, so keep following until the final marker.
 	writer := session.logs
-	runErr := executionResult(session.Client, operation)
+	runErr := executionResult(session.Client, *operation)
 	if runErr != nil && executionFailure(runErr) == nil {
-		return nil, reader.reportLogFailure(session.Output, writer, runErr)
+		return reader.reportLogFailure(session.Output, writer, runErr)
 	}
 	reader.follow = runErr == nil
 	readErr := reader.readAndFinish(cmd.Context(), writer)
 	err := combineExecutionErrors(&writer.Writer, readErr, runErr)
-	return writer, reader.reportLogFailure(session.Output, writer, err)
+	return reader.reportLogFailure(session.Output, writer, err)
 }
 
 func (reader *logReader) followRun(
 	cmd *cobra.Command,
 	session runSession,
 	waitForResult func(context.Context) error,
-) (*logOutput, error) {
+) error {
 	reader.follow = true
 	writer := session.logs
 	err := watchExecution(cmd.Context(), reader, writer, waitForResult)
-	return writer, reader.reportLogFailure(session.Output, writer, err)
+	return reader.reportLogFailure(session.Output, writer, err)
 }
 
 func (reader *logReader) reportLogFailure(
@@ -111,12 +133,12 @@ func (reader *logReader) reportLogFailure(
 	writer *logOutput,
 	err error,
 ) error {
-	out.ErrorWarning = writer.ErrorWarning
 	out.ExecutionError = writer.ExecutionError
 	reader.needsResumeCommand = !reader.finished && err != nil
 	if reader.needsResumeCommand && (executionFailure(err) != nil || writer.ExecutionError != nil) {
-		out.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
+		writer.ErrorWarning = "Logs may be incomplete. Resume reading to check for late records."
 	}
+	out.ErrorWarning = writer.ErrorWarning
 	if errors.Is(err, io.ErrClosedPipe) {
 		reader.needsResumeCommand = true
 		if out.ExecutionError == nil {
@@ -172,7 +194,7 @@ func (reader *logReader) startStatusCheck(
 func waitForExecutionResult(
 	ctx context.Context,
 	session runSession,
-	operation api.JobOperation,
+	operation *api.JobOperation,
 ) error {
 	completed, err := session.polling.PollOperation(ctx, session.Client, operation.ID, executionPending)
 	if err != nil {
@@ -181,6 +203,8 @@ func waitForExecutionResult(
 	if id := completed.JobInstanceID(); id != "" && id != operation.JobInstanceID() {
 		return jobs.InvalidOperationResponse()
 	}
+	// followRun joins the poller before the caller reads the final response.
+	*operation = completed
 	return executionResult(session.Client, completed)
 }
 
@@ -260,7 +284,21 @@ func executionFailure(err error) *output.Error {
 	return nil
 }
 
-func (writer *logOutput) reportSuccess(result any, message string) error {
-	writer.Out = writer.Err
-	return writer.Result(result, message)
+func (writer *logOutput) reportSuccess(
+	ctx context.Context,
+	result any,
+	message string,
+) error {
+	if err := writer.notice(ctx, message); err != nil {
+		return err
+	}
+	if err := writer.closeFiles(); err != nil {
+		return err
+	}
+	if writer.Format == "json" {
+		summary := writer.Writer
+		summary.Out = writer.Err
+		return summary.Result(result, "")
+	}
+	return writer.WriteDiagnostics()
 }

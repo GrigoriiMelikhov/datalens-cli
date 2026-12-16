@@ -13,6 +13,14 @@ import (
 	"testing/iotest"
 )
 
+func TestStagedPathsDetectCaseConflictOnAnyFilesystem(t *testing.T) {
+	downloads := automaticDownloader{saved: map[string]bool{filepath.Join("saved", "report", "data"): true}}
+	paths := []string{filepath.Join("REPORT", "data")}
+	if err := downloads.resolveStagedPaths("saved", paths); !errors.Is(err, errAlreadySaved) {
+		t.Fatalf("expected a conflict with saved/report/data, got %v", err)
+	}
+}
+
 func TestWriteJobDownloadKeepsVerifiedFileAfterCancellation(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
