@@ -18,12 +18,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var jobArgumentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var jobAliasPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var idempotencyKeyPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type executionOverrideFlags struct {
 	computeSpecs []string
 	arguments    []string
+	outputFiles  []string
 	env          []string
 }
 
@@ -55,6 +56,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 	flags.StringVar(&request.IdempotencyKey, "idempotency-key", "", "UUID to reuse when retrying the same launch (generated if omitted)")
 	flags.StringArrayVar(&overrides.computeSpecs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
 	flags.StringArrayVar(&overrides.arguments, "arg", nil, "Override an existing argument as NAME=VALUE (repeatable, last value wins)")
+	flags.StringArrayVar(&overrides.outputFiles, "output-file", nil, "Replace a Job output path as ALIAS=PATH (repeatable, first path per alias wins)")
 	flags.StringArrayVar(&overrides.env, "env", nil, "Set an environment variable as NAME=VALUE for this run (repeatable, last value wins)")
 	flags.String("docker-image", "", "Set the Docker image for this run")
 	flags.String("working-storage-gib", "", "Set the extended SSD working storage for this run (10 to 1024 GiB)")
@@ -127,22 +129,17 @@ func prepareExecutionRequest(
 }
 
 func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides, error) {
-	specifications, err := parseComputeSpecifications(flags.computeSpecs)
-	if err != nil {
-		return nil, err
-	}
 	arguments, err := parseJobArguments(flags.arguments)
 	if err != nil {
 		return nil, err
 	}
-	storage, err := parseWorkingStorage(cmd)
+	outputs, err := parseOutputFiles(flags.outputFiles)
 	if err != nil {
 		return nil, err
 	}
-	overrides := &api.JobOverrides{
-		ComputeSpecifications:  specifications,
-		Arguments:              arguments,
-		ExtendedWorkingStorage: storage,
+	overrides := &api.JobOverrides{Arguments: arguments, OutputFiles: outputs}
+	if err := flags.applyResourceOverrides(cmd, overrides); err != nil {
+		return nil, err
 	}
 	if err := flags.applyEnvironmentOverrides(cmd, overrides); err != nil {
 		return nil, err
@@ -151,6 +148,32 @@ func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides
 		return nil, nil
 	}
 	return overrides, nil
+}
+
+func parseOutputFiles(values []string) ([]api.FileDescriptor, error) {
+	var files []api.FileDescriptor
+	for _, pair := range values {
+		alias, path, ok := strings.Cut(pair, "=")
+		if !ok || !jobAliasPattern.MatchString(alias) || strings.TrimSpace(path) == "" {
+			return nil, lakehouse.UsageError("Use --output-file ALIAS=PATH with a valid output alias and a nonempty path.")
+		}
+		files = append(files, api.FileDescriptor{Alias: alias, Path: path})
+	}
+	return files, nil
+}
+
+func (flags executionOverrideFlags) applyResourceOverrides(cmd *cobra.Command, overrides *api.JobOverrides) error {
+	specifications, err := parseComputeSpecifications(flags.computeSpecs)
+	if err != nil {
+		return err
+	}
+	storage, err := parseWorkingStorage(cmd)
+	if err != nil {
+		return err
+	}
+	overrides.ComputeSpecifications = specifications
+	overrides.ExtendedWorkingStorage = storage
+	return nil
 }
 
 func (flags executionOverrideFlags) applyEnvironmentOverrides(cmd *cobra.Command, overrides *api.JobOverrides) error {
@@ -224,7 +247,7 @@ func parseJobArguments(values []string) ([]api.JobArgument, error) {
 	positions := make(map[string]int, len(values))
 	for _, pair := range values {
 		name, value, ok := strings.Cut(pair, "=")
-		if !ok || !jobArgumentName.MatchString(name) || strings.TrimSpace(value) == "" {
+		if !ok || !jobAliasPattern.MatchString(name) || strings.TrimSpace(value) == "" {
 			return nil, lakehouse.UsageError("Use --arg NAME=VALUE with a valid argument name and a nonempty value.")
 		}
 		if position, exists := positions[name]; exists {

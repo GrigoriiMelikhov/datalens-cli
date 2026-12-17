@@ -107,6 +107,7 @@ type ExecuteJobRequest struct {
 type JobOverrides struct {
 	ComputeSpecifications  []string                `json:"computeSpecifications,omitempty"`
 	Arguments              []JobArgument           `json:"arguments,omitempty"`
+	OutputFiles            []FileDescriptor        `json:"outputFiles,omitempty"`
 	EnvironmentVariables   map[string]string       `json:"environmentVariables,omitempty"`
 	DockerImageSpec        *DockerImageSpec        `json:"dockerImageSpec,omitempty"`
 	ExtendedWorkingStorage *ExtendedWorkingStorage `json:"extendedWorkingStorage,omitempty"`
@@ -115,6 +116,7 @@ type JobOverrides struct {
 func (overrides JobOverrides) IsEmpty() bool {
 	return len(overrides.ComputeSpecifications) == 0 &&
 		len(overrides.Arguments) == 0 &&
+		len(overrides.OutputFiles) == 0 &&
 		len(overrides.EnvironmentVariables) == 0 &&
 		overrides.DockerImageSpec == nil &&
 		overrides.ExtendedWorkingStorage == nil
@@ -557,14 +559,16 @@ func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJob
 	return client.requestOperation(ctx, "executeLakehouseJob", request)
 }
 
+type FileDescriptor struct {
+	Path  string `json:"path"`
+	Alias string `json:"alias"`
+}
+
 type JobFile struct {
-	FileDescriptor struct {
-		Path  string `json:"path"`
-		Alias string `json:"alias"`
-	} `json:"fileDescriptor"`
-	SHA256          string `json:"sha256"`
-	SizeBytes       int64  `json:"sizeBytes,string"`
-	CompressionType string `json:"compressionType"`
+	FileDescriptor  FileDescriptor `json:"fileDescriptor"`
+	SHA256          string         `json:"sha256"`
+	SizeBytes       int64          `json:"sizeBytes,string"`
+	CompressionType string         `json:"compressionType"`
 }
 
 func (file JobFile) hasInvalidDownloadDescriptor() bool {

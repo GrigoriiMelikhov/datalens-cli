@@ -262,10 +262,14 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --env MODE=train --env REGION=eu
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
+  --output-file result=reports/run.csv --output-file summary=reports/summary.json
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --docker-image=registry.example.com/team/train:v2 --working-storage-gib=100
 ```
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
+
+Use `--output-file ALIAS=PATH` to change the path of an existing Job output for this run. Repeat the flag for different aliases. Lakehouse uses the first path for each alias and keeps the saved paths for other outputs. The separate `--output` flag saves launch IDs with `--async`.
 
 Repeat `--env NAME=VALUE` to add or replace environment variables for this run. Other saved variables keep their values. The last value for each name wins. Use `--env NAME=` to set an empty string. Avoid passing secrets on the command line because they can appear in shell history and process listings.
 

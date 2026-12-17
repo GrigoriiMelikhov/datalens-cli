@@ -45,6 +45,27 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 			overrides: map[string]any{"arguments": arguments},
 		},
 		{
+			name:  "output files only",
+			flags: []string{"--output-file", "result=reports/run 1=a,b.csv", "--output-file=_log2=./logs/run.log"},
+			overrides: map[string]any{
+				"outputFiles": []any{
+					map[string]any{"alias": "result", "path": "reports/run 1=a,b.csv"},
+					map[string]any{"alias": "_log2", "path": "./logs/run.log"},
+				},
+			},
+		},
+		{
+			name:  "preserve output file order with repeated alias and arguments",
+			flags: []string{"--output-file=result=first.csv", "--output-file=result=second.csv", "--arg=epochs=5"},
+			overrides: map[string]any{
+				"outputFiles": []any{
+					map[string]any{"alias": "result", "path": "first.csv"},
+					map[string]any{"alias": "result", "path": "second.csv"},
+				},
+				"arguments": arguments[:1],
+			},
+		},
+		{
 			name:  "environment variables only",
 			flags: []string{"--env", "MODE=train", "--env=FILTER=type=a,b", "--env", "MODE=test"},
 			overrides: map[string]any{
@@ -508,6 +529,8 @@ func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 		"--follow", "--offset=1", "--output=run.json", "--timeout=0", "--timeout=-1s",
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
+		"--output-file=", "--output-file=result", "--output-file==report.csv", "--output-file=9bad=report.csv",
+		"--output-file=a-b=report.csv", "--output-file=result=", "--output-file=result=   ",
 		"--env=", "--env=MODE", "--env==value", "--env=   =value",
 		"--docker-image=", "--docker-image=   ",
 		"--working-storage-gib=", "--working-storage-gib=9", "--working-storage-gib=1025",
