@@ -262,7 +262,7 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --env MODE=train --env REGION=eu
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
-  --output-file result=reports/run.csv --output-file summary=reports/summary.json
+  --input-file data=inputs/new.csv --output-file result=reports/run.csv
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --docker-image=registry.example.com/team/train:v2 --working-storage-gib=100
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
@@ -270,6 +270,8 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
 ```
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
+
+Use `--input-file ALIAS=PATH` to replace an existing Job input for this run. Give a path relative to the current working directory that stays inside it. The CLI accepts regular files, including ZIP files, and sends them without unpacking. Repeat the flag for multiple inputs. Only the last path for each alias is read. Other inputs and local Python modules keep their saved configuration.
 
 Use `--output-file ALIAS=PATH` to change the path of an existing Job output for this run. Repeat the flag for different aliases. Lakehouse uses the first path for each alias and keeps the saved paths for other outputs. The separate `--output` flag saves launch IDs with `--async`.
 
@@ -294,7 +296,9 @@ For example, `run.json` could contain `{"jobInstanceId":"instance-1","operationI
 
 Neither mode has an overall time limit by default. Set `--timeout` to limit the entire command, including authentication. Ctrl+C and timeouts stop the CLI without cancelling the run. If an error or interruption stops log reading early, stderr shows an [attach command](#attach-to-a-lakehouse-jobinstance) with the selected profile, JobInstance ID, and next offset. A partially printed batch may be repeated so you do not miss any messages.
 
-The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. It checks the operation with `getLakehouseOperation` and reads logs with `readLakehouseJobInstanceLogs`. When retrying a launch, the CLI reuses the same request and idempotency key.
+The CLI calls `executeLakehouseJob` with `jobId`, an idempotency key, and any supplied overrides. For each replacement input, it snapshots the local file and sends the alias, path, SHA-256 and size. If the API returns HTTP 400 with a `MissingFilesForExecution` detail, the CLI uploads only the requested snapshots to the signed URLs and repeats the same request with the same key. It stops if the API requests unavailable content or still needs uploads after that round.
+
+The CLI checks the operation with `getLakehouseOperation` and reads logs with `readLakehouseJobInstanceLogs`. When retrying a launch, the CLI reuses the same request and idempotency key.
 
 For `execute`, `attach`, and `logs`, authentication and each API request have separate 30-second limits. Each request allows up to five retries for temporary failures and five separate retries for HTTP 429. A successful request resets its retry counters. When an HTTP 429 response includes `Retry-After`, the CLI pauses both status checks and log reads for the requested time plus a small random delay. The pause counts toward `--timeout`.
 

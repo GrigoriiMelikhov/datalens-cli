@@ -27,6 +27,7 @@ var idempotencyKeyPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-
 type executionOverrideFlags struct {
 	computeSpecs []string
 	arguments    []string
+	inputFiles   []string
 	outputFiles  []string
 	env          []string
 }
@@ -59,6 +60,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 	flags.StringVar(&request.IdempotencyKey, "idempotency-key", "", "UUID to reuse when retrying the same launch (generated if omitted)")
 	flags.StringArrayVar(&overrides.computeSpecs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
 	flags.StringArrayVar(&overrides.arguments, "arg", nil, "Override an existing argument as NAME=VALUE (repeatable, last value wins)")
+	flags.StringArrayVar(&overrides.inputFiles, "input-file", nil, "Replace a Job input as ALIAS=PATH relative to the working directory (repeatable, last path wins)")
 	flags.StringArrayVar(&overrides.outputFiles, "output-file", nil, "Replace a Job output path as ALIAS=PATH (repeatable, first path per alias wins)")
 	flags.StringArrayVar(&overrides.env, "env", nil, "Set an environment variable as NAME=VALUE for this run (repeatable, last value wins)")
 	flags.String("docker-image", "", "Set the Docker image for this run")
@@ -74,9 +76,11 @@ func runExecuteJob(
 	overrides executionOverrideFlags,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := prepareExecutionRequest(cmd, &request, overrides); err != nil {
+	inputs, err := prepareExecutionRequest(cmd, &request, overrides)
+	if err != nil {
 		return err
 	}
+	defer inputs.Close()
 	file, err := prepareExecutionOutput(cmd)
 	if err != nil {
 		return err
@@ -88,18 +92,19 @@ func runExecuteJob(
 	if err != nil {
 		return err
 	}
-	return session.finishRun(session.startExecution(cmd, request, file))
+	return session.finishRun(session.startExecution(cmd, request, inputs, file))
 }
 
 func (session runSession) startExecution(
 	cmd *cobra.Command,
 	request api.ExecuteJobRequest,
+	inputs *jobs.ExecutionInputs,
 	file *executionOutput,
 ) error {
 	if err := session.logs.reportDirectory(cmd.Context()); err != nil {
 		return err
 	}
-	operation, err := executeJob(cmd, session, request)
+	operation, err := executeJob(cmd, session, request, inputs)
 	if err != nil {
 		return err
 	}
@@ -118,19 +123,26 @@ func prepareExecutionRequest(
 	cmd *cobra.Command,
 	request *api.ExecuteJobRequest,
 	flags executionOverrideFlags,
-) error {
+) (*jobs.ExecutionInputs, error) {
 	if err := jobs.ValidateID(request.JobID, "--job-id"); err != nil {
-		return err
+		return nil, err
 	}
 	if cmd.Flags().Changed("idempotency-key") && !idempotencyKeyPattern.MatchString(request.IdempotencyKey) {
-		return lakehouse.UsageError("Provide a UUID in 8-4-4-4-12 format for --idempotency-key.")
+		return nil, lakehouse.UsageError("Provide a UUID in 8-4-4-4-12 format for --idempotency-key.")
 	}
 	overrides, err := flags.parse(cmd)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	request.Overrides = overrides
-	return nil
+	inputs, err := flags.prepareInputs(cmd.Context())
+	if err != nil {
+		return nil, err
+	}
+	overrides.InputFiles = inputs.Overrides
+	if !overrides.IsEmpty() {
+		request.Overrides = overrides
+	}
+	return inputs, nil
 }
 
 func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides, error) {
@@ -138,7 +150,7 @@ func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides
 	if err != nil {
 		return nil, err
 	}
-	outputs, err := parseOutputFiles(flags.outputFiles)
+	outputs, err := parseFileOverrides("--output-file", flags.outputFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -152,18 +164,23 @@ func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides
 	if err := applyGracefulShutdown(cmd, overrides); err != nil {
 		return nil, err
 	}
-	if overrides.IsEmpty() {
-		return nil, nil
-	}
 	return overrides, nil
 }
 
-func parseOutputFiles(values []string) ([]api.FileDescriptor, error) {
+func (flags executionOverrideFlags) prepareInputs(ctx context.Context) (*jobs.ExecutionInputs, error) {
+	descriptors, err := parseFileOverrides("--input-file", flags.inputFiles)
+	if err != nil {
+		return nil, err
+	}
+	return jobs.PrepareExecutionInputs(ctx, descriptors)
+}
+
+func parseFileOverrides(flag string, values []string) ([]api.FileDescriptor, error) {
 	var files []api.FileDescriptor
 	for _, pair := range values {
 		alias, path, ok := strings.Cut(pair, "=")
 		if !ok || !jobAliasPattern.MatchString(alias) || strings.TrimSpace(path) == "" {
-			return nil, lakehouse.UsageError("Use --output-file ALIAS=PATH with a valid output alias and a nonempty path.")
+			return nil, lakehouse.UsageError("Use " + flag + " ALIAS=PATH with a valid file alias and a nonempty path.")
 		}
 		files = append(files, api.FileDescriptor{Alias: alias, Path: path})
 	}
@@ -379,22 +396,29 @@ func executeJob(
 	cmd *cobra.Command,
 	session runSession,
 	request api.ExecuteJobRequest,
+	inputs *jobs.ExecutionInputs,
 ) (api.JobOperation, error) {
 	ctx := cmd.Context()
 	if request.IdempotencyKey == "" {
 		request.IdempotencyKey = jobs.NewIdempotencyKey()
 	}
-	operation, err := session.polling.RetrySubmission(ctx, func() (api.JobOperation, error) {
+	operation, err := inputs.Submit(ctx, session.Client.Transport, func() (api.JobOperation, error) {
+		return session.submitExecution(ctx, request)
+	})
+	if err != nil {
+		return api.JobOperation{}, err
+	}
+	return waitForInstanceID(cmd, session, operation, request.IdempotencyKey)
+}
+
+func (session runSession) submitExecution(ctx context.Context, request api.ExecuteJobRequest) (api.JobOperation, error) {
+	return session.polling.RetrySubmission(ctx, func() (api.JobOperation, error) {
 		operation, err := session.Client.ExecuteJob(ctx, request)
 		if err != nil && (errors.Is(err, context.Cause(ctx)) || submissionOutcomeUnknown(err)) {
 			session.Output.ErrorIdempotencyKey = request.IdempotencyKey
 		}
 		return operation, err
 	})
-	if err != nil {
-		return api.JobOperation{}, err
-	}
-	return waitForInstanceID(cmd, session, operation, request.IdempotencyKey)
 }
 
 func waitForInstanceID(

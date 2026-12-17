@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,29 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
 	"github.com/datalens-tech/datalens-cli/internal/output"
 )
+
+// A typed precondition failure permits one upload round before replaying the same request.
+func submitWithUploads(
+	submit func() (api.JobOperation, error),
+	upload func([]api.FileUpload) error,
+	retryHint string,
+) (api.JobOperation, error) {
+	operation, err := submit()
+	pending, ok := errors.AsType[*api.UploadsRequired](err)
+	if !ok {
+		return operation, err
+	}
+	if err := upload(pending.FileUploads); err != nil {
+		return api.JobOperation{}, err
+	}
+	operation, err = submit()
+	if _, ok := errors.AsType[*api.UploadsRequired](err); ok {
+		return api.JobOperation{}, &output.Error{
+			Code: "JOB_UPLOADS_STILL_REQUIRED", Message: "Lakehouse still requires files after upload. " + retryHint, ExitCode: 1,
+		}
+	}
+	return operation, err
+}
 
 func (preparedFiles *preparedJobFiles) upload(
 	ctx context.Context,

@@ -41,6 +41,7 @@ type preparedJobFiles struct {
 func (preparedFiles *preparedJobFiles) close() {
 	if preparedFiles.dir != "" {
 		_ = os.RemoveAll(preparedFiles.dir)
+		preparedFiles.dir = ""
 	}
 }
 
