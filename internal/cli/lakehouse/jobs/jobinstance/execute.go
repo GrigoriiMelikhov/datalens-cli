@@ -21,9 +21,15 @@ import (
 var jobArgumentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var idempotencyKeyPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+type executionOverrideFlags struct {
+	computeSpecs []string
+	arguments    []string
+	env          []string
+}
+
 func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, error)) *cobra.Command {
 	var request api.ExecuteJobRequest
-	var specs, args []string
+	var overrides executionOverrideFlags
 	command := &cobra.Command{
 		Use:   "execute --job-id JOB_ID",
 		Short: "Start a run of an existing Lakehouse Job",
@@ -37,7 +43,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 			"  datalens lakehouse jobs execute --job-id JOB_ID --async --output=run.json",
 		Args: lakehouse.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runExecuteJob(cmd, request, specs, args, openSession)
+			return runExecuteJob(cmd, request, overrides, openSession)
 		},
 	}
 	bindLogDirectory(command)
@@ -47,8 +53,9 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 	flags.Duration("timeout", 0, "Time limit for the entire command (unlimited by default)")
 	flags.StringVar(&request.JobID, "job-id", "", "Job ID (required)")
 	flags.StringVar(&request.IdempotencyKey, "idempotency-key", "", "UUID to reuse when retrying the same launch (generated if omitted)")
-	flags.StringArrayVar(&specs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
-	flags.StringArrayVar(&args, "arg", nil, "Override an existing argument as NAME=VALUE (repeatable, last value wins)")
+	flags.StringArrayVar(&overrides.computeSpecs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
+	flags.StringArrayVar(&overrides.arguments, "arg", nil, "Override an existing argument as NAME=VALUE (repeatable, last value wins)")
+	flags.StringArrayVar(&overrides.env, "env", nil, "Set an environment variable as NAME=VALUE for this run (repeatable, last value wins)")
 	flags.String("docker-image", "", "Set the Docker image for this run")
 	flags.String("working-storage-gib", "", "Set the extended SSD working storage for this run (10 to 1024 GiB)")
 	return command
@@ -57,11 +64,10 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 func runExecuteJob(
 	cmd *cobra.Command,
 	request api.ExecuteJobRequest,
-	specs []string,
-	args []string,
+	overrides executionOverrideFlags,
 	openSession func(*cobra.Command) (lakehouse.Session, error),
 ) error {
-	if err := prepareExecutionRequest(cmd, &request, specs, args); err != nil {
+	if err := prepareExecutionRequest(cmd, &request, overrides); err != nil {
 		return err
 	}
 	file, err := prepareExecutionOutput(cmd)
@@ -104,8 +110,7 @@ func (session runSession) startExecution(
 func prepareExecutionRequest(
 	cmd *cobra.Command,
 	request *api.ExecuteJobRequest,
-	specs []string,
-	args []string,
+	flags executionOverrideFlags,
 ) error {
 	if err := jobs.ValidateID(request.JobID, "--job-id"); err != nil {
 		return err
@@ -113,7 +118,7 @@ func prepareExecutionRequest(
 	if cmd.Flags().Changed("idempotency-key") && !idempotencyKeyPattern.MatchString(request.IdempotencyKey) {
 		return lakehouse.UsageError("Provide a UUID in 8-4-4-4-12 format for --idempotency-key.")
 	}
-	overrides, err := jobExecutionOverrides(cmd, specs, args)
+	overrides, err := flags.parse(cmd)
 	if err != nil {
 		return err
 	}
@@ -121,20 +126,12 @@ func prepareExecutionRequest(
 	return nil
 }
 
-func jobExecutionOverrides(
-	cmd *cobra.Command,
-	specs []string,
-	args []string,
-) (*api.JobOverrides, error) {
-	specifications, err := parseComputeSpecifications(specs)
+func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides, error) {
+	specifications, err := parseComputeSpecifications(flags.computeSpecs)
 	if err != nil {
 		return nil, err
 	}
-	arguments, err := parseJobArguments(args)
-	if err != nil {
-		return nil, err
-	}
-	image, err := parseDockerImage(cmd)
+	arguments, err := parseJobArguments(flags.arguments)
 	if err != nil {
 		return nil, err
 	}
@@ -145,13 +142,29 @@ func jobExecutionOverrides(
 	overrides := &api.JobOverrides{
 		ComputeSpecifications:  specifications,
 		Arguments:              arguments,
-		DockerImageSpec:        image,
 		ExtendedWorkingStorage: storage,
+	}
+	if err := flags.applyEnvironmentOverrides(cmd, overrides); err != nil {
+		return nil, err
 	}
 	if overrides.IsEmpty() {
 		return nil, nil
 	}
 	return overrides, nil
+}
+
+func (flags executionOverrideFlags) applyEnvironmentOverrides(cmd *cobra.Command, overrides *api.JobOverrides) error {
+	image, err := parseDockerImage(cmd)
+	if err != nil {
+		return err
+	}
+	variables, err := parseEnvironmentVariables(flags.env)
+	if err != nil {
+		return err
+	}
+	overrides.DockerImageSpec = image
+	overrides.EnvironmentVariables = variables
+	return nil
 }
 
 func parseDockerImage(cmd *cobra.Command) (*api.DockerImageSpec, error) {
@@ -163,6 +176,21 @@ func parseDockerImage(cmd *cobra.Command) (*api.DockerImageSpec, error) {
 		return nil, lakehouse.UsageError("Provide a nonempty image reference with --docker-image.")
 	}
 	return &api.DockerImageSpec{ImageURL: image}, nil
+}
+
+func parseEnvironmentVariables(values []string) (map[string]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	variables := make(map[string]string, len(values))
+	for _, pair := range values {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok || strings.TrimSpace(name) == "" {
+			return nil, lakehouse.UsageError("Use --env NAME=VALUE with a nonempty variable name.")
+		}
+		variables[name] = value
+	}
+	return variables, nil
 }
 
 func parseWorkingStorage(cmd *cobra.Command) (*api.ExtendedWorkingStorage, error) {

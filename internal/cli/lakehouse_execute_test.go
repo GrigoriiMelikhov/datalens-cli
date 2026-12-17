@@ -45,6 +45,21 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 			overrides: map[string]any{"arguments": arguments},
 		},
 		{
+			name:  "environment variables only",
+			flags: []string{"--env", "MODE=train", "--env=FILTER=type=a,b", "--env", "MODE=test"},
+			overrides: map[string]any{
+				"environmentVariables": map[string]any{"MODE": "test", "FILTER": "type=a,b"},
+			},
+		},
+		{
+			name:  "empty and padded environment values with docker image",
+			flags: []string{"--env=EMPTY=", "--env", "LABEL= a b ", "--env=LINES=a\r\nb", "--docker-image=python:3.13"},
+			overrides: map[string]any{
+				"environmentVariables": map[string]any{"EMPTY": "", "LABEL": " a b ", "LINES": "a\r\nb"},
+				"dockerImageSpec":      map[string]any{"imageUrl": "python:3.13"},
+			},
+		},
+		{
 			name:  "docker image only",
 			flags: []string{"--docker-image", "registry.example.com/team/train:v2"},
 			overrides: map[string]any{
@@ -493,6 +508,7 @@ func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 		"--follow", "--offset=1", "--output=run.json", "--timeout=0", "--timeout=-1s",
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
+		"--env=", "--env=MODE", "--env==value", "--env=   =value",
 		"--docker-image=", "--docker-image=   ",
 		"--working-storage-gib=", "--working-storage-gib=9", "--working-storage-gib=1025",
 		"--working-storage-gib=-10", "--working-storage-gib=10.5", "--working-storage-gib=100GiB",

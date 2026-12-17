@@ -260,10 +260,14 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
+  --env MODE=train --env REGION=eu
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --docker-image=registry.example.com/team/train:v2 --working-storage-gib=100
 ```
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
+
+Repeat `--env NAME=VALUE` to add or replace environment variables for this run. Other saved variables keep their values. The last value for each name wins. Use `--env NAME=` to set an empty string. Avoid passing secrets on the command line because they can appear in shell history and process listings.
 
 Use `--docker-image IMAGE` to set or replace the Docker image for this run. Use `--working-storage-gib` to add or replace the extended SSD working storage for this run. Pass a whole number from 10 to 1024 GiB. The saved Job stays unchanged.
 

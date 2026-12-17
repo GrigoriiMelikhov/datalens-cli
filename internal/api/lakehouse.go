@@ -107,6 +107,7 @@ type ExecuteJobRequest struct {
 type JobOverrides struct {
 	ComputeSpecifications  []string                `json:"computeSpecifications,omitempty"`
 	Arguments              []JobArgument           `json:"arguments,omitempty"`
+	EnvironmentVariables   map[string]string       `json:"environmentVariables,omitempty"`
 	DockerImageSpec        *DockerImageSpec        `json:"dockerImageSpec,omitempty"`
 	ExtendedWorkingStorage *ExtendedWorkingStorage `json:"extendedWorkingStorage,omitempty"`
 }
@@ -114,6 +115,7 @@ type JobOverrides struct {
 func (overrides JobOverrides) IsEmpty() bool {
 	return len(overrides.ComputeSpecifications) == 0 &&
 		len(overrides.Arguments) == 0 &&
+		len(overrides.EnvironmentVariables) == 0 &&
 		overrides.DockerImageSpec == nil &&
 		overrides.ExtendedWorkingStorage == nil
 }
