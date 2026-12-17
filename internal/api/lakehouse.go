@@ -105,13 +105,26 @@ type ExecuteJobRequest struct {
 }
 
 type JobOverrides struct {
-	ComputeSpecifications []string         `json:"computeSpecifications,omitempty"`
-	Arguments             []JobArgument    `json:"arguments,omitempty"`
-	DockerImageSpec       *DockerImageSpec `json:"dockerImageSpec,omitempty"`
+	ComputeSpecifications  []string                `json:"computeSpecifications,omitempty"`
+	Arguments              []JobArgument           `json:"arguments,omitempty"`
+	DockerImageSpec        *DockerImageSpec        `json:"dockerImageSpec,omitempty"`
+	ExtendedWorkingStorage *ExtendedWorkingStorage `json:"extendedWorkingStorage,omitempty"`
+}
+
+func (overrides JobOverrides) IsEmpty() bool {
+	return len(overrides.ComputeSpecifications) == 0 &&
+		len(overrides.Arguments) == 0 &&
+		overrides.DockerImageSpec == nil &&
+		overrides.ExtendedWorkingStorage == nil
 }
 
 type DockerImageSpec struct {
 	ImageURL string `json:"imageUrl"`
+}
+
+type ExtendedWorkingStorage struct {
+	Type   string `json:"type"`
+	SizeGB uint64 `json:"sizeGb,string"`
 }
 
 type JobArgument struct {

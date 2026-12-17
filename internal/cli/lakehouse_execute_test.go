@@ -61,6 +61,21 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 			},
 		},
 		{
+			name:  "minimum working storage",
+			flags: []string{"--working-storage-gib", "10"},
+			overrides: map[string]any{
+				"extendedWorkingStorage": map[string]any{"type": "SSD", "sizeGb": "10"},
+			},
+		},
+		{
+			name:  "maximum working storage with docker image",
+			flags: []string{"--working-storage-gib=1024", "--docker-image=python:3.13"},
+			overrides: map[string]any{
+				"extendedWorkingStorage": map[string]any{"type": "SSD", "sizeGb": "1024"},
+				"dockerImageSpec":        map[string]any{"imageUrl": "python:3.13"},
+			},
+		},
+		{
 			name:      "both",
 			flags:     []string{"--compute-spec=c2-m8, c4-m16", "--arg=epochs=5", "--arg", "filter=type=a,b"},
 			overrides: map[string]any{"computeSpecifications": specs, "arguments": arguments},
@@ -479,6 +494,8 @@ func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
 		"--docker-image=", "--docker-image=   ",
+		"--working-storage-gib=", "--working-storage-gib=9", "--working-storage-gib=1025",
+		"--working-storage-gib=-10", "--working-storage-gib=10.5", "--working-storage-gib=100GiB",
 		"--idempotency-key=", "--idempotency-key=retry-key",
 		"--idempotency-key=123e4567e89b42d3a456426614174000",
 		"--idempotency-key=123e4567-e89b-42d3-a456-42661417400z",

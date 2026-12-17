@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
@@ -49,6 +50,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 	flags.StringArrayVar(&specs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
 	flags.StringArrayVar(&args, "arg", nil, "Override an existing argument as NAME=VALUE (repeatable, last value wins)")
 	flags.String("docker-image", "", "Set the Docker image for this run")
+	flags.String("working-storage-gib", "", "Set the extended SSD working storage for this run (10 to 1024 GiB)")
 	return command
 }
 
@@ -136,14 +138,20 @@ func jobExecutionOverrides(
 	if err != nil {
 		return nil, err
 	}
-	if len(specifications) == 0 && len(arguments) == 0 && image == nil {
+	storage, err := parseWorkingStorage(cmd)
+	if err != nil {
+		return nil, err
+	}
+	overrides := &api.JobOverrides{
+		ComputeSpecifications:  specifications,
+		Arguments:              arguments,
+		DockerImageSpec:        image,
+		ExtendedWorkingStorage: storage,
+	}
+	if overrides.IsEmpty() {
 		return nil, nil
 	}
-	return &api.JobOverrides{
-		ComputeSpecifications: specifications,
-		Arguments:             arguments,
-		DockerImageSpec:       image,
-	}, nil
+	return overrides, nil
 }
 
 func parseDockerImage(cmd *cobra.Command) (*api.DockerImageSpec, error) {
@@ -155,6 +163,18 @@ func parseDockerImage(cmd *cobra.Command) (*api.DockerImageSpec, error) {
 		return nil, lakehouse.UsageError("Provide a nonempty image reference with --docker-image.")
 	}
 	return &api.DockerImageSpec{ImageURL: image}, nil
+}
+
+func parseWorkingStorage(cmd *cobra.Command) (*api.ExtendedWorkingStorage, error) {
+	if !cmd.Flags().Changed("working-storage-gib") {
+		return nil, nil
+	}
+	raw, _ := cmd.Flags().GetString("working-storage-gib")
+	size, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || size < 10 || size > 1024 {
+		return nil, lakehouse.UsageError("Provide an integer from 10 to 1024 with --working-storage-gib.")
+	}
+	return &api.ExtendedWorkingStorage{Type: "SSD", SizeGB: size}, nil
 }
 
 func parseComputeSpecifications(values []string) ([]string, error) {
