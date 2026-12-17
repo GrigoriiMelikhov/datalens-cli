@@ -265,6 +265,8 @@ datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --output-file result=reports/run.csv --output-file summary=reports/summary.json
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --docker-image=registry.example.com/team/train:v2 --working-storage-gib=100
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
+  --graceful-shutdown-signal=SIGTERM --graceful-shutdown-timeout=30s
 ```
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
@@ -274,6 +276,8 @@ Use `--output-file ALIAS=PATH` to change the path of an existing Job output for 
 Repeat `--env NAME=VALUE` to add or replace environment variables for this run. Other saved variables keep their values. The last value for each name wins. Use `--env NAME=` to set an empty string. Avoid passing secrets on the command line because they can appear in shell history and process listings.
 
 Use `--docker-image IMAGE` to set or replace the Docker image for this run. Use `--working-storage-gib` to add or replace the extended SSD working storage for this run. Pass a whole number from 10 to 1024 GiB. The saved Job stays unchanged.
+
+Use `--graceful-shutdown-signal` to replace the saved graceful shutdown settings for this run. Pass a signal name or number from the list in `execute --help`. To set the wait after the signal, include `--graceful-shutdown-timeout` with a nonnegative duration such as `30s`. A signal alone leaves the timeout unset, so Lakehouse uses its default of 60 seconds during graceful cancellation. Pass `0s` for no extra wait. The separate `--timeout` flag limits how long the CLI runs.
 
 By default, `execute` shows logs as they arrive, waits for the run to finish and [downloads results](#automatic-result-downloads). On success, it waits for the service to mark the logs as complete so you can see late messages. If the run fails or is cancelled, the CLI stops at the final batch or the first empty batch requested after it learned the outcome. It repeats any earlier request that returned an empty, nonfinal batch after the status changed. [Attach](#attach-to-a-lakehouse-jobinstance) follows the same rules for reading logs.
 

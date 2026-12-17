@@ -112,6 +112,32 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 			},
 		},
 		{
+			name:  "graceful shutdown without timeout",
+			flags: []string{"--graceful-shutdown-signal", "SIGINT"},
+			overrides: map[string]any{
+				"gracefulShutdownParameters": map[string]any{"signal": "2"},
+			},
+		},
+		{
+			name:  "graceful shutdown with explicit zero timeout",
+			flags: []string{"--graceful-shutdown-signal=15", "--graceful-shutdown-timeout=0s"},
+			overrides: map[string]any{
+				"gracefulShutdownParameters": map[string]any{
+					"signal": "15", "timeout": map[string]any{"seconds": "0"},
+				},
+			},
+		},
+		{
+			name:  "graceful shutdown with fractional timeout and arguments",
+			flags: []string{"--graceful-shutdown-signal=SIGUSR1", "--graceful-shutdown-timeout=1.25s", "--arg=epochs=5"},
+			overrides: map[string]any{
+				"gracefulShutdownParameters": map[string]any{
+					"signal": "10", "timeout": map[string]any{"seconds": "1", "nanos": float64(250000000)},
+				},
+				"arguments": arguments[:1],
+			},
+		},
+		{
 			name:      "both",
 			flags:     []string{"--compute-spec=c2-m8, c4-m16", "--arg=epochs=5", "--arg", "filter=type=a,b"},
 			overrides: map[string]any{"computeSpecifications": specs, "arguments": arguments},
@@ -535,25 +561,38 @@ func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 		"--docker-image=", "--docker-image=   ",
 		"--working-storage-gib=", "--working-storage-gib=9", "--working-storage-gib=1025",
 		"--working-storage-gib=-10", "--working-storage-gib=10.5", "--working-storage-gib=100GiB",
+		"--graceful-shutdown-signal=", "--graceful-shutdown-signal=9", "--graceful-shutdown-signal=SIGKILL",
+		"--graceful-shutdown-timeout=30s", "--graceful-shutdown-timeout=0s",
 		"--idempotency-key=", "--idempotency-key=retry-key",
 		"--idempotency-key=123e4567e89b42d3a456426614174000",
 		"--idempotency-key=123e4567-e89b-42d3-a456-42661417400z",
 		"--idempotency-key=123e4567-e89b-42d3-a456-426614174000\n",
 	} {
 		t.Run(flag, func(t *testing.T) {
-			options := testOptions(nil)
-			options.UserConfigDir = func() (string, error) {
-				t.Fatal("attempted to open a profile")
-				return "", nil
-			}
-			options.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				t.Fatalf("unexpected request %s", r.URL)
-				return nil, nil
-			})
-			result := execute(t.Context(), options, executeJobArgs("--format=json", flag)...)
-			assertFailure(t, result, 2, "INVALID_USAGE")
+			assertInvalidExecuteFlags(t, flag)
 		})
 	}
+	for _, timeout := range []string{"-1s", "invalid", ""} {
+		t.Run("graceful shutdown timeout "+timeout, func(t *testing.T) {
+			assertInvalidExecuteFlags(t, "--graceful-shutdown-signal=SIGTERM", "--graceful-shutdown-timeout="+timeout)
+		})
+	}
+}
+
+func assertInvalidExecuteFlags(t *testing.T, flags ...string) {
+	t.Helper()
+	options := testOptions(nil)
+	options.UserConfigDir = func() (string, error) {
+		t.Fatal("attempted to open a profile")
+		return "", nil
+	}
+	options.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request %s", r.URL)
+		return nil, nil
+	})
+	args := append([]string{"--format=json"}, flags...)
+	result := execute(t.Context(), options, executeJobArgs(args...)...)
+	assertFailure(t, result, 2, "INVALID_USAGE")
 }
 
 const pendingJobExecution = `{"id":"operation","done":false,"metadata":{

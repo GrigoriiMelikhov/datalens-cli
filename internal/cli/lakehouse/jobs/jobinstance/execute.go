@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
@@ -17,6 +18,8 @@ import (
 	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
+
+const shutdownSignals = "SIGHUP (1), SIGINT (2), SIGUSR1 (10), SIGUSR2 (12) or SIGTERM (15)"
 
 var jobAliasPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var idempotencyKeyPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -60,6 +63,8 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 	flags.StringArrayVar(&overrides.env, "env", nil, "Set an environment variable as NAME=VALUE for this run (repeatable, last value wins)")
 	flags.String("docker-image", "", "Set the Docker image for this run")
 	flags.String("working-storage-gib", "", "Set the extended SSD working storage for this run (10 to 1024 GiB)")
+	flags.String("graceful-shutdown-signal", "", "Set the graceful cancellation signal to "+shutdownSignals)
+	flags.Duration("graceful-shutdown-timeout", 0, "Wait after the signal, e.g. 30s or 0s (requires --graceful-shutdown-signal)")
 	return command
 }
 
@@ -144,6 +149,9 @@ func (flags executionOverrideFlags) parse(cmd *cobra.Command) (*api.JobOverrides
 	if err := flags.applyEnvironmentOverrides(cmd, overrides); err != nil {
 		return nil, err
 	}
+	if err := applyGracefulShutdown(cmd, overrides); err != nil {
+		return nil, err
+	}
 	if overrides.IsEmpty() {
 		return nil, nil
 	}
@@ -214,6 +222,58 @@ func parseEnvironmentVariables(values []string) (map[string]string, error) {
 		variables[name] = value
 	}
 	return variables, nil
+}
+
+func applyGracefulShutdown(cmd *cobra.Command, overrides *api.JobOverrides) error {
+	flags := cmd.Flags()
+	if !flags.Changed("graceful-shutdown-signal") && !flags.Changed("graceful-shutdown-timeout") {
+		return nil
+	}
+	signal, err := parseShutdownSignal(cmd)
+	if err != nil {
+		return err
+	}
+	timeout, err := parseShutdownTimeout(cmd)
+	if err != nil {
+		return err
+	}
+	overrides.GracefulShutdown = &api.GracefulShutdown{Signal: signal, Timeout: timeout}
+	return nil
+}
+
+func parseShutdownSignal(cmd *cobra.Command) (string, error) {
+	if !cmd.Flags().Changed("graceful-shutdown-signal") {
+		return "", lakehouse.UsageError("--graceful-shutdown-timeout requires --graceful-shutdown-signal.")
+	}
+	raw, _ := cmd.Flags().GetString("graceful-shutdown-signal")
+	switch raw {
+	case "SIGHUP", "1":
+		return "1", nil
+	case "SIGINT", "2":
+		return "2", nil
+	case "SIGUSR1", "10":
+		return "10", nil
+	case "SIGUSR2", "12":
+		return "12", nil
+	case "SIGTERM", "15":
+		return "15", nil
+	default:
+		return "", lakehouse.UsageError("Use --graceful-shutdown-signal with " + shutdownSignals + ".")
+	}
+}
+
+func parseShutdownTimeout(cmd *cobra.Command) (*api.Duration, error) {
+	if !cmd.Flags().Changed("graceful-shutdown-timeout") {
+		return nil, nil
+	}
+	timeout, _ := cmd.Flags().GetDuration("graceful-shutdown-timeout")
+	if timeout < 0 {
+		return nil, lakehouse.UsageError("--graceful-shutdown-timeout must be nonnegative.")
+	}
+	return &api.Duration{
+		Seconds: int64(timeout / time.Second),
+		Nanos:   int32(timeout % time.Second),
+	}, nil
 }
 
 func parseWorkingStorage(cmd *cobra.Command) (*api.ExtendedWorkingStorage, error) {

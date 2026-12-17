@@ -111,6 +111,7 @@ type JobOverrides struct {
 	EnvironmentVariables   map[string]string       `json:"environmentVariables,omitempty"`
 	DockerImageSpec        *DockerImageSpec        `json:"dockerImageSpec,omitempty"`
 	ExtendedWorkingStorage *ExtendedWorkingStorage `json:"extendedWorkingStorage,omitempty"`
+	GracefulShutdown       *GracefulShutdown       `json:"gracefulShutdownParameters,omitempty"`
 }
 
 func (overrides JobOverrides) IsEmpty() bool {
@@ -119,7 +120,8 @@ func (overrides JobOverrides) IsEmpty() bool {
 		len(overrides.OutputFiles) == 0 &&
 		len(overrides.EnvironmentVariables) == 0 &&
 		overrides.DockerImageSpec == nil &&
-		overrides.ExtendedWorkingStorage == nil
+		overrides.ExtendedWorkingStorage == nil &&
+		overrides.GracefulShutdown == nil
 }
 
 type DockerImageSpec struct {
@@ -129,6 +131,16 @@ type DockerImageSpec struct {
 type ExtendedWorkingStorage struct {
 	Type   string `json:"type"`
 	SizeGB uint64 `json:"sizeGb,string"`
+}
+
+type GracefulShutdown struct {
+	Signal  string    `json:"signal"`
+	Timeout *Duration `json:"timeout,omitempty"`
+}
+
+type Duration struct {
+	Seconds int64 `json:"seconds,string"`
+	Nanos   int32 `json:"nanos,omitempty"`
 }
 
 type JobArgument struct {
