@@ -45,6 +45,22 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 			overrides: map[string]any{"arguments": arguments},
 		},
 		{
+			name:  "docker image only",
+			flags: []string{"--docker-image", "registry.example.com/team/train:v2"},
+			overrides: map[string]any{
+				"dockerImageSpec": map[string]any{"imageUrl": "registry.example.com/team/train:v2"},
+			},
+		},
+		{
+			name:  "docker image with compute specs and arguments",
+			flags: []string{"--docker-image=python:3.13", "--compute-spec=c2-m8,c4-m16", "--arg=epochs=5", "--arg=filter=type=a,b"},
+			overrides: map[string]any{
+				"dockerImageSpec":       map[string]any{"imageUrl": "python:3.13"},
+				"computeSpecifications": specs,
+				"arguments":             arguments,
+			},
+		},
+		{
 			name:      "both",
 			flags:     []string{"--compute-spec=c2-m8, c4-m16", "--arg=epochs=5", "--arg", "filter=type=a,b"},
 			overrides: map[string]any{"computeSpecifications": specs, "arguments": arguments},
@@ -462,6 +478,7 @@ func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 		"--follow", "--offset=1", "--output=run.json", "--timeout=0", "--timeout=-1s",
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
+		"--docker-image=", "--docker-image=   ",
 		"--idempotency-key=", "--idempotency-key=retry-key",
 		"--idempotency-key=123e4567e89b42d3a456426614174000",
 		"--idempotency-key=123e4567-e89b-42d3-a456-42661417400z",

@@ -105,8 +105,13 @@ type ExecuteJobRequest struct {
 }
 
 type JobOverrides struct {
-	ComputeSpecifications []string      `json:"computeSpecifications,omitempty"`
-	Arguments             []JobArgument `json:"arguments,omitempty"`
+	ComputeSpecifications []string         `json:"computeSpecifications,omitempty"`
+	Arguments             []JobArgument    `json:"arguments,omitempty"`
+	DockerImageSpec       *DockerImageSpec `json:"dockerImageSpec,omitempty"`
+}
+
+type DockerImageSpec struct {
+	ImageURL string `json:"imageUrl"`
 }
 
 type JobArgument struct {

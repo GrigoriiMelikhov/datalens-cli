@@ -48,6 +48,7 @@ func NewExecuteCommand(openSession func(*cobra.Command) (lakehouse.Session, erro
 	flags.StringVar(&request.IdempotencyKey, "idempotency-key", "", "UUID to reuse when retrying the same launch (generated if omitted)")
 	flags.StringArrayVar(&specs, "compute-spec", nil, "Replace saved compute specifications with an ordered comma-separated list")
 	flags.StringArrayVar(&args, "arg", nil, "Override an existing argument as NAME=VALUE (repeatable, last value wins)")
+	flags.String("docker-image", "", "Set the Docker image for this run")
 	return command
 }
 
@@ -110,7 +111,7 @@ func prepareExecutionRequest(
 	if cmd.Flags().Changed("idempotency-key") && !idempotencyKeyPattern.MatchString(request.IdempotencyKey) {
 		return lakehouse.UsageError("Provide a UUID in 8-4-4-4-12 format for --idempotency-key.")
 	}
-	overrides, err := jobExecutionOverrides(specs, args)
+	overrides, err := jobExecutionOverrides(cmd, specs, args)
 	if err != nil {
 		return err
 	}
@@ -118,7 +119,11 @@ func prepareExecutionRequest(
 	return nil
 }
 
-func jobExecutionOverrides(specs, args []string) (*api.JobOverrides, error) {
+func jobExecutionOverrides(
+	cmd *cobra.Command,
+	specs []string,
+	args []string,
+) (*api.JobOverrides, error) {
 	specifications, err := parseComputeSpecifications(specs)
 	if err != nil {
 		return nil, err
@@ -127,13 +132,29 @@ func jobExecutionOverrides(specs, args []string) (*api.JobOverrides, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(specifications) == 0 && len(arguments) == 0 {
+	image, err := parseDockerImage(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if len(specifications) == 0 && len(arguments) == 0 && image == nil {
 		return nil, nil
 	}
 	return &api.JobOverrides{
 		ComputeSpecifications: specifications,
 		Arguments:             arguments,
+		DockerImageSpec:       image,
 	}, nil
+}
+
+func parseDockerImage(cmd *cobra.Command) (*api.DockerImageSpec, error) {
+	if !cmd.Flags().Changed("docker-image") {
+		return nil, nil
+	}
+	image, _ := cmd.Flags().GetString("docker-image")
+	if strings.TrimSpace(image) == "" {
+		return nil, lakehouse.UsageError("Provide a nonempty image reference with --docker-image.")
+	}
+	return &api.DockerImageSpec{ImageURL: image}, nil
 }
 
 func parseComputeSpecifications(values []string) ([]string, error) {

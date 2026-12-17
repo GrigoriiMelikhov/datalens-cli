@@ -259,9 +259,13 @@ Select a Cloud profile configured for your DataLens organization. Pass the ID of
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID
 datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
   --compute-spec=c2-m8,c4-m16 --arg epochs=5 --arg batch_size=64
+datalens lakehouse jobs execute --profile=work --job-id=JOB_ID \
+  --docker-image=registry.example.com/team/train:v2
 ```
 
 Omit overrides to run with the saved configuration. Pass a comma-separated list to `--compute-spec` to replace the saved compute preferences in the order given. Repeat `--arg NAME=VALUE` to replace individual saved arguments. Values must be nonempty. If you specify the same argument more than once, the last value wins.
+
+Use `--docker-image IMAGE` to set or replace the Docker image for this run. The saved Job stays unchanged.
 
 By default, `execute` shows logs as they arrive, waits for the run to finish and [downloads results](#automatic-result-downloads). On success, it waits for the service to mark the logs as complete so you can see late messages. If the run fails or is cancelled, the CLI stops at the final batch or the first empty batch requested after it learned the outcome. It repeats any earlier request that returned an empty, nonfinal batch after the status changed. [Attach](#attach-to-a-lakehouse-jobinstance) follows the same rules for reading logs.
 
