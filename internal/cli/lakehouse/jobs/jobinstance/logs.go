@@ -65,6 +65,7 @@ func bindLogFlags(
 
 type logOutput struct {
 	files        *logFiles
+	terminal     logTerminal
 	textMu       sync.Mutex
 	noticeStream io.Writer
 	output.Writer
@@ -191,6 +192,7 @@ func (writer *logOutput) write(ctx context.Context, record api.JobLogRecord) err
 	if fileOnly {
 		return nil
 	}
+	line = writer.terminal.format(record.Stream, line)
 	if record.Stream == "OUT" {
 		return writer.writeText(ctx, writer.Out, line)
 	}

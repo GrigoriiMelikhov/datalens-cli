@@ -34,7 +34,7 @@ func openRunSession(
 	if err != nil {
 		return runSession{Session: session}, err
 	}
-	logs := newLogOutput(cmd, session.Output, files)
+	logs := newLogOutput(cmd, session, files)
 	notice := logs.notice
 	if cmd.Name() == "logs" {
 		notice = logs.standaloneRetryNotice
@@ -82,11 +82,17 @@ func authenticateRun(
 
 func newLogOutput(
 	cmd *cobra.Command,
-	out *output.Writer,
+	session lakehouse.Session,
 	files *logFiles,
 ) *logOutput {
+	out := session.Output
 	logs := &logOutput{Writer: *out, files: files, noticeStream: out.Out}
 	logs.Err = cmd.ErrOrStderr()
+	logs.terminal = logTerminal{
+		stdout: isTerminal(logs.Out),
+		stderr: isTerminal(logs.Err),
+		color:  session.Client.LookupEnv("NO_COLOR") == "" && session.Client.LookupEnv("TERM") != "dumb",
+	}
 	// Keep standalone log records and async execution IDs usable in pipelines.
 	if cmd.Name() == "logs" || isAsyncExecution(cmd) {
 		logs.noticeStream = logs.Err

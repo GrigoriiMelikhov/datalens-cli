@@ -285,6 +285,8 @@ By default, `execute` shows logs as they arrive, waits for the run to finish and
 
 In text mode, synchronous `execute` prints the JobInstance ID, operation ID, download notices and successful completion to stdout alongside the program's output. Program errors, CLI failures and resume commands go to stderr. To read only the program's stdout, use `stdout.txt` in the [log directory](#local-log-files). With `--format=json`, stdout contains the same array of log records as [instances logs](#read-lakehouse-jobinstance-logs). On success, stderr contains `jobInstanceId` and `operationId` as JSON. A failed or cancelled run, a nonzero program exit code, or a log read error makes the command exit with a nonzero code. If the program receiving logs from stdout closes the pipe early, `execute` and `attach` exit with a nonzero code. The CLI prints a command to resume on stderr.
 
+In a terminal, `execute`, `instances attach` and `instances logs` prefix each line of program output with the local time when the CLI displays it, for example `2026-12-18 17:14:48,462 - Starting training`. This includes replayed lines. Program stderr appears in red unless you set `NO_COLOR=1` or `TERM=dumb`. The CLI skips this formatting for redirected streams, log files and JSON.
+
 Use `--async` to print the JobInstance ID and the operation ID to stdout as soon as they are available, without reading logs. Add `--output FILE` to save them in a new JSON file instead. This option requires `--async`. If the file exists, the CLI stops before starting the run. If the file is removed or replaced while the run starts, the CLI reports both IDs on stderr and leaves the replacement untouched.
 
 ```sh
