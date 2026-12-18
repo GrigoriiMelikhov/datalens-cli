@@ -59,9 +59,8 @@ func prepareJobFiles(
 		return nil, &output.Error{Code: "JOB_FILE_INVALID", Message: "Cannot open the YAML configuration directory.", ExitCode: 2}
 	}
 	defer root.Close()
-	files.dir, err = os.MkdirTemp("", "datalens-job-")
-	if err != nil {
-		return nil, &output.Error{Code: "JOB_FILE_PREPARATION_FAILED", Message: "Cannot create a temporary directory for Job files.", ExitCode: 1}
+	if err := files.ensureSnapshotDir(); err != nil {
+		return nil, err
 	}
 	files.metadata.InputFiles, err = files.prepare(ctx, root, declarations.InputFiles, false)
 	if err == nil {
@@ -72,6 +71,18 @@ func prepareJobFiles(
 		return nil, err
 	}
 	return files, nil
+}
+
+func (files *preparedJobFiles) ensureSnapshotDir() error {
+	if files.dir != "" {
+		return nil
+	}
+	dir, err := os.MkdirTemp("", "datalens-job-")
+	if err != nil {
+		return &output.Error{Code: "JOB_FILE_PREPARATION_FAILED", Message: "Cannot create a temporary directory for Job files.", ExitCode: 1}
+	}
+	files.dir = dir
+	return nil
 }
 
 func (preparedFiles *preparedJobFiles) prepare(
@@ -98,13 +109,20 @@ func (preparedFiles *preparedJobFiles) prepare(
 			_ = os.Remove(file.filename)
 			continue
 		}
-		preparedFiles.size += file.SizeBytes
-		if preparedFiles.size > maxJobFilesSize {
-			return nil, &output.Error{Code: "JOB_FILES_TOO_LARGE", Message: "Unique Job file content must fit within 10 GiB.", ExitCode: 2}
+		if err := preparedFiles.addSnapshot(file); err != nil {
+			return nil, err
 		}
-		preparedFiles.byHash[file.SHA256] = file
 	}
 	return metadata, nil
+}
+
+func (files *preparedJobFiles) addSnapshot(file preparedJobFile) error {
+	if files.size+file.SizeBytes > maxJobFilesSize {
+		return &output.Error{Code: "JOB_FILES_TOO_LARGE", Message: "Unique Job file content must fit within 10 GiB.", ExitCode: 2}
+	}
+	files.size += file.SizeBytes
+	files.byHash[file.SHA256] = file
+	return nil
 }
 
 func snapshotJobFile(

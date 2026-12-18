@@ -85,6 +85,7 @@ func (request CreateJobRequest) RequiredFieldsAreEmpty() bool {
 }
 
 type FileUpload struct {
+	Usages          []JobFile         `json:"usages,omitempty"`
 	SHA256          string            `json:"sha256"`
 	PresignedURL    string            `json:"presignedUrl"`
 	RequiredHeaders map[string]string `json:"requiredHeaders"`
@@ -359,13 +360,11 @@ const (
 )
 
 func uploadDetailType(request any) string {
-	switch req := request.(type) {
+	switch request.(type) {
 	case CreateJobRequest:
 		return fileUploadsRequiredTypeURL
 	case ExecuteJobRequest:
-		if req.Overrides != nil && len(req.Overrides.InputFiles) > 0 {
-			return missingFilesForExecutionTypeURL
-		}
+		return missingFilesForExecutionTypeURL
 	}
 	return ""
 }

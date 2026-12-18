@@ -126,15 +126,15 @@ func sendRPCRequest(transport http.RoundTripper, request *http.Request) (*http.R
 		return nil, &output.Error{
 			Code: "API_UNAVAILABLE", ExitCode: 1,
 			Message:                 "Cannot reach the DataLens API. Check the API endpoint and network connection.",
-			PermanentTransportError: permanentTransportError(err),
+			PermanentTransportError: IsPermanentTransportError(err),
 		}
 	}
 	return response, nil
 }
 
-// Leave unclassified transport failures to the caller's retry policy.
+// IsPermanentTransportError leaves unclassified failures to the caller's retry policy.
 // Stream resets and socket errors differ across HTTP versions and platforms.
-func permanentTransportError(err error) bool {
+func IsPermanentTransportError(err error) bool {
 	if dns, ok := errors.AsType[*net.DNSError](err); ok {
 		return dns.IsNotFound
 	}
@@ -176,7 +176,7 @@ func readRPCResponse(
 	if err != nil {
 		return nil, &output.Error{
 			Code: "API_READ_FAILED", Message: "Cannot read the DataLens API response.", ExitCode: 1,
-			PermanentTransportError: permanentTransportError(err),
+			PermanentTransportError: IsPermanentTransportError(err),
 		}
 	}
 	if len(data) > maxResponseSize {

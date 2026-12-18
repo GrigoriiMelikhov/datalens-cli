@@ -172,7 +172,25 @@ func (flags executionOverrideFlags) prepareInputs(ctx context.Context) (*jobs.Ex
 	if err != nil {
 		return nil, err
 	}
-	return jobs.PrepareExecutionInputs(ctx, descriptors)
+	// Resolve aliases before opening files so superseded paths need not exist.
+	inputs := lastByKey(descriptors, func(file api.FileDescriptor) string { return file.Alias })
+	return jobs.PrepareExecutionInputs(ctx, inputs)
+}
+
+// Keep the first position of each key and replace its value on subsequent occurrences.
+func lastByKey[T any](items []T, key func(T) string) []T {
+	positions := make(map[string]int, len(items))
+	var result []T
+	for _, item := range items {
+		name := key(item)
+		if index, exists := positions[name]; exists {
+			result[index] = item
+			continue
+		}
+		positions[name] = len(result)
+		result = append(result, item)
+	}
+	return result
 }
 
 func parseFileOverrides(flag string, values []string) ([]api.FileDescriptor, error) {
@@ -321,20 +339,14 @@ func parseComputeSpecifications(values []string) ([]string, error) {
 
 func parseJobArguments(values []string) ([]api.JobArgument, error) {
 	var arguments []api.JobArgument
-	positions := make(map[string]int, len(values))
 	for _, pair := range values {
 		name, value, ok := strings.Cut(pair, "=")
 		if !ok || !jobAliasPattern.MatchString(name) || strings.TrimSpace(value) == "" {
 			return nil, lakehouse.UsageError("Use --arg NAME=VALUE with a valid argument name and a nonempty value.")
 		}
-		if position, exists := positions[name]; exists {
-			arguments[position].Value = value
-			continue
-		}
-		positions[name] = len(arguments)
 		arguments = append(arguments, api.JobArgument{Name: name, Value: value})
 	}
-	return arguments, nil
+	return lastByKey(arguments, func(arg api.JobArgument) string { return arg.Name }), nil
 }
 
 type executionOutput struct {
@@ -449,7 +461,7 @@ func submissionOutcomeUnknown(err error) bool {
 		return true
 	}
 	var failure *output.Error
-	if !errors.As(err, &failure) {
+	if !errors.As(err, &failure) || failure.HTTPStatus == http.StatusBadRequest {
 		return false
 	}
 	switch failure.Code {

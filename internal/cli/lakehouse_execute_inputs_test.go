@@ -244,7 +244,7 @@ func TestLakehouseExecuteUploadFailures(t *testing.T) {
 			}))
 			got := execute(t.Context(), options, executeJobArgs("--async", "--format=json", "--input-file=data=data.txt")...)
 			assertFailure(t, got, 1, test.code)
-			if calls != test.wantCalls || strings.Contains(got.stderr+got.stdout, "secret") {
+			if calls != test.wantCalls || strings.Contains(got.stderr+got.stdout, "secret") || strings.Contains(got.stderr, "idempotencyKey") {
 				t.Fatalf("calls=%d result=%#v", calls, got)
 			}
 			assertNoInputSnapshots(t)
@@ -252,7 +252,226 @@ func TestLakehouseExecuteUploadFailures(t *testing.T) {
 	}
 }
 
-func executionInput(alias, path, data string) map[string]any {
+func TestLakehouseExecuteRestoresSavedFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeJobTestFile(t, ".", "wrong", "wrong")
+	writeJobTestFile(t, ".", "settings.json", "saved")
+	writeJobTestFile(t, ".", "module/code.py", "do not repack")
+	writeJobTestFile(t, ".", "module.zip", "archive")
+	writeJobTestFile(t, ".", "new.csv", "new")
+	for _, withOverride := range []bool{false, true} {
+		t.Run("withOverride="+strconv.FormatBool(withOverride), func(t *testing.T) {
+			flags := []string{"--async", "--format=json"}
+			want := map[string]any{"jobId": "saved-job"}
+			settings := executionUpload("saved")
+			settings["usages"] = []any{
+				executionInput("old", "wrong", "saved"),
+				executionInput("missing", "absent", "saved"),
+				executionInput("config", "settings.json", "saved"),
+			}
+			module := executionUpload("archive")
+			usage := executionInput("", "module", "archive")
+			usage["compressionType"] = "ZIP"
+			module["usages"] = []any{usage}
+			files := []map[string]any{settings, module}
+			expected := []string{"saved", "archive"}
+			if withOverride {
+				flags = append(flags, "--input-file=csv=new.csv")
+				want["overrides"] = map[string]any{"inputFiles": []any{executionInput("csv", "new.csv", "new")}}
+				files = append(files, executionUpload("new"))
+				expected = append(expected, "new")
+			}
+			assertRestoredExecution(t, flags, want, files, expected)
+		})
+	}
+}
+
+func TestLakehouseExecuteRejectsUnverifiedSavedFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeJobTestFile(t, dir, "outside", "saved")
+	writeJobTestFile(t, dir, "work/data", "saved")
+	writeJobTestFile(t, dir, "work/wrong", "other")
+	t.Chdir(filepath.Join(dir, "work"))
+	paths := []string{"../outside", filepath.Join(dir, "outside"), "wrong", "."}
+	if err := os.Symlink("../outside", "link"); err == nil {
+		paths = append(paths, "link")
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			assertUnavailableInput(t, savedUpload(path, "saved"))
+		})
+	}
+	for _, field := range []string{"sha256", "sizeBytes"} {
+		t.Run(field, func(t *testing.T) {
+			file := savedUpload("data", "saved")
+			file["usages"].([]any)[0].(map[string]any)[field] = "1"
+			assertUnavailableInput(t, file)
+		})
+	}
+}
+
+func TestLakehouseExecuteRetriesPartialUploadFromSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		writeJobTestFile(t, ".", "data", "original")
+		puts := 0
+		put := func(r *http.Request) (*http.Response, error) {
+			puts++
+			if puts == 1 {
+				if _, err := io.ReadFull(r.Body, make([]byte, 3)); err != nil {
+					t.Fatal(err)
+				}
+				writeJobTestFile(t, ".", "data", "modified")
+				return nil, io.ErrUnexpectedEOF
+			}
+			assertExecutionUpload(t, r, "original")
+			if puts == 2 {
+				return jobHTTPResponse(http.StatusServiceUnavailable, ""), nil
+			}
+			return jobHTTPResponse(http.StatusOK, ""), nil
+		}
+		checkUploadAttempts(t, put, "")
+		if puts != 3 {
+			t.Fatalf("got %d PUTs", puts)
+		}
+	})
+}
+
+func TestLakehouseExecuteUploadIdleTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		writeJobTestFile(t, ".", "data", "original")
+		puts := 0
+		put := func(r *http.Request) (*http.Response, error) {
+			puts++
+			if puts > 6 {
+				t.Fatal("retry budget exceeded")
+			}
+			assertExecutionUpload(t, r, "original")
+			start := time.Now()
+			<-r.Context().Done()
+			if elapsed := time.Since(start); elapsed != 30*time.Second {
+				t.Fatalf("unexpected idle timeout %v", elapsed)
+			}
+			return nil, r.Context().Err()
+		}
+		checkUploadAttempts(t, put, "JOB_UPLOAD_FAILED")
+		if puts != 6 {
+			t.Fatalf("got %d PUTs", puts)
+		}
+	})
+}
+
+func TestLakehouseExecuteUploadProgressExtendsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		writeJobTestFile(t, ".", "data", "original")
+		put := func(r *http.Request) (*http.Response, error) {
+			time.Sleep(20 * time.Second)
+			assertExecutionUpload(t, r, "original")
+			time.Sleep(20 * time.Second)
+			if err := r.Context().Err(); err != nil {
+				t.Fatal(err)
+			}
+			return jobHTTPResponse(http.StatusOK, ""), nil
+		}
+		checkUploadAttempts(t, put, "")
+	})
+}
+
+func savedUpload(path, data string) map[string]any {
+	file := executionUpload(data)
+	file["usages"] = []any{executionInput("saved", path, data)}
+	return file
+}
+
+func assertRestoredExecution(
+	t *testing.T,
+	flags []string,
+	want map[string]any,
+	files []map[string]any,
+	expected []string,
+) {
+	t.Helper()
+	const key = "123e4567-e89b-42d3-a456-426614174000"
+	flags = append(flags, "--idempotency-key="+key)
+	want["idempotencyKey"] = key
+	submissions := 0
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/put" && len(expected) > 0 {
+			assertExecutionUpload(t, r, expected[0])
+			expected = expected[1:]
+			return jobHTTPResponse(http.StatusNoContent, ""), nil
+		}
+		if r.URL.Path != "/rpc/executeLakehouseJob" {
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+		assertJSONRequest(t, r, want)
+		submissions++
+		if submissions == 1 {
+			return missingExecutionFiles(t, files...), nil
+		}
+		if len(expected) != 0 {
+			t.Fatal("replayed before completing all uploads")
+		}
+		return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+	}))
+	got := execute(t.Context(), options, executeJobArgs(flags...)...)
+	if got.code != 0 || submissions != 2 {
+		t.Fatalf("submissions=%d result=%#v", submissions, got)
+	}
+	assertNoInputSnapshots(t)
+}
+
+func assertUnavailableInput(t *testing.T, file map[string]any) {
+	t.Helper()
+	calls := 0
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls > 1 || r.URL.Path != "/rpc/executeLakehouseJob" {
+			t.Fatal("unexpected upload or launch retry")
+		}
+		return missingExecutionFiles(t, file), nil
+	}))
+	got := execute(t.Context(), options, executeJobArgs("--async", "--format=json")...)
+	assertFailure(t, got, 1, "JOB_INPUT_UNAVAILABLE")
+	assertNoInputSnapshots(t)
+}
+
+func checkUploadAttempts(
+	t *testing.T,
+	put roundTripFunc,
+	wantError string,
+) {
+	t.Helper()
+	submissions := 0
+	options := mockJobOptions(t, "", nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/put" {
+			return put(r)
+		}
+		submissions++
+		if submissions == 1 {
+			return missingExecutionFiles(t, executionUpload("original")), nil
+		}
+		return jobHTTPResponse(http.StatusOK, acceptedJobExecution), nil
+	}))
+	got := execute(t.Context(), options, executeJobArgs("--async", "--format=json", "--input-file=data=data")...)
+	if wantError != "" {
+		assertFailure(t, got, 1, wantError)
+		if submissions != 1 || strings.Contains(got.stderr, "secret") {
+			t.Fatalf("submissions=%d result=%#v", submissions, got)
+		}
+	} else if submissions != 2 || got.code != 0 {
+		t.Fatalf("submissions=%d result=%#v", submissions, got)
+	}
+	assertNoInputSnapshots(t)
+}
+
+func executionInput(
+	alias string,
+	path string,
+	data string,
+) map[string]any {
 	return map[string]any{
 		"fileDescriptor": map[string]any{"alias": alias, "path": path},
 		"sha256":         inputDigest(data),
@@ -289,7 +508,11 @@ func missingExecutionFiles(t *testing.T, files ...map[string]any) *http.Response
 	return jobHTTPResponse(http.StatusBadRequest, string(body))
 }
 
-func assertExecutionUpload(t *testing.T, r *http.Request, data string) {
+func assertExecutionUpload(
+	t *testing.T,
+	r *http.Request,
+	data string,
+) {
 	t.Helper()
 	if r.Method != http.MethodPut || r.URL.Host != "storage.example" || r.URL.RawQuery != "signature=secret" ||
 		r.Header.Get("Authorization") != "" || r.Header.Get("x-dl-org-id") != "" || r.Header.Get("X-Signed") != "yes" {

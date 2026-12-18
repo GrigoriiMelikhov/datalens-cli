@@ -51,6 +51,12 @@ func (resource Resource) localJobFilePath(file api.JobFile) (string, bool, error
 	return localPath, generatedArchiveName, nil
 }
 
+// GeneratedArchivePath returns the default ZIP name used by JobInstance downloads.
+func GeneratedArchivePath(file api.JobFile) (string, bool) {
+	name, generated, err := JobInstance.localJobFilePath(file)
+	return name, err == nil && generated
+}
+
 func (resource Resource) unpacksModule(file api.JobFile, relativePath string) bool {
 	return resource == Job && file.CompressionType == "ZIP" && !strings.EqualFold(filepath.Ext(relativePath), ".zip")
 }

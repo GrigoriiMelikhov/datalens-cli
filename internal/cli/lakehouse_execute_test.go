@@ -438,9 +438,8 @@ func TestLakehouseExecuteHTTPFailure(t *testing.T) {
 			flags:   []string{"--compute-spec=unknown"},
 		},
 		{
-			name: "missing input files",
-			body: `{"code":"GATEWAY_REQUEST_ERROR","message":"Some execution files are missing.","details":{"grpcCode":9,"details":[{` +
-				`"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.MissingFilesForExecution"}]}}`,
+			name:    "missing input files without typed instructions",
+			body:    `{"code":"GATEWAY_REQUEST_ERROR","message":"Some execution files are missing.","details":{"grpcCode":9}}`,
 			code:    "GATEWAY_REQUEST_ERROR",
 			message: "Some execution files are missing.",
 		},
