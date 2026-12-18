@@ -85,6 +85,7 @@ func (request CreateJobRequest) RequiredFieldsAreEmpty() bool {
 }
 
 type FileUpload struct {
+	Usages          []JobFile         `json:"usages,omitempty"`
 	SHA256          string            `json:"sha256"`
 	PresignedURL    string            `json:"presignedUrl"`
 	RequiredHeaders map[string]string `json:"requiredHeaders"`
@@ -95,7 +96,7 @@ type UploadsRequired struct {
 }
 
 func (*UploadsRequired) Error() string {
-	return "Lakehouse requires file uploads before creating the Job."
+	return "Lakehouse requires file uploads before accepting the request."
 }
 
 type ExecuteJobRequest struct {
@@ -105,8 +106,50 @@ type ExecuteJobRequest struct {
 }
 
 type JobOverrides struct {
-	ComputeSpecifications []string      `json:"computeSpecifications,omitempty"`
-	Arguments             []JobArgument `json:"arguments,omitempty"`
+	ComputeSpecifications  []string                `json:"computeSpecifications,omitempty"`
+	Arguments              []JobArgument           `json:"arguments,omitempty"`
+	InputFiles             []InputFileOverride     `json:"inputFiles,omitempty"`
+	OutputFiles            []FileDescriptor        `json:"outputFiles,omitempty"`
+	EnvironmentVariables   map[string]string       `json:"environmentVariables,omitempty"`
+	DockerImageSpec        *DockerImageSpec        `json:"dockerImageSpec,omitempty"`
+	ExtendedWorkingStorage *ExtendedWorkingStorage `json:"extendedWorkingStorage,omitempty"`
+	GracefulShutdown       *GracefulShutdown       `json:"gracefulShutdownParameters,omitempty"`
+}
+
+func (overrides JobOverrides) IsEmpty() bool {
+	return len(overrides.ComputeSpecifications) == 0 &&
+		len(overrides.Arguments) == 0 &&
+		len(overrides.InputFiles) == 0 &&
+		len(overrides.OutputFiles) == 0 &&
+		len(overrides.EnvironmentVariables) == 0 &&
+		overrides.DockerImageSpec == nil &&
+		overrides.ExtendedWorkingStorage == nil &&
+		overrides.GracefulShutdown == nil
+}
+
+type InputFileOverride struct {
+	FileDescriptor FileDescriptor `json:"fileDescriptor"`
+	SHA256         string         `json:"sha256"`
+	SizeBytes      int64          `json:"sizeBytes,string"`
+}
+
+type DockerImageSpec struct {
+	ImageURL string `json:"imageUrl"`
+}
+
+type ExtendedWorkingStorage struct {
+	Type   string `json:"type"`
+	SizeGB uint64 `json:"sizeGb,string"`
+}
+
+type GracefulShutdown struct {
+	Signal  string    `json:"signal"`
+	Timeout *Duration `json:"timeout,omitempty"`
+}
+
+type Duration struct {
+	Seconds int64 `json:"seconds,string"`
+	Nanos   int32 `json:"nanos,omitempty"`
 }
 
 type JobArgument struct {
@@ -223,25 +266,19 @@ func (client LakehouseClient) CreateJob(
 	ctx context.Context,
 	request CreateJobRequest,
 ) (JobOperation, error) {
-	raw, err := client.callCreateJob(ctx, request)
-	if err != nil {
-		return JobOperation{}, err
-	}
-	return decodeJobOperation(raw, "createLakehouseJob")
+	return client.requestOperation(ctx, "createLakehouseJob", request)
 }
 
-func (client LakehouseClient) callCreateJob(
+func (client LakehouseClient) callWithUploads(
 	ctx context.Context,
-	request CreateJobRequest,
+	action string,
+	payload json.RawMessage,
+	detailType string,
 ) (json.RawMessage, error) {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return nil, err
-	}
 	requestCtx, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
 	rpcRequest, token, err := newRPCRequest(
-		requestCtx, client.Transport, client.Profile, "createLakehouseJob", payload,
+		requestCtx, client.Transport, client.Profile, action, payload,
 		client.ExplicitToken, client.LookupEnv, client.HelperStderr,
 	)
 	if err != nil {
@@ -253,16 +290,17 @@ func (client LakehouseClient) callCreateJob(
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusBadRequest {
-		return nil, readCreateJobBadRequest(ctx, response, cancelRequest, token)
+		return nil, readJobBadRequest(ctx, response, cancelRequest, token, detailType)
 	}
 	return readRPCResponse(ctx, response, cancelRequest, token)
 }
 
-func readCreateJobBadRequest(
+func readJobBadRequest(
 	ctx context.Context,
 	response *http.Response,
 	cancelRequest context.CancelFunc,
 	token string,
+	detailType string,
 ) error {
 	const maxUploadRequirementsSize = 16 << 20
 	failure := rpcHTTPError(response.StatusCode)
@@ -271,13 +309,13 @@ func readCreateJobBadRequest(
 		return failure
 	}
 	data, err := readUploadRequirementsBody(response.Body, maxUploadRequirementsSize, cancelRequest)
-	if cause := context.Cause(ctx); cause != nil {
+	if cause := httpErrorReadCause(ctx, failure); cause != nil {
 		return cause
 	}
 	if err != nil || len(data) > maxUploadRequirementsSize {
 		return failure
 	}
-	if uploadError := decodeUploadRequirements(data); uploadError != nil {
+	if uploadError := decodeUploadRequirements(data, detailType); uploadError != nil {
 		if invalid, ok := uploadError.(*output.Error); ok {
 			decodeHTTPErrorDetails(data, token, failure)
 			invalid.HTTPStatus = failure.HTTPStatus
@@ -316,9 +354,22 @@ func (reader uploadRequirementsReader) Read(buffer []byte) (int, error) {
 	return count, err
 }
 
-const fileUploadsRequiredTypeURL = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.FileUploadsRequired"
+const (
+	fileUploadsRequiredTypeURL      = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.FileUploadsRequired"
+	missingFilesForExecutionTypeURL = "type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.MissingFilesForExecution"
+)
 
-func decodeUploadRequirements(data []byte) error {
+func uploadDetailType(request any) string {
+	switch request.(type) {
+	case CreateJobRequest:
+		return fileUploadsRequiredTypeURL
+	case ExecuteJobRequest:
+		return missingFilesForExecutionTypeURL
+	}
+	return ""
+}
+
+func decodeUploadRequirements(data []byte, detailType string) error {
 	var body struct {
 		ErrorDetails struct {
 			TypedDetails []json.RawMessage `json:"details"`
@@ -331,16 +382,31 @@ func decodeUploadRequirements(data []byte) error {
 		var detail struct {
 			TypeURL string `json:"@type"`
 		}
-		if json.Unmarshal(raw, &detail) != nil || detail.TypeURL != fileUploadsRequiredTypeURL {
+		if json.Unmarshal(raw, &detail) != nil || detail.TypeURL != detailType {
 			continue
 		}
-		var requirements UploadsRequired
-		if err := json.Unmarshal(raw, &requirements); err != nil || len(requirements.FileUploads) == 0 {
-			return invalidLakehouseResponse("file upload instructions")
-		}
-		return &requirements
+		return decodeFileUploads(raw, detailType)
 	}
 	return nil
+}
+
+func decodeFileUploads(raw json.RawMessage, detailType string) error {
+	var requirements UploadsRequired
+	if detailType == missingFilesForExecutionTypeURL {
+		var missing struct {
+			Files []FileUpload `json:"files"`
+		}
+		if err := json.Unmarshal(raw, &missing); err != nil {
+			return invalidLakehouseResponse("execution file upload instructions")
+		}
+		requirements.FileUploads = missing.Files
+	} else if err := json.Unmarshal(raw, &requirements); err != nil {
+		return invalidLakehouseResponse("file upload instructions")
+	}
+	if len(requirements.FileUploads) == 0 {
+		return invalidLakehouseResponse("file upload instructions")
+	}
+	return &requirements
 }
 
 type ListJobsRequest struct {
@@ -537,14 +603,16 @@ func (client LakehouseClient) ExecuteJob(ctx context.Context, request ExecuteJob
 	return client.requestOperation(ctx, "executeLakehouseJob", request)
 }
 
+type FileDescriptor struct {
+	Path  string `json:"path"`
+	Alias string `json:"alias"`
+}
+
 type JobFile struct {
-	FileDescriptor struct {
-		Path  string `json:"path"`
-		Alias string `json:"alias"`
-	} `json:"fileDescriptor"`
-	SHA256          string `json:"sha256"`
-	SizeBytes       int64  `json:"sizeBytes,string"`
-	CompressionType string `json:"compressionType"`
+	FileDescriptor  FileDescriptor `json:"fileDescriptor"`
+	SHA256          string         `json:"sha256"`
+	SizeBytes       int64          `json:"sizeBytes,string"`
+	CompressionType string         `json:"compressionType"`
 }
 
 func (file JobFile) hasInvalidDownloadDescriptor() bool {
@@ -907,6 +975,9 @@ func (client LakehouseClient) call(
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
+	}
+	if detailType := uploadDetailType(request); detailType != "" {
+		return client.callWithUploads(ctx, action, payload, detailType)
 	}
 	return Call(ctx, client.Transport, client.Profile, action, payload, client.ExplicitToken, client.LookupEnv, client.HelperStderr)
 }

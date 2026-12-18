@@ -175,7 +175,7 @@ func TestPermanentTransportError(t *testing.T) {
 		{errors.New("connection dropped"), false},
 	} {
 		wrapped := &url.Error{Op: http.MethodPost, Err: test.err}
-		if got := permanentTransportError(wrapped); got != test.permanent {
+		if got := IsPermanentTransportError(wrapped); got != test.permanent {
 			t.Errorf("%T: permanent=%t, want %t", test.err, got, test.permanent)
 		}
 	}

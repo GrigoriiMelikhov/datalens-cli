@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/datalens-tech/datalens-cli/internal/api"
 	"github.com/datalens-tech/datalens-cli/internal/cli/lakehouse"
-	"github.com/datalens-tech/datalens-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -129,31 +127,15 @@ func submitJob(
 	files *preparedJobFiles,
 ) (api.JobOperation, error) {
 	request.IdempotencyKey = NewIdempotencyKey()
-	operation, err := createJobWithRetry(ctx, client, request)
-	var pending *api.UploadsRequired
-	if !errors.As(err, &pending) {
-		return operation, err
+	submit := func() (api.JobOperation, error) {
+		return new(Polling).RetrySubmission(ctx, func() (api.JobOperation, error) {
+			return client.CreateJob(ctx, request)
+		})
 	}
-	if err := files.upload(ctx, client.Transport, pending.FileUploads); err != nil {
-		return api.JobOperation{}, err
+	upload := func(uploads []api.FileUpload) error {
+		return files.upload(ctx, client.Transport, uploads)
 	}
-	operation, err = createJobWithRetry(ctx, client, request)
-	if errors.As(err, &pending) {
-		return api.JobOperation{}, &output.Error{
-			Code: "JOB_UPLOADS_STILL_REQUIRED", Message: "Lakehouse still requires files after upload. Retry Job creation.", ExitCode: 1,
-		}
-	}
-	return operation, err
-}
-
-func createJobWithRetry(
-	ctx context.Context,
-	client api.LakehouseClient,
-	request api.CreateJobRequest,
-) (api.JobOperation, error) {
-	return new(Polling).RetrySubmission(ctx, func() (api.JobOperation, error) {
-		return client.CreateJob(ctx, request)
-	})
+	return submitWithUploads(submit, upload, "Retry Job creation.")
 }
 
 type createdJob struct {

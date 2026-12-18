@@ -45,6 +45,99 @@ func TestLakehouseExecuteOverrides(t *testing.T) {
 			overrides: map[string]any{"arguments": arguments},
 		},
 		{
+			name:  "output files only",
+			flags: []string{"--output-file", "result=reports/run 1=a,b.csv", "--output-file=_log2=./logs/run.log"},
+			overrides: map[string]any{
+				"outputFiles": []any{
+					map[string]any{"alias": "result", "path": "reports/run 1=a,b.csv"},
+					map[string]any{"alias": "_log2", "path": "./logs/run.log"},
+				},
+			},
+		},
+		{
+			name:  "preserve output file order with repeated alias and arguments",
+			flags: []string{"--output-file=result=first.csv", "--output-file=result=second.csv", "--arg=epochs=5"},
+			overrides: map[string]any{
+				"outputFiles": []any{
+					map[string]any{"alias": "result", "path": "first.csv"},
+					map[string]any{"alias": "result", "path": "second.csv"},
+				},
+				"arguments": arguments[:1],
+			},
+		},
+		{
+			name:  "environment variables only",
+			flags: []string{"--env", "MODE=train", "--env=FILTER=type=a,b", "--env", "MODE=test"},
+			overrides: map[string]any{
+				"environmentVariables": map[string]any{"MODE": "test", "FILTER": "type=a,b"},
+			},
+		},
+		{
+			name:  "empty and padded environment values with docker image",
+			flags: []string{"--env=EMPTY=", "--env", "LABEL= a b ", "--env=LINES=a\r\nb", "--docker-image=python:3.13"},
+			overrides: map[string]any{
+				"environmentVariables": map[string]any{"EMPTY": "", "LABEL": " a b ", "LINES": "a\r\nb"},
+				"dockerImageSpec":      map[string]any{"imageUrl": "python:3.13"},
+			},
+		},
+		{
+			name:  "docker image only",
+			flags: []string{"--docker-image", "registry.example.com/team/train:v2"},
+			overrides: map[string]any{
+				"dockerImageSpec": map[string]any{"imageUrl": "registry.example.com/team/train:v2"},
+			},
+		},
+		{
+			name:  "docker image with compute specs and arguments",
+			flags: []string{"--docker-image=python:3.13", "--compute-spec=c2-m8,c4-m16", "--arg=epochs=5", "--arg=filter=type=a,b"},
+			overrides: map[string]any{
+				"dockerImageSpec":       map[string]any{"imageUrl": "python:3.13"},
+				"computeSpecifications": specs,
+				"arguments":             arguments,
+			},
+		},
+		{
+			name:  "minimum working storage",
+			flags: []string{"--working-storage-gib", "10"},
+			overrides: map[string]any{
+				"extendedWorkingStorage": map[string]any{"type": "SSD", "sizeGb": "10"},
+			},
+		},
+		{
+			name:  "maximum working storage with docker image",
+			flags: []string{"--working-storage-gib=1024", "--docker-image=python:3.13"},
+			overrides: map[string]any{
+				"extendedWorkingStorage": map[string]any{"type": "SSD", "sizeGb": "1024"},
+				"dockerImageSpec":        map[string]any{"imageUrl": "python:3.13"},
+			},
+		},
+		{
+			name:  "graceful shutdown without timeout",
+			flags: []string{"--graceful-shutdown-signal", "SIGINT"},
+			overrides: map[string]any{
+				"gracefulShutdownParameters": map[string]any{"signal": "2"},
+			},
+		},
+		{
+			name:  "graceful shutdown with explicit zero timeout",
+			flags: []string{"--graceful-shutdown-signal=15", "--graceful-shutdown-timeout=0s"},
+			overrides: map[string]any{
+				"gracefulShutdownParameters": map[string]any{
+					"signal": "15", "timeout": map[string]any{"seconds": "0"},
+				},
+			},
+		},
+		{
+			name:  "graceful shutdown with fractional timeout and arguments",
+			flags: []string{"--graceful-shutdown-signal=SIGUSR1", "--graceful-shutdown-timeout=1.25s", "--arg=epochs=5"},
+			overrides: map[string]any{
+				"gracefulShutdownParameters": map[string]any{
+					"signal": "10", "timeout": map[string]any{"seconds": "1", "nanos": float64(250000000)},
+				},
+				"arguments": arguments[:1],
+			},
+		},
+		{
 			name:      "both",
 			flags:     []string{"--compute-spec=c2-m8, c4-m16", "--arg=epochs=5", "--arg", "filter=type=a,b"},
 			overrides: map[string]any{"computeSpecifications": specs, "arguments": arguments},
@@ -345,9 +438,8 @@ func TestLakehouseExecuteHTTPFailure(t *testing.T) {
 			flags:   []string{"--compute-spec=unknown"},
 		},
 		{
-			name: "missing input files",
-			body: `{"code":"GATEWAY_REQUEST_ERROR","message":"Some execution files are missing.","details":{"grpcCode":9,"details":[{` +
-				`"@type":"type.googleapis.com/yandex.cloud.priv.lakehouse.platform.v1.jobs.MissingFilesForExecution"}]}}`,
+			name:    "missing input files without typed instructions",
+			body:    `{"code":"GATEWAY_REQUEST_ERROR","message":"Some execution files are missing.","details":{"grpcCode":9}}`,
 			code:    "GATEWAY_REQUEST_ERROR",
 			message: "Some execution files are missing.",
 		},
@@ -462,25 +554,44 @@ func TestLakehouseExecuteRejectsInvalidFlags(t *testing.T) {
 		"--follow", "--offset=1", "--output=run.json", "--timeout=0", "--timeout=-1s",
 		"--job-id=", "--job-id=" + strings.Repeat("x", 51), "--compute-spec=", "--compute-spec=c2-m8,,c4-m16",
 		"--arg=epochs=", "--arg=epochs=  ", "--arg=epochs", "--arg=5=x",
+		"--output-file=", "--output-file=result", "--output-file==report.csv", "--output-file=9bad=report.csv",
+		"--output-file=a-b=report.csv", "--output-file=result=", "--output-file=result=   ",
+		"--env=", "--env=MODE", "--env==value", "--env=   =value",
+		"--docker-image=", "--docker-image=   ",
+		"--working-storage-gib=", "--working-storage-gib=9", "--working-storage-gib=1025",
+		"--working-storage-gib=-10", "--working-storage-gib=10.5", "--working-storage-gib=100GiB",
+		"--graceful-shutdown-signal=", "--graceful-shutdown-signal=9", "--graceful-shutdown-signal=SIGKILL",
+		"--graceful-shutdown-timeout=30s", "--graceful-shutdown-timeout=0s",
 		"--idempotency-key=", "--idempotency-key=retry-key",
 		"--idempotency-key=123e4567e89b42d3a456426614174000",
 		"--idempotency-key=123e4567-e89b-42d3-a456-42661417400z",
 		"--idempotency-key=123e4567-e89b-42d3-a456-426614174000\n",
 	} {
 		t.Run(flag, func(t *testing.T) {
-			options := testOptions(nil)
-			options.UserConfigDir = func() (string, error) {
-				t.Fatal("attempted to open a profile")
-				return "", nil
-			}
-			options.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				t.Fatalf("unexpected request %s", r.URL)
-				return nil, nil
-			})
-			result := execute(t.Context(), options, executeJobArgs("--format=json", flag)...)
-			assertFailure(t, result, 2, "INVALID_USAGE")
+			assertInvalidExecuteFlags(t, flag)
 		})
 	}
+	for _, timeout := range []string{"-1s", "invalid", ""} {
+		t.Run("graceful shutdown timeout "+timeout, func(t *testing.T) {
+			assertInvalidExecuteFlags(t, "--graceful-shutdown-signal=SIGTERM", "--graceful-shutdown-timeout="+timeout)
+		})
+	}
+}
+
+func assertInvalidExecuteFlags(t *testing.T, flags ...string) {
+	t.Helper()
+	options := testOptions(nil)
+	options.UserConfigDir = func() (string, error) {
+		t.Fatal("attempted to open a profile")
+		return "", nil
+	}
+	options.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request %s", r.URL)
+		return nil, nil
+	})
+	args := append([]string{"--format=json"}, flags...)
+	result := execute(t.Context(), options, executeJobArgs(args...)...)
+	assertFailure(t, result, 2, "INVALID_USAGE")
 }
 
 const pendingJobExecution = `{"id":"operation","done":false,"metadata":{
